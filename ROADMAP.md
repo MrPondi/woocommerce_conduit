@@ -48,12 +48,6 @@ Start at: `SynchroniseSalesOrder.create_sales_order`, `order_lines.build_item_ro
 
 ## Customers
 
-### A parcel for someone other than the buyer
-
-An order shipped to someone else, a gift say, keeps the recipient's name only as the title of its shipping Address, and their phone on it, or the buyer's when the order gave none. The Sales Order's Contact is the buyer, and DHL24 names the receiver after the Customer (`polish_shipping` `get_delivery_name`) and calls the Delivery Note's Contact, so the parcel is addressed to the buyer. A Contact for the recipient, which the Delivery Note could carry, or a receiver's name taken from the shipping Address, would address it to them.
-
-Start at: `SalesOrderCustomerMixin.set_order_addresses`, ERPNext's `make_shipment` (Delivery Note), `polish_shipping/dhl24/provider.py`.
-
 ### One Customer across shops, and Customers made by hand
 
 Every Customer lookup searches only the order's shop (`Customer.woocommerce_server`): the tax ID, the account's identifier and the email. So a company or person who buys in two shops, or whom someone made by hand for an offline sale, gets another Customer with its first order there, and a person merges the two in the duplicate review, which compares all Customers already. After a merge a registered account's orders go to the kept Customer (`get_merged_customer`), but a guest's next order in the other shop makes a new one again, as the email lookup doesn't look beyond its shop.

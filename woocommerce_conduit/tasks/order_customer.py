@@ -6,7 +6,8 @@ staff placed for someone, to the one with its email. Only when there is none is 
 An order never renames the Customer it finds or rewrites its Addresses: ERPNext puts the Customer's name and
 tax ID on every Sales Order, invoice and delivery of it, and renders their addresses from the linked Address
 whenever they are saved. The order adds the Address and Contact the Customer lacks, its Sales Order links
-them, and it is flagged when the Customer bears another name than the order.
+them, and it is flagged when the Customer bears another name than the order. An order shipped to someone else,
+a gift say, also gives its recipient a Contact at the shipping Address, which a Shipment of its delivery takes.
 """
 
 import re
@@ -196,6 +197,20 @@ def get_buyer(billing: dict, tax_id=None, region: str | None = None) -> frappe._
 	)
 
 
+def get_recipient(shipping: dict, region: str | None = None) -> frappe._dict:
+	"""
+	Who the order is shipped to, as its shipping address says, as get_buyer gives the buyer: their name, company
+	and phone, read in `region`, the country of the shipping address. An address has no email.
+	"""
+	return frappe._dict(
+		first_name=cstr(shipping.get("first_name")).strip(),
+		last_name=cstr(shipping.get("last_name")).strip(),
+		company=cstr(shipping.get("company")).strip(),
+		email="",
+		phone=international_phone(shipping.get("phone"), region),
+	)
+
+
 def get_account_identifier(account: dict | None, buyer) -> str | None:
 	"""
 	What identifies a registered customer's Customer: their username, or their email when the shop no longer
@@ -237,15 +252,19 @@ def find_customer_by_tax_id(woocommerce_server: str, tax_id: str | None) -> str 
 
 def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | None:
 	"""
-	The shop's oldest enabled Customer with a Contact that has this email, say a guest's who ordered before
+	The shop's oldest enabled Customer with a Contact that has this email, say a guest's who ordered before. A
+	parcel's recipient isn't the Customer, should a person have given their Contact an email.
 	"""
 	if not email:
 		return None
 	contact_email = frappe.qb.DocType("Contact Email")
+	contact = frappe.qb.DocType("Contact")
 	link = frappe.qb.DocType("Dynamic Link")
 	customer = frappe.qb.DocType("Customer")
 	names = (
 		frappe.qb.from_(contact_email)
+		.join(contact)
+		.on(contact.name == contact_email.parent)
 		.join(link)
 		.on((link.parenttype == "Contact") & (link.parent == contact_email.parent))
 		.join(customer)
@@ -253,6 +272,7 @@ def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | 
 		.select(customer.name)
 		.where(contact_email.parenttype == "Contact")
 		.where(contact_email.email_id == email)
+		.where(contact.woocommerce_recipient == 0)
 		.where(customer.woocommerce_server == woocommerce_server)
 		.where(customer.disabled == 0)
 		.orderby(customer.creation)
@@ -323,11 +343,12 @@ def get_contact_of_customer(customer_name: str, buyer) -> str | None:
 	"""
 	The Customer's Contact with the order's email and name, or with its phone and name when there is no email.
 	A phone is compared however either was written (get_phone_key), as a Contact keeps the number it was made
-	with.
+	with. A parcel's recipient is never the buyer, though they may share a name and the buyer's phone.
 	"""
 	filters = [
 		["Dynamic Link", "link_doctype", "=", "Customer"],
 		["Dynamic Link", "link_name", "=", customer_name],
+		["Contact", "woocommerce_recipient", "=", 0],
 	]
 	if buyer.email:
 		filters.append(["Contact Email", "email_id", "=", buyer.email])
@@ -358,19 +379,47 @@ def get_contacts_with_phone(contacts: list[str], phone, region: str | None) -> s
 	return {row.parent for row in rows if get_phone_key(row.phone, region) == key}
 
 
-def create_contact(buyer, billing_address: str, customer: Customer, is_primary_contact=False) -> str:
+def get_recipient_contact(customer_name: str, recipient, address: str) -> str | None:
+	"""
+	The Customer's Contact of a parcel's recipient with their name at the Address, made for an earlier order
+	shipped to them there. The Address is the same one when its lines and phone are.
+	"""
+	person = f"{recipient.first_name} {recipient.last_name}"
+	contacts = frappe.get_all(
+		"Contact",
+		filters=[
+			["Dynamic Link", "link_doctype", "=", "Customer"],
+			["Dynamic Link", "link_name", "=", customer_name],
+			["Contact", "woocommerce_recipient", "=", 1],
+			["Contact", "address", "=", address],
+		],
+		fields=["name", "first_name", "last_name"],
+		order_by="creation asc",
+	)
+	return next(
+		(row.name for row in contacts if same_name(f"{row.first_name or ''} {row.last_name or ''}", person)),
+		None,
+	)
+
+
+def create_contact(person, address: str, customer: Customer, is_primary_contact=False, **values) -> str:
+	"""
+	A Contact of the Customer for a person of the order, the buyer or a parcel's recipient, at their Address,
+	with `values` of the Contact's fields
+	"""
 	contact: Contact = frappe.new_doc("Contact")  # type: ignore
-	contact.first_name = buyer.first_name
-	contact.last_name = buyer.last_name
+	contact.first_name = person.first_name
+	contact.last_name = person.last_name
 	# Frappe takes a primary Contact's mark from the Customer's others
 	contact.is_primary_contact = cint(is_primary_contact)
-	contact.address = billing_address
+	contact.address = address
+	contact.update(values)
 
-	if buyer.phone:
-		contact.add_phone(buyer.phone, is_primary_mobile_no=1, is_primary_phone=1)
+	if person.phone:
+		contact.add_phone(person.phone, is_primary_mobile_no=1, is_primary_phone=1)
 
-	if buyer.email:
-		contact.add_email(buyer.email, is_primary=1)
+	if person.email:
+		contact.add_email(person.email, is_primary=1)
 
 	contact.append("links", {"link_doctype": "Customer", "link_name": customer.name})
 
@@ -393,6 +442,8 @@ class SalesOrderCustomerMixin:
 	billing_address: str | None
 	shipping_address: str | None
 	contact: str | None
+	# The Contact of the person the order is shipped to, when that isn't the buyer
+	recipient_contact: str | None
 
 	def create_or_link_customer_and_address(self) -> str | None:
 		"""
@@ -408,6 +459,7 @@ class SalesOrderCustomerMixin:
 		"""
 		self.customer_issues = []
 		self.phone_issues = []
+		self.recipient_contact = None
 		if not self.woocommerce_order:
 			return None
 
@@ -475,6 +527,7 @@ class SalesOrderCustomerMixin:
 		self.note_refused_phones(billing, shipping)
 		self.set_order_addresses(billing, shipping)
 		self.set_order_contact(buyer)
+		self.set_recipient_contact(buyer, shipping)
 		if not self.customer.customer_primary_address:
 			updates["customer_primary_address"] = self.billing_address
 		if self.contact and not self.customer.customer_primary_contact:
@@ -672,6 +725,32 @@ class SalesOrderCustomerMixin:
 			self.billing_address,
 			self.customer,
 			is_primary_contact=not self.customer.customer_primary_contact,
+		)
+
+	def set_recipient_contact(self, buyer, shipping: dict) -> None:
+		"""
+		A Contact for the person the order is shipped to, when the order ships to an Address of its own that
+		names someone other than the buyer, a gift's recipient say: at that Address, so the Shipment of its
+		delivery is addressed to them (erpnext_shipping takes the one Contact of the Customer at the delivery
+		Address). The Customer's Contact of the recipient there is taken, else one is made. It has the shipping
+		phone, else the buyer's, as the Address has, and no email, as WooCommerce's shipping address has none.
+		It is never the primary Contact. The Sales Order keeps the buyer's Contact, as it is the buyer's.
+		"""
+		if self.shipping_address == self.billing_address:
+			return
+		recipient = get_recipient(shipping, self.get_phone_region(shipping.get("country")))
+		person = f"{recipient.first_name} {recipient.last_name}"
+		if not person.strip() or same_name(person, f"{buyer.first_name} {buyer.last_name}"):
+			return
+		recipient.phone = recipient.phone or buyer.phone
+		self.recipient_contact = get_recipient_contact(
+			self.customer.name, recipient, self.shipping_address
+		) or create_contact(
+			recipient,
+			self.shipping_address,
+			self.customer,
+			company_name=recipient.company or None,
+			woocommerce_recipient=1,
 		)
 
 	def set_customer_in_sales_order(self, sales_order: SyncedOrder) -> None:

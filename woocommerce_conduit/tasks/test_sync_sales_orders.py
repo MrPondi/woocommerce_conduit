@@ -2202,6 +2202,156 @@ class TestCustomer(IntegrationTestCase):
 			(1, 0),
 		)
 
+	def make_recipient(self, customer, first_name, last_name, phone=None, email=None, address=None) -> str:
+		"""
+		The Contact of someone a parcel was shipped to for the Customer
+		"""
+		contact = frappe.get_doc(
+			{
+				"doctype": "Contact",
+				"first_name": first_name,
+				"last_name": last_name,
+				"address": address,
+				"woocommerce_recipient": 1,
+				"links": [{"link_doctype": "Customer", "link_name": customer}],
+			}
+		)
+		if phone:
+			contact.append("phone_nos", {"phone": phone, "is_primary_phone": 1, "is_primary_mobile_no": 1})
+		if email:
+			contact.append("email_ids", {"email_id": email, "is_primary": 1})
+		return contact.insert().name
+
+	def customer_contacts(self, customer) -> set[str]:
+		return set(
+			frappe.get_all(
+				"Dynamic Link",
+				filters={"parenttype": "Contact", "link_doctype": "Customer", "link_name": customer},
+				pluck="parent",
+			)
+		)
+
+	def test_a_gift_order_gives_its_recipient_a_contact_at_the_shipping_address(self):
+		sync, name = self.run_step(
+			shipping_first_name="Bob",
+			shipping_last_name="Nowak",
+			shipping_company="Nowak Garden",
+			shipping_address_1="Gift Street 2",
+			shipping_phone="600 100 200",
+		)
+
+		contact = frappe.get_doc("Contact", sync.recipient_contact)
+		self.assertEqual(
+			(contact.first_name, contact.last_name, contact.company_name, contact.phone, contact.mobile_no),
+			("Bob", "Nowak", "Nowak Garden", "+48600100200", "+48600100200"),
+		)
+		# No email, as the shipping address has none, so the buyer gets the carrier's notices
+		self.assertEqual(contact.email_ids, [])
+		self.assertEqual(
+			(contact.address, contact.woocommerce_recipient, contact.is_primary_contact),
+			(sync.shipping_address, 1, 0),
+		)
+		self.assertEqual(
+			[(link.link_doctype, link.link_name) for link in contact.links], [("Customer", name)]
+		)
+
+		# The order is the buyer's: the Sales Order and the Customer keep her Contact
+		self.assertEqual(self.customer_contacts(name), {sync.contact, sync.recipient_contact})
+		sales_order = frappe.new_doc("Sales Order")
+		sync.set_customer_in_sales_order(sales_order)
+		self.assertEqual(
+			(sales_order.contact_person, sales_order.contact_display), (sync.contact, "Ann Smith")
+		)
+		self.assertEqual(frappe.db.get_value("Customer", name, "customer_primary_contact"), sync.contact)
+
+	def test_a_recipient_without_a_phone_is_reached_at_the_buyers(self):
+		sync, _name = self.run_step(
+			shipping_first_name="Bob",
+			shipping_last_name="Nowak",
+			shipping_address_1="Gift Street 2",
+			billing_phone="500 100 200",
+		)
+
+		# As the shipping Address is
+		self.assertEqual(frappe.db.get_value("Address", sync.shipping_address, "phone"), "+48500100200")
+		self.assertEqual(frappe.db.get_value("Contact", sync.recipient_contact, "phone"), "+48500100200")
+
+	def test_another_order_to_the_recipient_there_takes_their_contact(self):
+		gift = {
+			"shipping_first_name": "Bob",
+			"shipping_last_name": "Nowak",
+			"shipping_address_1": "Gift Street 2",
+		}
+		first, name = self.run_step(**gift)
+
+		second, second_name = self.run_step(**{**gift, "shipping_first_name": "BOB "})
+
+		self.assertEqual(
+			(second_name, second.shipping_address, second.recipient_contact),
+			(name, first.shipping_address, first.recipient_contact),
+		)
+		self.assertEqual(len(self.customer_contacts(name)), 2)
+
+	def test_an_order_shipped_to_the_buyer_or_to_the_billing_address_has_no_recipient(self):
+		cases = {
+			# The buyer's own other address, under her name however it is written
+			"the buyer": {
+				"shipping_first_name": "ann",
+				"shipping_last_name": " SMITH",
+				"shipping_address_1": "Work 3",
+			},
+			# A company, but no one there
+			"no person": {
+				"shipping_first_name": "",
+				"shipping_last_name": "",
+				"shipping_company": "Nowak Garden",
+				"shipping_address_1": "Gift Street 2",
+			},
+			# Another name at the billing address, which is then the same Address, as only its title would differ
+			"the billing address": {"shipping_first_name": "Bob", "shipping_last_name": "Nowak"},
+		}
+		for case, values in cases.items():
+			with self.subTest(case):
+				sync, name = self.run_step(**values)
+
+				self.assertEqual(sync.shipping_address == sync.billing_address, case == "the billing address")
+				self.assertIsNone(sync.recipient_contact)
+				self.assertEqual(self.customer_contacts(name), {sync.contact})
+
+	def test_a_buyer_with_only_a_phone_is_never_taken_for_a_recipient(self):
+		# Bob got a parcel from Ann, at her phone, and then orders on her account without an email
+		ann = self.make_customer("Ann", "Ann Smith", "ann")
+		recipient = self.make_recipient(ann, "Bob", "Nowak", phone="+48500100200")
+
+		sync, name = self.run_step(
+			customer_id=7,
+			account={"username": "ann", "role": "customer"},
+			billing_first_name="Bob",
+			billing_last_name="Nowak",
+			billing_email="",
+			billing_phone="500 100 200",
+		)
+
+		self.assertEqual(name, ann)
+		self.assertNotIn(sync.contact, (None, recipient))
+		self.assertEqual(frappe.db.get_value("Contact", sync.contact, "woocommerce_recipient"), 0)
+
+	def test_a_recipients_email_does_not_find_the_customer_who_sent_them_a_parcel(self):
+		# A person gave Bob's recipient Contact his email, and Bob then orders as a guest
+		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")
+		self.make_recipient(ann, "Bob", "Nowak", email="bob@example.com")
+
+		_sync, name = self.run_step(
+			billing_first_name="Bob",
+			billing_last_name="Nowak",
+			billing_email="bob@example.com",
+			shipping_first_name="Bob",
+			shipping_last_name="Nowak",
+		)
+
+		self.assertNotEqual(name, ann)
+		self.assertEqual(frappe.db.get_value("Customer", name, "customer_name"), "Bob Nowak")
+
 	def test_an_empty_shipping_address_is_the_billing_one(self):
 		sync, _name = self.run_step(
 			**{

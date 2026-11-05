@@ -8,6 +8,8 @@ from frappe.desk.form.load import run_onload
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit.tasks.customer_duplicates import (
+	get_customer_phones,
+	get_customer_summary,
 	get_decided_pairs,
 	get_duplicate_review,
 	get_possible_duplicates,
@@ -94,6 +96,29 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			[(row["customer"], row["reasons"]) for row in duplicates],
 			[(by_email, ["email"]), (by_phone, ["phone"]), (by_tax_id, ["tax_id"])],
 		)
+
+	def test_a_parcels_recipient_does_not_make_customers_possible_duplicates(self):
+		# Ann and Bob each sent Eve a gift, reached at Eve's phone, and Eve then ordered for herself
+		ann = self.make_customer("Ann", "ann@duplicates.example")
+		bob = self.make_customer("Bob", "bob@duplicates.example")
+		for customer in (ann, bob):
+			frappe.get_doc(
+				{
+					"doctype": "Contact",
+					"first_name": "Eve",
+					"woocommerce_recipient": 1,
+					"phone_nos": [{"phone": "+48 999 888 777", "is_primary_phone": 1}],
+					"links": [{"link_doctype": "Customer", "link_name": customer}],
+				}
+			).insert()
+		eve = self.make_customer("Eve", "eve@duplicates.example", "999888777")
+
+		for customer in (ann, bob, eve):
+			with self.subTest(customer=customer):
+				self.assertEqual(get_possible_duplicates(customer), [])
+		# Nor does the review show her phone among theirs, or the report group them by it
+		self.assertEqual(get_customer_summary(ann).phones, [])
+		self.assertEqual(set(get_customer_phones([ann, bob, eve])), {eve})
 
 	def test_phones_are_compared_by_their_last_nine_digits(self):
 		self.assertEqual(normalise_phone("+48 500-100-200"), "500100200")

@@ -94,6 +94,21 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 		],
+		# The person an order was shipped to for its buyer, a gift's recipient say, whose Contact is at the order's
+		# shipping Address (order_customer.py)
+		"Contact": [
+			{
+				"fieldname": "woocommerce_recipient",
+				"label": _("Parcel Recipient"),
+				"fieldtype": "Check",
+				"description": _(
+					"Someone an order was shipped to for its buyer. The duplicate review leaves this Contact out,"
+					" and the order sync never takes it for a buyer."
+				),
+				"insert_after": "is_primary_contact",
+				"module": MODULE,
+			},
+		],
 		# The WooCommerce order a Sales Order was made from, and what the sync saw of it. All of them are no-copy:
 		# a Duplicate (and Auto Repeat) leaves them out, as the copy is a new order, not the shop's, which would
 		# otherwise be synced and found as the order's Sales Order. An amendment is the order's still, and Amend

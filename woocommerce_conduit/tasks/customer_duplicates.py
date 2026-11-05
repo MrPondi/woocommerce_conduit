@@ -38,16 +38,22 @@ def get_contact_rows(
 ) -> list[frappe._dict]:
 	"""
 	The emails (Contact Email, `email_id`) or phones (Contact Phone, `phone`) of the Contacts of Customers, as
-	`customer` and `value`: of `customers` only, and only `values`, when they are given
+	`customer` and `value`: of `customers` only, and only `values`, when they are given. The Contacts of parcels'
+	recipients are left out: they aren't the Customer, and two buyers who send gifts to one person, or one who
+	sends a gift to another buyer, aren't one buyer.
 	"""
 	child = frappe.qb.DocType(child_doctype)
+	contact = frappe.qb.DocType("Contact")
 	link = frappe.qb.DocType("Dynamic Link")
 	query = (
 		frappe.qb.from_(child)
+		.join(contact)
+		.on(contact.name == child.parent)
 		.join(link)
 		.on((link.parenttype == "Contact") & (link.parent == child.parent))
 		.select(link.link_name.as_("customer"), child[fieldname].as_("value"))
 		.where(child.parenttype == "Contact")
+		.where(contact.woocommerce_recipient == 0)
 		.where(link.link_doctype == "Customer")
 	)
 	if customers is not None:
