@@ -111,12 +111,23 @@ frappe.ui.form.on("WooCommerce Order Import", {
 				rows.forEach((row) => frm.add_child("payment_method_map", row));
 				frm.refresh_field("payment_method_map");
 				if (error) {
+					// wp-admin's No payment method and Other are known without the shop
+					const added = rows
+						.map((row) =>
+							frappe.utils.escape_html(row.woocommerce_payment_method_title)
+						)
+						.join(", ");
 					frappe.show_alert(
 						{
-							message: __(
-								"Couldn't reach WooCommerce ({0}), no payment methods were added",
-								[frappe.utils.escape_html(error)]
-							),
+							message: rows.length
+								? __(
+										"Couldn't reach WooCommerce ({0}), only wp-admin's own choices were added: {1}",
+										[frappe.utils.escape_html(error), added]
+								  )
+								: __(
+										"Couldn't reach WooCommerce ({0}), no payment methods were added",
+										[frappe.utils.escape_html(error)]
+								  ),
 							indicator: "orange",
 						},
 						10

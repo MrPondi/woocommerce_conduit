@@ -24,7 +24,7 @@ class WooCommerceOrderImportPaymentMethod(Document):
 		parentfield: DF.Data
 		parenttype: DF.Data
 		payment_date: DF.Literal["When Paid", "When Completed"]
-		woocommerce_payment_method: DF.Data
+		woocommerce_payment_method: DF.Data | None
 		woocommerce_payment_method_title: DF.Data | None
 	# end: auto-generated types
 

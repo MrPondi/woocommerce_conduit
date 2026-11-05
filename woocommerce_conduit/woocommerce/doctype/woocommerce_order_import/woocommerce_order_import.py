@@ -19,6 +19,15 @@ PAYMENT_METHOD_FIELDS = (
 )
 
 
+def get_admin_payment_methods() -> dict[str, str]:
+	"""
+	The two choices that wp-admin gives an order besides the shop's gateways, with their titles: none (N/A),
+	which leaves the order's payment method empty, and Other. No gateway list has them, and the shop isn't
+	needed to know them.
+	"""
+	return {"": _("No payment method"), "other": _("Other")}
+
+
 def get_mode_of_payment_account(mode_of_payment: str, company: str) -> str | None:
 	"""
 	The account a payment with this Mode of Payment is booked on for the company
@@ -112,18 +121,28 @@ class WooCommerceOrderImport(Document):
 	def validate_payment_method_map(self):
 		"""
 		One row per payment method, with a Mode of Payment that a Payment Entry of the company can be booked
-		on, and a Bank Account of the company on that same account
+		on, and a Bank Account of the company on that same account. The row without a method is for the orders
+		that have none.
 		"""
 		seen = set()
 		for row in self.payment_method_map:
 			row.woocommerce_payment_method = cstr(row.woocommerce_payment_method).strip()
 			if row.woocommerce_payment_method in seen:
+				if not row.woocommerce_payment_method:
+					frappe.throw(
+						_(
+							"Row {0}: the Payment Method Map has more than one row without a payment method"
+						).format(row.idx)
+					)
 				frappe.throw(
 					_("Row {0}: Payment method {1} is in the Payment Method Map more than once").format(
 						row.idx, frappe.bold(row.woocommerce_payment_method)
 					)
 				)
 			seen.add(row.woocommerce_payment_method)
+			if not row.woocommerce_payment_method:
+				# Title is read-only, so a row added in the form has none, and a row emptied there keeps another's
+				row.woocommerce_payment_method_title = get_admin_payment_methods()[""]
 
 			if not row.mode_of_payment:
 				if row.bank_account:
@@ -180,19 +199,23 @@ class WooCommerceOrderImport(Document):
 
 	def get_payment_method_row(self, payment_method: str | None):
 		"""
-		The row of the Payment Method Map for a WooCommerce payment method, or None
+		The row of the Payment Method Map for a WooCommerce payment method, or None. An order without a method
+		has the row whose method is empty, as WooCommerce leaves it empty for wp-admin's N/A.
 		"""
-		if not payment_method:
-			return None
+		payment_method = cstr(payment_method).strip()
 		return next(
-			(row for row in self.payment_method_map if row.woocommerce_payment_method == payment_method),
+			(
+				row
+				for row in self.payment_method_map
+				if cstr(row.woocommerce_payment_method).strip() == payment_method
+			),
 			None,
 		)
 
 	def add_payment_methods(self) -> None:
 		"""
 		The map of the shop's last import, so it isn't typed again, else a row without a Mode of Payment for
-		each payment gateway of the shop
+		each payment gateway of the shop and for wp-admin's two choices that aren't gateways
 		"""
 		if not self.woocommerce_server:
 			return
@@ -212,17 +235,23 @@ class WooCommerceOrderImport(Document):
 
 	def fetch_payment_methods(self) -> tuple[dict[str, str], str | None]:
 		"""
-		The id and title of every payment gateway of the shop, and why they couldn't be read
+		The id and title of every payment gateway of the shop, then of wp-admin's two choices that aren't
+		gateways, and why the gateways couldn't be read. Those two are there also when they couldn't be.
 		"""
 		server = frappe.get_doc("WooCommerce Server", self.woocommerce_server)
-		return server.fetch_payment_methods()
+		methods, error = server.fetch_payment_methods()
+		for method, title in get_admin_payment_methods().items():
+			# A gateway with the id other keeps its own title
+			methods.setdefault(method, title)
+		return methods, error
 
 	def get_payment_method_rows(self, live_methods: dict[str, str]) -> list[dict]:
-		existing = {row.woocommerce_payment_method for row in self.payment_method_map}
+		# The form sends an empty method as None
+		existing = {cstr(row.woocommerce_payment_method).strip() for row in self.payment_method_map}
 		return [
 			{"woocommerce_payment_method": method, "woocommerce_payment_method_title": title or method}
 			for method, title in live_methods.items()
-			if method and method not in existing
+			if method not in existing
 		]
 
 	@frappe.whitelist()

@@ -49,9 +49,10 @@ def order_name(order_id) -> str:
 	return f"{SERVER}~{order_id}"
 
 
-def make_import(**fields):
+def make_import(*rows, **fields):
 	"""
-	An unsaved import with a card method that has a Mode of Payment, and cash on delivery without one
+	An unsaved import with a card method that has a Mode of Payment, and cash on delivery without one, then
+	`rows`
 	"""
 	doc = frappe.get_doc(
 		{
@@ -65,12 +66,24 @@ def make_import(**fields):
 					"bank_account": "Stripe Bank",
 				},
 				{"woocommerce_payment_method": "cod", "woocommerce_payment_method_title": "Cash on delivery"},
+				*rows,
 			],
 			**fields,
 		}
 	)
 	doc.company = COMPANY
 	return doc
+
+
+def no_method_row(mode_of_payment=None):
+	"""
+	The row of the orders made in wp-admin without a payment method, as the form sends it
+	"""
+	return {
+		"woocommerce_payment_method": None,
+		"woocommerce_payment_method_title": "No payment method",
+		"mode_of_payment": mode_of_payment,
+	}
 
 
 def make_order(**values):
@@ -484,12 +497,17 @@ class TestImportingAnOrder(IntegrationTestCase):
 		self.assertEqual(order, ["invoice", "payment", "deliver", "close"])
 
 	def test_orders_that_are_not_for_the_import_are_skipped_with_nothing_made(self):
+		without_method = make_order(payment_method="", payment_method_title="")
 		cases = {
 			"gone": make_importer(wc_order={}),
 			"has a Sales Order": make_importer(sales_order=make_sales_order()),
 			"not completed": make_importer(wc_order=make_order(status="processing")),
 			"method without a Mode of Payment": make_importer(wc_order=make_order(payment_method="cod")),
 			"method not in the map": make_importer(wc_order=make_order(payment_method="paypal")),
+			"no method, and no row for it": make_importer(wc_order=without_method),
+			"no method, and its row without a Mode of Payment": make_importer(
+				doc=make_import(no_method_row()), wc_order=without_method
+			),
 		}
 		for case, importer in cases.items():
 			with (
@@ -499,6 +517,28 @@ class TestImportingAnOrder(IntegrationTestCase):
 				importer.import_wc_order()
 				self.assertEqual(importer.result.result, RESULT_SKIPPED)
 				create_sales_order.assert_not_called()
+				if case.startswith("no method"):
+					self.assertEqual(
+						importer.result.message,
+						"It has no payment method, and the Payment Method Map has no Mode of Payment for such"
+						" orders",
+					)
+
+	def test_an_order_without_a_payment_method_is_booked_by_the_row_without_one(self):
+		# Made in wp-admin with N/A, which WooCommerce leaves empty, and the doctype may give as None
+		for payment_method in ("", None):
+			with self.subTest(payment_method=payment_method):
+				importer = make_importer(
+					doc=make_import(no_method_row("Cash")),
+					wc_order=make_order(
+						payment_method=payment_method, payment_method_title="", transaction_id=""
+					),
+				)
+				stubs = self.run_steps(importer)
+
+				self.assertEqual(importer.result.result, RESULT_PAID)
+				method = stubs.make_payment_entry.call_args.args[1]
+				self.assertEqual((method.woocommerce_payment_method, method.mode_of_payment), (None, "Cash"))
 
 	def test_a_mode_of_payment_without_an_account_is_skipped(self):
 		importer = make_importer()
@@ -666,6 +706,16 @@ class TestImportedDocuments(IntegrationTestCase):
 		payment_entry.set_bank_account_data.assert_not_called()
 		self.assertEqual(payment_entry.reference_no, "x" * 140)
 
+	def test_a_payment_without_a_transaction_or_method_names_the_order(self):
+		# ERPNext refuses a payment to a Bank account without a reference, and an order made in wp-admin with N/A
+		# has nothing else to name
+		method = _dict(mode_of_payment="Wire Transfer", bank_account=None)
+		payment_entry, _get = self.make_payment(
+			method, transaction_id="", payment_method_title="", payment_method=""
+		)
+
+		self.assertEqual(payment_entry.reference_no, "1007")
+
 	def test_a_payment_in_another_currency_takes_the_rates_of_its_day(self):
 		method = make_import().payment_method_map[0]
 		payment_entry, _get = self.make_payment(method, currencies=("EUR", "PLN"))
@@ -750,6 +800,23 @@ class TestOrderImportForm(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			self.validate(doc, bank_account=self.bank_account())
 
+	def test_the_row_without_a_payment_method_is_titled_and_kept_once(self):
+		# Typed in the form, where Title is read-only, or emptied there after it was a gateway's
+		doc = make_import(
+			{"woocommerce_payment_method": " ", "woocommerce_payment_method_title": "Bank transfer"}
+		)
+		self.validate(doc, bank_account=self.bank_account())
+		row = doc.payment_method_map[2]
+		self.assertEqual(
+			(row.woocommerce_payment_method, row.woocommerce_payment_method_title), ("", "No payment method")
+		)
+		self.assertIs(doc.get_payment_method_row(None), row)
+		self.assertIs(doc.get_payment_method_row(" "), row)
+
+		doc.append("payment_method_map", {"woocommerce_payment_method": None})
+		with self.assertRaisesRegex(frappe.ValidationError, "more than one row without a payment method"):
+			self.validate(doc, bank_account=self.bank_account())
+
 	def test_the_range_runs_forward(self):
 		with self.assertRaises(frappe.ValidationError):
 			self.validate(make_import(created_from="2026-06-30", created_to="2026-01-01"))
@@ -775,46 +842,85 @@ class TestOrderImportForm(IntegrationTestCase):
 			],
 		)
 
-	def test_the_first_import_of_a_shop_starts_with_its_gateways(self):
-		doc = frappe.get_doc({"doctype": "WooCommerce Order Import", "woocommerce_server": SERVER})
-		with (
-			patch.object(frappe, "get_all", return_value=[]),
-			patch.object(type(doc), "fetch_payment_methods", return_value=({"bacs": "Bank transfer"}, None)),
-		):
-			doc.add_payment_methods()
+	def shop(self, gateways: dict[str, str], error: str | None = None):
+		"""
+		The shop's server, whose gateways are read as they are, or not at all with an error
+		"""
+		server = MagicMock()
+		server.fetch_payment_methods.return_value = (dict(gateways), error)
+		return patch.object(frappe, "get_doc", return_value=server)
 
-		self.assertEqual(
-			[
-				(row.woocommerce_payment_method, row.woocommerce_payment_method_title, row.mode_of_payment)
-				for row in doc.payment_method_map
-			],
-			[("bacs", "Bank transfer", None)],
-		)
+	def test_the_first_import_of_a_shop_starts_with_its_gateways(self):
+		cases = {
+			# wp-admin's two choices that aren't gateways come after them
+			"read": (
+				{"bacs": "Bank transfer"},
+				None,
+				[("bacs", "Bank transfer"), ("", "No payment method"), ("other", "Other")],
+			),
+			# They are known without the shop
+			"not read": ({}, "WooCommerce returned 503", [("", "No payment method"), ("other", "Other")]),
+			"with a gateway called other": (
+				{"other": "Pay later"},
+				None,
+				[("other", "Pay later"), ("", "No payment method")],
+			),
+		}
+		for case, (gateways, error, expected) in cases.items():
+			with self.subTest(case):
+				doc = frappe.get_doc({"doctype": "WooCommerce Order Import", "woocommerce_server": SERVER})
+				with patch.object(frappe, "get_all", return_value=[]), self.shop(gateways, error):
+					doc.add_payment_methods()
+
+				self.assertEqual(
+					[
+						(
+							row.woocommerce_payment_method,
+							row.woocommerce_payment_method_title,
+							row.mode_of_payment,
+						)
+						for row in doc.payment_method_map
+					],
+					[(*row, None) for row in expected],
+				)
 
 	def test_missing_payment_methods_leave_the_mapped_ones(self):
 		doc = make_import()
-		with patch.object(
-			type(doc),
-			"fetch_payment_methods",
-			return_value=({"stripe": "Card", "cod": "Cash on delivery", "bacs": ""}, None),
-		):
+		with self.shop({"stripe": "Card", "cod": "Cash on delivery", "bacs": ""}):
 			result = doc.get_missing_payment_method_rows()
 
 		self.assertEqual(
 			result,
 			{
-				"rows": [{"woocommerce_payment_method": "bacs", "woocommerce_payment_method_title": "bacs"}],
+				"rows": [
+					{"woocommerce_payment_method": "bacs", "woocommerce_payment_method_title": "bacs"},
+					{
+						"woocommerce_payment_method": "",
+						"woocommerce_payment_method_title": "No payment method",
+					},
+					{"woocommerce_payment_method": "other", "woocommerce_payment_method_title": "Other"},
+				],
 				"error": None,
 			},
 		)
 		self.assertEqual(doc.get_payment_method_row("stripe").mode_of_payment, "Credit Card")
 		self.assertIsNone(doc.get_payment_method_row("paypal"))
+		# Nothing maps the orders without a method yet
+		self.assertIsNone(doc.get_payment_method_row(""))
+
+	def test_wp_admins_choices_are_added_once(self):
+		# The empty method of a row comes from the form as None
+		doc = make_import(no_method_row("Cash"), {"woocommerce_payment_method": "other"})
+		with self.shop({}, "WooCommerce returned 503"):
+			self.assertEqual(
+				doc.get_missing_payment_method_rows(), {"rows": [], "error": "WooCommerce returned 503"}
+			)
 
 
 class TestCountingOrdersToImport(IntegrationTestCase):
-	def count(self, records=None, error=None):
+	def count(self, records=None, error=None, doc=None):
 		with (
-			patch.object(frappe, "get_doc", return_value=make_import()),
+			patch.object(frappe, "get_doc", return_value=doc or make_import()),
 			patch.object(
 				order_import, "list_orders_to_import", return_value=records, side_effect=error
 			) as list_orders,
@@ -861,6 +967,19 @@ class TestCountingOrdersToImport(IntegrationTestCase):
 		self.assertEqual(
 			list_orders.call_args.args[1], ["name", "payment_method", "payment_method_title", "total"]
 		)
+
+	def test_orders_without_a_payment_method_are_counted_in_once_their_row_books_them(self):
+		records = [
+			{"name": order_name(5), "payment_method": "", "payment_method_title": "", "total": 20.0},
+			{"name": order_name(6), "payment_method": None, "payment_method_title": None, "total": 30.0},
+		]
+
+		result, _list_orders = self.count(records, doc=make_import(no_method_row("Cash")))
+		self.assertEqual(result, {"total": 2, "skipped": [], "error": None})
+
+		# A row without a Mode of Payment still skips them
+		result, _list_orders = self.count(records, doc=make_import(no_method_row()))
+		self.assertEqual(result["skipped"], [{"payment_method": "", "title": None, "orders": 2}])
 
 	def test_a_shop_that_can_not_be_read_is_said_rather_than_raised(self):
 		with patch.object(frappe, "log_error") as log_error:

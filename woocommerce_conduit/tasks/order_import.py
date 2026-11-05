@@ -543,10 +543,16 @@ class OrderImport(SynchroniseSalesOrder):
 		method = account = None
 		if flt(wc_order.total) > 0:
 			method = get_booking_row(self.order_import, wc_order)
+			if not method and not cstr(wc_order.payment_method).strip():
+				return self.skip(
+					_(
+						"It has no payment method, and the Payment Method Map has no Mode of Payment for such orders"
+					)
+				)
 			if not method:
 				return self.skip(
 					_("It was paid with {0}, which has no Mode of Payment in the Payment Method Map").format(
-						wc_order.payment_method_title or wc_order.payment_method or _("no payment method")
+						wc_order.payment_method_title or wc_order.payment_method
 					)
 				)
 			account = get_mode_of_payment_account(method.mode_of_payment, self.order_import.company)
@@ -657,8 +663,13 @@ class OrderImport(SynchroniseSalesOrder):
 		payment_entry.posting_date = paid_on
 		set_exchange_rates(payment_entry, invoice)
 		payment_entry.mode_of_payment = method.mode_of_payment
+		# ERPNext refuses a payment to a Bank account without one, and an order made in wp-admin without a payment
+		# method has neither a transaction nor a method to name
 		payment_entry.reference_no = cstr(
-			wc_order.get("transaction_id") or wc_order.payment_method_title or wc_order.payment_method
+			wc_order.get("transaction_id")
+			or wc_order.payment_method_title
+			or wc_order.payment_method
+			or self.order_number
 		)[:REFERENCE_NO_LENGTH]
 		# get_payment_entry gives it the company's default Bank Account, which a cash payment must not carry
 		payment_entry.bank_account = method.bank_account or None
