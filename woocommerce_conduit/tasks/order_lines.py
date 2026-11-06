@@ -438,9 +438,11 @@ class SalesOrderLinesMixin:
 		"""
 		Give each line the Item Tax Template ERPNext gives it, from its Item or Item Group and the Sales Order's
 		tax category, so shipping and fees can be taxed at the rates of the goods. It is the pass ERPNext's
-		validate runs, which only fills a template a line doesn't have.
+		validate runs (`set_price_list_and_item_details`), which only fills a template a line doesn't have. The
+		exchange rates come first, as there: ERPNext refuses to look a line up in another currency than the
+		company's while the order has no rate.
 		"""
-		sales_order.set_missing_item_details(for_validate=True)
+		sales_order.set_price_list_and_item_details(for_validate=True)
 
 	def check_totals(self, sales_order: SyncedOrder) -> str | None:
 		"""

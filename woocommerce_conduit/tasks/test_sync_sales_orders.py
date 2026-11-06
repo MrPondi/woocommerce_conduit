@@ -2132,6 +2132,30 @@ class TestNewSalesOrderLines(IntegrationTestCase):
 		default = frappe.new_doc("Sales Order").selling_price_list
 		self.assertEqual(self.price_list_of(None), (default, [default]))
 
+	def test_the_lines_are_looked_up_with_the_orders_exchange_rates(self):
+		# ERPNext refuses to look a line up in another currency than the company's while the order has no rate,
+		# so its validate sets the rates first
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sales_order = frappe.new_doc("Sales Order")
+		passes = []
+		with (
+			patch.object(
+				type(sales_order),
+				"set_price_list_currency",
+				autospec=True,
+				side_effect=lambda _sales_order, side: passes.append(("rates", side)),
+			),
+			patch.object(
+				type(sales_order),
+				"set_missing_item_details",
+				autospec=True,
+				side_effect=lambda _sales_order, for_validate=False: passes.append(("lines", for_validate)),
+			),
+		):
+			sync.set_line_tax_templates(sales_order)
+
+		self.assertEqual(passes, [("rates", "Selling"), ("lines", True)])
+
 	def test_lines_and_charges_of_a_new_sales_order(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		sync.woocommerce_order = _dict(
