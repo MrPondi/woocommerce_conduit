@@ -29,8 +29,10 @@ from woocommerce_conduit.tasks.order_lines import (
 	build_charges,
 	get_line_rate,
 	get_product_id,
+	get_vat_shares,
 	rates_match,
 	totals_differ,
+	woocommerce_charged_tax,
 )
 from woocommerce_conduit.tasks.order_status import (
 	enqueue_status_push_from_hook,
@@ -1397,7 +1399,7 @@ class TestCharges(IntegrationTestCase):
 	def server(self, **values):
 		return _dict({"freight_and_forwarding_account": "Freight", **values})
 
-	VAT = [("VAT", 21.0)]  # noqa: RUF012
+	VAT = [(1, [("VAT", 21.0)])]  # noqa: RUF012
 
 	def test_net_charges_get_the_vat_woocommerce_charged(self):
 		charges = build_charges(self.order(), self.server(fee_account="Fees"), True, self.VAT, False)
@@ -1435,7 +1437,7 @@ class TestCharges(IntegrationTestCase):
 	def test_shipping_rule_keeps_the_vat_of_inclusive_shipping(self):
 		# A shop that leaves taxes to ERPNext, with prices that include the VAT
 		order = self.order(shipping_total=20, shipping_tax=0, fee_lines="[]", tax_lines="[]")
-		charges = build_charges(order, self.server(), False, [("VAT", 23.0)], True)
+		charges = build_charges(order, self.server(), False, [(1, [("VAT", 23.0)])], True)
 		self.assertEqual([(c["account_head"], c["tax_amount"]) for c in charges], [("VAT", 3.74)])
 
 	def test_inclusive_charges_have_the_vat_taken_out(self):
@@ -1446,7 +1448,7 @@ class TestCharges(IntegrationTestCase):
 			fee_lines=json.dumps([{"name": "Gift wrap", "total": "1.23", "total_tax": "0"}]),
 			tax_lines="[]",
 		)
-		charges = build_charges(order, self.server(), True, [("VAT", 23.0)], True)
+		charges = build_charges(order, self.server(), True, [(1, [("VAT", 23.0)])], True)
 
 		self.assertEqual(
 			[(c["account_head"], c["tax_amount"]) for c in charges],
@@ -1456,7 +1458,7 @@ class TestCharges(IntegrationTestCase):
 
 	def test_inclusive_charges_woocommerce_taxed_have_its_vat_taken_out(self):
 		order = self.order(shipping_total=16.26, shipping_tax=3.74, fee_lines="[]")
-		charges = build_charges(order, self.server(), True, [("VAT", 23.0)], True)
+		charges = build_charges(order, self.server(), True, [(1, [("VAT", 23.0)])], True)
 		self.assertEqual(
 			[(c["account_head"], c["tax_amount"]) for c in charges], [("Freight", 16.26), ("VAT", 3.74)]
 		)
@@ -1468,19 +1470,119 @@ class TestCharges(IntegrationTestCase):
 			shipping_tax=0,
 			fee_lines=json.dumps([{"name": "Gift wrap", "total": "1.23", "total_tax": "0"}]),
 		)
-		charges = build_charges(order, self.server(), True, [("VAT", 23.0)], True)
+		charges = build_charges(order, self.server(), True, [(1, [("VAT", 23.0)])], True)
 		self.assertEqual(
 			[(c["account_head"], c["tax_amount"]) for c in charges], [("Freight", 20), ("Freight", 1.23)]
 		)
 
 	def test_shipping_rule_books_no_vat_on_shipping_the_shop_left_untaxed(self):
 		order = self.order(shipping_total=20, shipping_tax=0, fee_lines="[]")
-		self.assertEqual(build_charges(order, self.server(), False, [("VAT", 23.0)], True), [])
+		self.assertEqual(build_charges(order, self.server(), False, [(1, [("VAT", 23.0)])], True), [])
 
 	def test_inclusive_charges_without_vat_rows_stay_whole(self):
 		order = self.order(shipping_total=20, shipping_tax=0, fee_lines="[]")
-		charges = build_charges(order, self.server(), True, [], True)
+		charges = build_charges(order, self.server(), True, [(1, [])], True)
 		self.assertEqual([(c["account_head"], c["tax_amount"]) for c in charges], [("Freight", 20)])
+
+	def untaxed_order(self, **values):
+		# A shop that leaves taxes to ERPNext, with prices that include the VAT
+		return self.order(
+			**{"shipping_total": 20, "shipping_tax": 0, "fee_lines": "[]", "tax_lines": "[]", **values}
+		)
+
+	def test_charges_take_the_rate_of_the_goods(self):
+		charges = build_charges(self.untaxed_order(), self.server(), True, [(100, [("VAT", 8.0)])], True)
+		self.assertEqual(
+			[(c["account_head"], c["tax_amount"]) for c in charges], [("Freight", 18.52), ("VAT", 1.48)]
+		)
+
+	def test_a_mixed_cart_splits_the_charges_by_the_value_of_its_goods(self):
+		# 300 of goods at 23% and 100 at 8% on one VAT account: 15 of the shipping at 23%, 5 at 8%
+		shares = [(300, [("VAT", 23.0)]), (100, [("VAT", 8.0)])]
+		charges = build_charges(self.untaxed_order(), self.server(), True, shares, True)
+		self.assertEqual(
+			[(c["account_head"], c["tax_amount"]) for c in charges], [("Freight", 16.83), ("VAT", 3.17)]
+		)
+
+	def test_a_mixed_cart_books_the_vat_on_the_account_of_each_rate(self):
+		shares = [
+			(300, [("VAT 23%", 23.0), ("VAT 8%", 0.0)]),
+			(100, [("VAT 23%", 0.0), ("VAT 8%", 8.0)]),
+		]
+		charges = build_charges(self.untaxed_order(), self.server(), True, shares, True)
+		self.assertEqual(
+			[(c["account_head"], c["tax_amount"]) for c in charges],
+			[("Freight", 16.83), ("VAT 23%", 2.8), ("VAT 8%", 0.37)],
+		)
+		self.assertAlmostEqual(sum(c["tax_amount"] for c in charges), 20)
+
+	def test_tax_lines_at_zero_percent_are_no_tax(self):
+		# A shop with WooCommerce's rates at 0%, whose tax lines charge nothing: the VAT is ERPNext's
+		zero_rate = {
+			"rate_id": 1,
+			"label": "VAT",
+			"rate_percent": 0,
+			"tax_total": "0.00",
+			"shipping_tax_total": "0.00",
+		}
+		order = self.untaxed_order(
+			tax_lines=json.dumps([zero_rate]),
+			fee_lines=json.dumps([{"name": "Gift wrap", "total": "1.23", "total_tax": "0"}]),
+		)
+		charges = build_charges(order, self.server(), True, [(1, [("VAT", 23.0)])], True)
+		self.assertEqual(
+			[(c["account_head"], c["tax_amount"]) for c in charges],
+			[("Freight", 16.26), ("Freight", 1.0), ("VAT", 3.97)],
+		)
+
+	def test_woocommerce_charged_tax(self):
+		def charged(*tax_lines):
+			return woocommerce_charged_tax(_dict(tax_lines=json.dumps(list(tax_lines))))
+
+		self.assertFalse(charged())
+		self.assertFalse(charged({"rate_percent": 0, "tax_total": "0.00", "shipping_tax_total": "0.00"}))
+		self.assertTrue(charged({"rate_percent": 0, "tax_total": "3.99", "shipping_tax_total": "0.00"}))
+		self.assertTrue(charged({"rate_percent": 0, "tax_total": "0.00", "shipping_tax_total": "1.05"}))
+		# An order of goods that cost nothing, at a rate that taxes
+		self.assertTrue(charged({"rate_percent": 23, "tax_total": "0.00", "shipping_tax_total": "0.00"}))
+
+
+class TestVatShares(IntegrationTestCase):
+	RATES = {"Standard": [("VAT", 23.0)], "Reduced": [("VAT", 8.0)], None: [("VAT", 23.0)]}  # noqa: RUF012
+	SERVER = _dict(default_item_tax_template="Standard")
+
+	def shares(self, rows, tax_inclusive=True):
+		with patch.object(order_lines, "get_vat_rates", side_effect=lambda _server, name: self.RATES[name]):
+			return get_vat_shares(self.SERVER, rows, tax_inclusive)
+
+	def test_goods_are_grouped_by_their_rates_and_weighed_net(self):
+		rows = [
+			_dict(item_tax_template="Standard", rate=123, qty=2),
+			_dict(item_tax_template="Reduced", rate=108, qty=1),
+			# No template: the template's own rates, the same as Standard's
+			_dict(item_tax_template=None, rate=12.3, qty=1),
+		]
+		self.assertEqual(self.shares(rows), [(210.0, [("VAT", 23.0)]), (100.0, [("VAT", 8.0)])])
+
+	def test_net_prices_are_weighed_as_they_are(self):
+		rows = [
+			_dict(item_tax_template="Standard", rate=100, qty=2),
+			_dict(item_tax_template="Reduced", rate=50, qty=1),
+		]
+		self.assertEqual(
+			self.shares(rows, tax_inclusive=False), [(200.0, [("VAT", 23.0)]), (50.0, [("VAT", 8.0)])]
+		)
+
+	def test_free_goods_weigh_nothing(self):
+		rows = [
+			_dict(item_tax_template="Reduced", rate=0, qty=1),
+			_dict(item_tax_template="Standard", rate=12.3, qty=1),
+		]
+		self.assertEqual(self.shares(rows), [(10.0, [("VAT", 23.0)])])
+
+	def test_without_goods_of_any_value_the_default_template_taxes_the_charges(self):
+		rows = [_dict(item_tax_template="Reduced", rate=0, qty=1)]
+		self.assertEqual(self.shares(rows), [(1.0, [("VAT", 23.0)])])
 
 
 class TestLines(IntegrationTestCase):
@@ -1771,6 +1873,7 @@ class TestNewSalesOrderLines(IntegrationTestCase):
 		with (
 			patch.object(sync, "get_wc_server", return_value=server),
 			patch.object(sync, "build_item_rows", return_value=(rows, ["one issue"])),
+			patch.object(sync, "set_line_tax_templates"),
 		):
 			sync.set_items_in_sales_order(sales_order)
 
@@ -1779,12 +1882,12 @@ class TestNewSalesOrderLines(IntegrationTestCase):
 		self.assertEqual([tax.description for tax in sales_order.taxes], ["Shipping"])
 		self.assertEqual(sync.line_issues, ["one issue"])
 
-	def test_inclusive_shipping_has_its_vat_taken_out(self):
+	def test_inclusive_shipping_has_the_vat_of_the_goods_taken_out(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		sync.woocommerce_order = _dict(
 			name=f"{SERVER}~12",
 			woocommerce_server=SERVER,
-			line_items=json.dumps([line(1, 10, 1, 123)]),
+			line_items=json.dumps([line(1, 10, 1, 108)]),
 			shipping_total=20,
 			shipping_tax=0,
 			fee_lines="[]",
@@ -1795,19 +1898,27 @@ class TestNewSalesOrderLines(IntegrationTestCase):
 			freight_and_forwarding_account="Freight",
 			default_item_tax_template="VAT 23%",
 		)
-		rows = [{"item_code": "MUG", "qty": 1, "rate": 100, "woocommerce_line_item_id": "1"}]
+		rows = [{"item_code": "BOOK", "qty": 1, "rate": 108, "woocommerce_line_item_id": "1"}]
+		rates = {"VAT 23%": [("VAT", 23.0)], "VAT 8%": [("VAT", 8.0)]}
+
+		def set_line_tax_templates(sales_order):
+			# ERPNext gives the line its Item's template
+			for row in sales_order.items:
+				row.item_tax_template = "VAT 8%"
+
 		with (
 			patch.object(sync, "get_wc_server", return_value=server),
 			patch.object(sync, "build_item_rows", return_value=(rows, [])),
-			patch.object(order_lines, "get_vat_rates", return_value=[("VAT", 23.0)]) as get_vat_rates,
+			patch.object(sync, "set_line_tax_templates", side_effect=set_line_tax_templates),
+			patch.object(order_lines, "get_vat_rates", side_effect=lambda _server, name: rates[name]),
 			patch.object(order_lines, "prices_include_tax", return_value=True),
 		):
 			sync.set_items_in_sales_order(sales_order)
 
-		get_vat_rates.assert_called_once_with(server, "VAT 23%")
+		# At the 8% of the book, not the 23% of the default template
 		self.assertEqual(
 			[(tax.account_head, tax.tax_amount) for tax in sales_order.taxes],
-			[("Freight", 16.26), ("VAT", 3.74)],
+			[("Freight", 18.52), ("VAT", 1.48)],
 		)
 
 	def test_an_order_without_lines_or_warehouse_is_an_error(self):

@@ -73,3 +73,26 @@ def split_vat(gross, vat_rates: list[tuple[str, float]]) -> tuple[float, list[tu
 		account, _amount = vat[-1]
 		vat[-1] = (account, flt(flt(gross) - net - sum(amount for _account, amount in vat[:-1]), 2))
 	return net, vat
+
+
+def split_vat_by_share(
+	gross, shares: list[tuple[float, list[tuple[str, float]]]]
+) -> tuple[float, list[tuple[str, float]]]:
+	"""
+	A gross amount split between shares, each a weight and the VAT rates it is taxed at, as its net amount and
+	the VAT on each account. Each share takes its part of the gross by its weight and the last what is left,
+	so the parts add up to it exactly. An account can come more than once.
+	"""
+	shares = [(flt(weight), vat_rates) for weight, vat_rates in shares if flt(weight) > 0]
+	if not shares:
+		return split_vat(gross, [])
+	total_weight = sum(weight for weight, _vat_rates in shares)
+	left = flt(gross)
+	net, vat = 0.0, []
+	for index, (weight, vat_rates) in enumerate(shares):
+		part = left if index == len(shares) - 1 else flt(flt(gross) * weight / total_weight, 2)
+		left = flt(left - part, 2)
+		part_net, part_vat = split_vat(part, vat_rates)
+		net += part_net
+		vat.extend(part_vat)
+	return flt(net, 2), vat

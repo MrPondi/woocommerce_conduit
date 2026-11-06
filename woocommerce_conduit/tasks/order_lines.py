@@ -9,7 +9,7 @@ from frappe.utils import cstr, flt
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname, sanitize_text
 from woocommerce_conduit.tasks.sync import unescape_text
 from woocommerce_conduit.tasks.sync_items import run_item_sync
-from woocommerce_conduit.tasks.taxes import get_vat_rates, prices_include_tax, split_vat
+from woocommerce_conduit.tasks.taxes import get_vat_rates, prices_include_tax, split_vat_by_share, to_net
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
 )
@@ -110,24 +110,67 @@ def actual_charge(amount, account: str | None, description: str) -> dict:
 	}
 
 
+def woocommerce_charged_tax(wc_order) -> bool:
+	"""
+	Whether WooCommerce worked out taxes for the order. An EU shop shows gross prices and leaves the VAT to
+	ERPNext: its taxes are off and the order has no tax lines, or they are at 0% and its tax lines charge
+	nothing.
+	"""
+	return any(
+		flt(tax.get("rate_percent")) or flt(tax.get("tax_total")) or flt(tax.get("shipping_tax_total"))
+		for tax in get_json_lines(wc_order, "tax_lines")
+	)
+
+
+def get_vat_shares(wc_server, rows, tax_inclusive: bool) -> list[tuple[float, list[tuple[str, float]]]]:
+	"""
+	The VAT rates the order's goods are taxed at, each with the net value of its goods, from each line's
+	Item Tax Template. Shipping and fees charged to the buyer are part of what the goods cost, so they are
+	taxed at the goods' rates, split by that value. Without goods worth anything, at the rates of the default
+	Item Tax Template.
+	"""
+	rates_of_template: dict[str | None, list[tuple[str, float]]] = {}
+	shares: dict[tuple[tuple[str, float], ...], float] = {}
+	for row in rows:
+		template = row.get("item_tax_template")
+		if template not in rates_of_template:
+			rates_of_template[template] = get_vat_rates(wc_server, template)
+		vat_rates = rates_of_template[template]
+		value = flt(row.get("rate")) * flt(row.get("qty"))
+		if tax_inclusive:
+			value = to_net(value, sum(rate for _account, rate in vat_rates))
+		if value > 0:
+			shares[tuple(vat_rates)] = shares.get(tuple(vat_rates), 0.0) + value
+	if not shares:
+		return [(1.0, get_vat_rates(wc_server, wc_server.default_item_tax_template))]
+	return [(value, list(vat_rates)) for vat_rates, value in shares.items()]
+
+
 def build_charges(
-	wc_order, wc_server, with_shipping: bool, vat_rates: list[tuple[str, float]], tax_inclusive: bool
+	wc_order,
+	wc_server,
+	with_shipping: bool,
+	vat_shares: list[tuple[float, list[tuple[str, float]]]],
+	tax_inclusive: bool,
 ) -> list[dict]:
 	"""
 	The rows of the Sales Taxes and Charges that WooCommerce charged on top of the lines: shipping and
-	fees, and the VAT on them. The template taxes the lines, but not these. `vat_rates` are the account and
-	rate of each VAT row of the template. Without `with_shipping` a Shipping Rule works the shipping out,
-	and only its VAT is booked here, as ERPNext's rule charges none.
+	fees, and the VAT on them. The template taxes the lines, but not these. `vat_shares` are the VAT rates
+	of the order's goods, each with its weight (`get_vat_shares`), each rate the account and rate of a VAT
+	row of the template. Without `with_shipping` a Shipping Rule works the shipping out, and only its VAT is
+	booked here, as ERPNext's rule charges none.
 
 	When the template's VAT is included in the rate, so it is in shipping and fees, and it is taken out of
-	them at these rates: ERPNext can't include tax in an Actual charge. A charge that WooCommerce put no tax
-	on, on an order it taxed, was left untaxed by the shop, and is booked whole. Otherwise they are net, and
-	the VAT on them is what WooCommerce charged.
+	them at the goods' rates, split by their weights: ERPNext can't include tax in an Actual charge. A
+	charge that WooCommerce put no tax on, on an order it charged tax on, was left untaxed by the shop, and
+	is booked whole. Otherwise they are net, and the VAT on them is what WooCommerce charged, on the
+	template's first VAT row.
 	"""
 	freight_account = wc_server.freight_and_forwarding_account
 	fee_account = wc_server.get("fee_account") or freight_account
-	# An order without tax lines is one WooCommerce worked out no taxes for, so its prices include the VAT
-	woocommerce_taxed = bool(get_json_lines(wc_order, "tax_lines"))
+	first_vat_account = next((vat_rates[0][0] for _weight, vat_rates in vat_shares if vat_rates), None)
+	# An order WooCommerce charged no tax on has prices that include the VAT
+	woocommerce_taxed = woocommerce_charged_tax(wc_order)
 
 	amounts = [
 		(wc_order.shipping_total, wc_order.shipping_tax, freight_account, _("Shipping"), with_shipping)
@@ -141,11 +184,11 @@ def build_charges(
 	vat = {}
 	for amount, tax, account, description, charged in amounts:
 		if tax_inclusive and (flt(tax) or not woocommerce_taxed):
-			amount, tax_rows = split_vat(flt(amount) + flt(tax), vat_rates)
+			amount, tax_rows = split_vat_by_share(flt(amount) + flt(tax), vat_shares)
 		elif tax_inclusive:
 			tax_rows = []
 		else:
-			tax_rows = [(vat_rates[0][0] if vat_rates else freight_account, flt(tax))]
+			tax_rows = [(first_vat_account or freight_account, flt(tax))]
 		if charged and flt(amount):
 			charges.append(actual_charge(amount, account, description))
 		for tax_account, tax_amount in tax_rows:
@@ -286,19 +329,30 @@ class SalesOrderLinesMixin:
 		# Adds the rows of the template, which it only does while there are no taxes
 		new_sales_order.taxes_and_charges = wc_server.sales_taxes_and_charges_template
 		new_sales_order.set_missing_lead_customer_details()
+		self.set_line_tax_templates(new_sales_order)
 
-		# Shipping and fees are taxed at the rate of the default Item Tax Template, unless the shop left them
-		# untaxed. A Shipping Rule charges the shipping itself, without VAT, so only its VAT is booked here.
+		# Shipping and fees charged to the buyer are part of what the goods cost, so they are taxed at the
+		# goods' rates, split by their value, unless the shop left them untaxed. A Shipping Rule charges the
+		# shipping itself, without VAT, so only its VAT is booked here.
+		tax_inclusive = prices_include_tax(wc_server)
 		for charge in build_charges(
 			self.woocommerce_order,
 			wc_server,
 			with_shipping=not new_sales_order.shipping_rule,
-			vat_rates=get_vat_rates(wc_server, wc_server.default_item_tax_template),
-			tax_inclusive=prices_include_tax(wc_server),
+			vat_shares=get_vat_shares(wc_server, new_sales_order.items, tax_inclusive),
+			tax_inclusive=tax_inclusive,
 		):
 			new_sales_order.append("taxes", charge)
 
 		self.line_issues = issues
+
+	def set_line_tax_templates(self, sales_order: SyncedOrder) -> None:
+		"""
+		Give each line the Item Tax Template ERPNext gives it, from its Item or Item Group and the Sales Order's
+		tax category, so shipping and fees can be taxed at the rates of the goods. It is the pass ERPNext's
+		validate runs, which only fills a template a line doesn't have.
+		"""
+		sales_order.set_missing_item_details(for_validate=True)
 
 	def check_totals(self, sales_order: SyncedOrder) -> str | None:
 		"""
