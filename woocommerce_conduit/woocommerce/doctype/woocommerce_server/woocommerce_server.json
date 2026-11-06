@@ -337,7 +337,7 @@
   },
   {
    "depends_on": "eval: doc.enabled_shipping_methods",
-   "description": "A new Sales Order gets the Shipping Rule of its order's shipping method. A method without one here is charged as WooCommerce charged it.",
+   "description": "A new Sales Order gets the Shipping Rule of its order's shipping method. A method without one here is charged as WooCommerce charged it. Add Missing Shipping Methods reads only the shop's zones: type a method no zone has, such as local pickup in the block checkout (<code>pickup_location</code>), by the method id that a WooCommerce Order shows under Shipping lines.",
    "fieldname": "shipping_rule_map",
    "fieldtype": "Table",
    "label": "Shipping Method Map",
@@ -540,7 +540,7 @@
    "link_fieldname": "woocommerce_server"
   }
  ],
- "modified": "2026-11-05 18:00:00.000000",
+ "modified": "2026-11-06 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "WooCommerce",
  "name": "WooCommerce Server",
