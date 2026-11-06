@@ -227,6 +227,29 @@ def find_item_code(woocommerce_server: str, product_id: str) -> str | None:
 	return rows[0].parent if rows else None
 
 
+def get_sales_order_price_list(wc_server, currency: str | None, customer_address: str | None) -> str | None:
+	"""
+	The Price List of a new Sales Order: the server's, which the shop's regular prices are in, so a line's
+	discount is the shop's sale or coupon against its regular price. None leaves the default that new_doc
+	gave it (Selling Settings'): when the server has none, when ERPNext would refuse the server's on the Sales
+	Order (disabled, not for selling, or not for the country of its billing Address), or when it is in
+	another currency than the order, whose prices it would convert at ERPNext's rate rather than the shop's.
+	"""
+	name = wc_server.get("price_list")
+	if not name:
+		return None
+	price_list = frappe.get_cached_doc("Price List", name)
+	if not (price_list.enabled and price_list.selling) or price_list.currency != currency:
+		return None
+	# As ERPNext checks it (validate_price_list_country): the country of the billing Address, when the Sales
+	# Order has one with a country
+	if countries := {row.country for row in price_list.get("countries") or []}:
+		country = frappe.db.get_value("Address", customer_address, "country") if customer_address else None
+		if country and country not in countries:
+			return None
+	return name
+
+
 def get_price_issues(rows, wc_server, price_list: str | None) -> list[str]:
 	"""
 	What to tell of the Items of these lines that have no price in the Sales Order's Price List, when that is
@@ -370,7 +393,7 @@ class SalesOrderLinesMixin:
 
 	def set_items_in_sales_order(self, new_sales_order: SyncedOrder):
 		"""
-		The lines, taxes and charges of a new Sales Order
+		The price list, lines, taxes and charges of a new Sales Order
 		"""
 		wc_server = self.get_wc_server()
 		if not wc_server.warehouse:
@@ -380,6 +403,12 @@ class SalesOrderLinesMixin:
 
 		# The prices are WooCommerce's, ERPNext's pricing rules must not change them
 		new_sales_order.ignore_pricing_rule = 1
+		# Against the shop's regular prices. Set before ERPNext first looks the lines up (set_line_tax_templates),
+		# which gives each its Price List Rate for good.
+		if price_list := get_sales_order_price_list(
+			wc_server, new_sales_order.currency, new_sales_order.customer_address
+		):
+			new_sales_order.selling_price_list = price_list
 		rows, issues = self.build_item_rows(wc_server, new_sales_order.delivery_date)
 		for row in rows:
 			new_sales_order.append("items", row)

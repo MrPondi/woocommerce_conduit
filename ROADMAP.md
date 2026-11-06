@@ -28,11 +28,11 @@ ERPNext refuses a Shipping Rule whose Valid for Countries leaves out the order's
 
 Start at: `SynchroniseSalesOrder.create_sales_order`, `WooCommerceServer.get_shipping_rule`.
 
-### The Sales Order's price list
+### Price writes from documents made by hand
 
-A synced Sales Order has Selling Settings' default price list, which `new_doc` puts on it, so the Price List Rate and the discount a line shows (a free line's 100% too) are against that list rather than the shop's prices. Decided: give it the server's Price List, which the shop's regular prices come from, so a line's discount is the shop's sale or coupon against its regular price. Keep the default when the server has no Price List, or its list is disabled, not for selling, or in another currency than the order. It changes every new Sales Order and the invoices made from them, the Order Import's too. Existing ones keep theirs.
+The sync's own documents write no Item Prices (`without_item_price_writes`), but the invoices, deliveries and returns people make from a synced Sales Order follow Stock Settings, and carry the shop's Price List. With "Update existing Price List Rate" ticked (it isn't here), each of their lines writes what the customer paid over the Item's price in that list, after a sale or coupon too, and the daily push sends it to the shop as the regular price. "Auto insert Item Price if missing" only gives an Item without a price one, which the order sync now takes from the shop first. The server form could warn while Update existing Price List Rate is ticked and the server pushes prices, or a Stock Settings hook when someone ticks it.
 
-Start at: `SynchroniseSalesOrder.create_sales_order`, `order_lines.build_item_row` (a free line's discount).
+Start at: `WooCommerceServer.onload`, `woocommerce_server.js` (`refresh`), ERPNext's `insert_item_price`.
 
 ## Customers
 
@@ -75,6 +75,12 @@ Start at: `SynchroniseItemPrice.get_erpnext_item_prices` (the connections withou
 Saving an enabled server with new keys asks the shop for its `system_status`, and any answer but a 200 reads as "WooCommerce API credentials are not valid": a shop that is down (a 5xx, once the retries are spent), a firewall or security plugin that blocks the request (403), or a REST API that is switched off (404). Only a 401 says the keys are wrong. For anything else, say what the shop answered.
 
 Start at: `WooCommerceServer.test_api_credentials`.
+
+### Keep the shop's Price List usable
+
+Synced Sales Orders carry the server's Price List (`get_sales_order_price_list`). ERPNext checks a document's Price List at every validate, so once a person disables that list, unticks Selling on it, or gives it countries that leave out a buyer's, the open Sales Orders that carry it can't be invoiced, delivered, amended or changed with Update Items (the sync's own lines update is flagged instead). ERPNext's Price List only refuses to untick Selling on a list that Selling Settings, a Customer, a Customer Group or a POS Profile has as its default, and nothing stops disabling a list or giving it countries. A Price List hook could refuse those for a list a WooCommerce Server names, or say which open Sales Orders carry it.
+
+Start at: ERPNext's `PriceList.validate_side_not_used_as_default` and `AccountsController.validate_price_list`, `hooks.py` (`doc_events`).
 
 ### Roles beyond System Manager
 

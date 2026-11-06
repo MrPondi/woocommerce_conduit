@@ -1716,6 +1716,22 @@ class TestLines(IntegrationTestCase):
 			totals.calculate_item_rate(row)
 			self.assertEqual(row.rate, rate)
 
+	def test_erpnext_shows_the_shops_sale_against_its_regular_price(self):
+		# A line keeps the rate the customer paid: under the shop's regular price it is a discount, over it a
+		# margin
+		totals = calculate_taxes_and_totals.__new__(calculate_taxes_and_totals)
+		totals.doc = _dict(ignore_pricing_rule=1)
+		for rate, discount_amount, margin in ((80, 20, 0), (120, 0, 20), (100, 0, 0)):
+			with self.subTest(rate=rate):
+				row = frappe.new_doc("Sales Order Item")
+				row.update({"price_list_rate": 100, "rate": rate})
+				row.round_floats_in(row)
+				totals.calculate_item_rate(row)
+				self.assertEqual(
+					(row.rate, row.discount_amount, row.discount_percentage, row.margin_rate_or_amount),
+					(rate, discount_amount, 0, margin),
+				)
+
 	def test_product_without_an_item_is_flagged_too(self):
 		sync = self.make([line(1, 10, 1, 5)])
 		rows, issues = self.build(sync, {})
@@ -2012,7 +2028,110 @@ class TestMissingPrices(IntegrationTestCase):
 		has_item_price.assert_not_called()
 
 
+class TestSalesOrderPriceList(IntegrationTestCase):
+	"""
+	A synced Sales Order is priced against the shop's regular prices, which are in the server's Price List
+	"""
+
+	def pick(
+		self, server_list="Shop", currency="PLN", customer_address="Buyer-Billing", country="Poland", **values
+	):
+		price_list = frappe.get_doc(
+			{
+				"doctype": "Price List",
+				"price_list_name": "Shop",
+				"enabled": 1,
+				"selling": 1,
+				"currency": "PLN",
+				**values,
+			}
+		)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=price_list) as get_cached_doc,
+			patch.object(frappe.db, "get_value", return_value=country) as get_value,
+		):
+			picked = order_lines.get_sales_order_price_list(
+				_dict(price_list=server_list), currency, customer_address
+			)
+		return picked, get_cached_doc, get_value
+
+	def test_the_servers_price_list_is_taken(self):
+		picked, get_cached_doc, _get_value = self.pick()
+		self.assertEqual(picked, "Shop")
+		get_cached_doc.assert_called_once_with("Price List", "Shop")
+
+	def test_a_server_without_a_price_list_keeps_the_default(self):
+		picked, get_cached_doc, _get_value = self.pick(server_list=None)
+		self.assertIsNone(picked)
+		get_cached_doc.assert_not_called()
+
+	def test_a_list_erpnext_would_refuse_keeps_the_default(self):
+		for values in ({"enabled": 0}, {"selling": 0, "buying": 1}):
+			with self.subTest(values=values):
+				self.assertIsNone(self.pick(**values)[0])
+
+	def test_a_list_in_another_currency_keeps_the_default(self):
+		# ERPNext would convert its prices at its own rate, not the shop's
+		self.assertIsNone(self.pick(currency="EUR")[0])
+
+	def test_a_list_for_other_countries_keeps_the_default(self):
+		# ERPNext refuses a Sales Order whose billing country the list's countries leave out
+		self.assertIsNone(self.pick(countries=[{"country": "Germany"}])[0])
+		self.assertEqual(self.pick(countries=[{"country": "Germany"}, {"country": "Poland"}])[0], "Shop")
+
+	def test_an_order_without_a_billing_country_takes_the_list(self):
+		# As ERPNext checks it: only an Address with a country counts
+		picked, _get_cached_doc, get_value = self.pick(
+			customer_address=None, countries=[{"country": "Germany"}]
+		)
+		self.assertEqual(picked, "Shop")
+		get_value.assert_not_called()
+		self.assertEqual(self.pick(country=None, countries=[{"country": "Germany"}])[0], "Shop")
+
+
 class TestNewSalesOrderLines(IntegrationTestCase):
+	def price_list_of(self, picked):
+		"""
+		The Price List a new Sales Order gets when get_sales_order_price_list picks this, and the one it had
+		when ERPNext first looked its lines up
+		"""
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sync.woocommerce_order = _dict(
+			name=f"{SERVER}~12",
+			woocommerce_server=SERVER,
+			line_items=json.dumps([line(1, 10, 2, 18)]),
+			fee_lines="[]",
+			tax_lines="[]",
+		)
+		sales_order = frappe.new_doc("Sales Order")
+		sales_order.update({"currency": "PLN", "customer_address": "Buyer-Billing"})
+		server = make_server(warehouse="Stores", freight_and_forwarding_account="Freight")
+		rows = [{"item_code": "MUG", "qty": 2, "rate": 9, "woocommerce_line_item_id": "1"}]
+		looked_up = []
+		with (
+			patch.object(sync, "get_wc_server", return_value=server),
+			patch.object(sync, "build_item_rows", return_value=(rows, [])),
+			patch.object(
+				order_lines, "get_sales_order_price_list", return_value=picked
+			) as get_sales_order_price_list,
+			patch.object(
+				sync,
+				"set_line_tax_templates",
+				side_effect=lambda sales_order: looked_up.append(sales_order.selling_price_list),
+			),
+		):
+			sync.set_items_in_sales_order(sales_order)
+		get_sales_order_price_list.assert_called_once_with(server, "PLN", "Buyer-Billing")
+		return sales_order.selling_price_list, looked_up
+
+	def test_a_new_sales_order_has_the_shops_price_list_before_erpnext_looks_its_lines_up(self):
+		# ERPNext's first look gives each line its Price List Rate for good
+		self.assertEqual(self.price_list_of("Shop"), ("Shop", ["Shop"]))
+
+	def test_otherwise_it_keeps_the_default(self):
+		default = frappe.new_doc("Sales Order").selling_price_list
+		self.assertEqual(self.price_list_of(None), (default, [default]))
+
 	def test_lines_and_charges_of_a_new_sales_order(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		sync.woocommerce_order = _dict(
