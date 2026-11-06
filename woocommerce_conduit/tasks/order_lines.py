@@ -5,10 +5,16 @@ import frappe
 from erpnext.controllers.accounts_controller import update_child_qty_rate
 from frappe import _
 from frappe.utils import cstr, flt
+from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname, sanitize_text
 from woocommerce_conduit.tasks.sync import unescape_text
-from woocommerce_conduit.tasks.sync_items import run_item_sync
+from woocommerce_conduit.tasks.sync_items import (
+	add_product_prices,
+	has_item_price,
+	load_wc_product,
+	run_item_sync,
+)
 from woocommerce_conduit.tasks.taxes import get_vat_rates, prices_include_tax, split_vat_by_share, to_net
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
@@ -221,6 +227,22 @@ def find_item_code(woocommerce_server: str, product_id: str) -> str | None:
 	return rows[0].parent if rows else None
 
 
+def get_price_issues(rows, wc_server, price_list: str | None) -> list[str]:
+	"""
+	What to tell of the Items of these lines that have no price in the Sales Order's Price List, when that is
+	the shop's: the sync took none from the shop (the product is gone, or has no regular price), and ERPNext
+	adds none, as the sync holds its Item Price writes off. A person gives the Item its price.
+	"""
+	if not price_list or price_list != wc_server.get("price_list"):
+		return []
+	item_codes = dict.fromkeys(row["item_code"] for row in rows if row["item_code"] != PLACEHOLDER_ITEM)
+	return [
+		_("Item {0} has no price in Price List {1}").format(item_code, price_list)
+		for item_code in item_codes
+		if not has_item_price(item_code, price_list)
+	]
+
+
 def get_placeholder_item(wc_server) -> str:
 	"""
 	The Item for lines whose product is gone, made the first time it is needed
@@ -270,6 +292,42 @@ class SalesOrderLinesMixin:
 				)
 			except frappe.DoesNotExistError:
 				continue
+
+	def add_missing_prices(self) -> None:
+		"""
+		Give the Items of the lines their price before the Sales Order is made. ERPNext would otherwise take
+		the rate of a line whose Item has no price in the Sales Order's Price List as that price, and the rate
+		is what the customer paid. An Item without one in the server's Price List takes its product's prices
+		from the shop, as a new Item does (`add_product_prices`). A price an Item has is never changed, as
+		ERPNext's prices go to the shop. One the shop has none for, or a product it no longer has, leaves the
+		Item without one, which `get_price_issues` tells of. A read that fails is logged, and the order goes on.
+		"""
+		wc_server = self.get_wc_server()
+		if not wc_server.price_list:
+			return
+		for line in get_line_items(self.woocommerce_order):
+			product_id = get_product_id(line)
+			# Deleted products have "0", and the placeholder Item stands in for a line without an Item
+			item_code = find_item_code(wc_server.name, product_id) if product_id != "0" else None
+			if not item_code or has_item_price(item_code, wc_server.price_list):
+				continue
+			product_name = generate_woocommerce_record_name_from_domain_and_id(wc_server.name, product_id)
+			savepoint = "woocommerce_item_price"
+			frappe.db.savepoint(savepoint)
+			try:
+				add_product_prices(item_code, load_wc_product(product_name), wc_server)
+			except JobTimeoutException:
+				# An import's job stops when it runs out of time
+				raise
+			except frappe.DoesNotExistError:
+				# The shop no longer has the product
+				frappe.db.rollback(save_point=savepoint)
+			except Exception:
+				frappe.db.rollback(save_point=savepoint)
+				frappe.log_error(
+					"WooCommerce Error",
+					f"{frappe.get_traceback()}\n\nThe prices of Item {item_code} from {product_name}",
+				)
 
 	def build_item_rows(self, wc_server, delivery_date) -> tuple[list[dict], list[str]]:
 		"""
@@ -325,6 +383,7 @@ class SalesOrderLinesMixin:
 		rows, issues = self.build_item_rows(wc_server, new_sales_order.delivery_date)
 		for row in rows:
 			new_sales_order.append("items", row)
+		self.price_issues = get_price_issues(rows, wc_server, new_sales_order.selling_price_list)
 
 		# Adds the rows of the template, which it only does while there are no taxes
 		new_sales_order.taxes_and_charges = wc_server.sales_taxes_and_charges_template
@@ -395,6 +454,8 @@ class SalesOrderLinesMixin:
 			)
 			return
 
+		# Only now, so an order whose lines didn't change doesn't read the shop again
+		self.add_missing_prices()
 		existing = {cstr(row.woocommerce_line_item_id): row for row in sales_order.items}
 		trans_items = []
 		for row in wanted:
@@ -422,6 +483,7 @@ class SalesOrderLinesMixin:
 		sales_order.reload()
 		self.link_new_rows(wanted)
 
+		issues += get_price_issues(wanted, wc_server, sales_order.selling_price_list)
 		if issue := (issues and "; ".join(issues)) or self.check_totals(sales_order):
 			self.flag_sync_issue(issue)
 

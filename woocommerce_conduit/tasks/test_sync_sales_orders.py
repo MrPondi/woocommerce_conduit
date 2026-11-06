@@ -13,6 +13,7 @@ import frappe
 from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
+from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit import endpoint
 from woocommerce_conduit.exceptions import SyncDisabledError
@@ -1871,6 +1872,145 @@ class TestLines(IntegrationTestCase):
 		sync.sales_order.grand_total = 18
 		self.assertIsNone(sync.check_totals(sync.sales_order))
 
+	def test_an_order_whose_lines_did_not_change_reads_no_prices(self):
+		sync = self.make([line(1, 10, 2, 18)], items=[self.row(1, "MUG", 2, 9, "SOI-1")])
+		with patch.object(sync, "add_missing_prices") as add_missing_prices:
+			self.update(sync, [self.wanted(1, "MUG", 2, 9)])
+		add_missing_prices.assert_not_called()
+
+	def test_changed_lines_get_their_prices_and_items_without_one_are_flagged(self):
+		sync = self.make([line(1, 10, 2, 18), line(3, 12, 1, 4)], items=[self.row(1, "MUG", 2, 9, "SOI-1")])
+		note = "Item PLATE has no price in Price List Shop"
+		with (
+			patch.object(sync, "add_missing_prices") as add_missing_prices,
+			patch.object(order_lines, "get_price_issues", return_value=[note]) as get_price_issues,
+		):
+			trans_items, _set_value = self.update(
+				sync, [self.wanted(1, "MUG", 2, 9), self.wanted(3, "PLATE", 1, 4)]
+			)
+
+		add_missing_prices.assert_called_once()
+		self.assertEqual(len(trans_items), 2)
+		self.assertEqual(get_price_issues.call_args.args[2], sync.sales_order.selling_price_list)
+		self.assertIn(note, sync.sales_order.db_set.call_args.args[1])
+
+
+class TestMissingPrices(IntegrationTestCase):
+	"""
+	The Items of an order get their prices from the shop before its Sales Order is made, so ERPNext never takes
+	what the customer paid as a price
+	"""
+
+	def add(self, lines, item_codes, priced=(), price_list="Shop", load=None):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sync.woocommerce_order = _dict(woocommerce_server=SERVER, line_items=json.dumps(lines))
+		self.server = _dict(name=SERVER, price_list=price_list)
+		with (
+			patch.object(sync, "get_wc_server", return_value=self.server),
+			patch.object(order_lines, "find_item_code", side_effect=lambda _server, pid: item_codes.get(pid)),
+			patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code in priced),
+			patch.object(
+				order_lines, "load_wc_product", side_effect=load or (lambda name: _dict(name=name))
+			) as load_wc_product,
+			patch.object(order_lines, "add_product_prices") as add_product_prices,
+			patch.object(frappe, "log_error") as log_error,
+		):
+			sync.add_missing_prices()
+		return load_wc_product, add_product_prices, log_error
+
+	def test_an_item_without_a_price_takes_its_products(self):
+		load_wc_product, add_product_prices, _log_error = self.add(
+			[line(1, 10, 1, 5), line(2, 20, 1, 7, variation_id=21)], {"10": "MUG", "21": "MUG-RED"}
+		)
+
+		# A variation is read as itself, as the sync reads it
+		self.assertEqual(
+			[call.args[0] for call in load_wc_product.call_args_list], [f"{SERVER}~10", f"{SERVER}~21"]
+		)
+		self.assertEqual(
+			[call.args for call in add_product_prices.call_args_list],
+			[
+				("MUG", _dict(name=f"{SERVER}~10"), self.server),
+				("MUG-RED", _dict(name=f"{SERVER}~21"), self.server),
+			],
+		)
+
+	def test_a_price_an_item_has_is_kept(self):
+		# Also when the shop's differs: ERPNext's prices go to the shop
+		load_wc_product, add_product_prices, _log_error = self.add(
+			[line(1, 10, 1, 5)], {"10": "MUG"}, priced={"MUG"}
+		)
+		load_wc_product.assert_not_called()
+		add_product_prices.assert_not_called()
+
+	def test_lines_without_an_item_are_left_to_the_placeholder(self):
+		load_wc_product, _add_product_prices, _log_error = self.add([line(1, 0, 1, 5), line(2, 11, 1, 5)], {})
+		load_wc_product.assert_not_called()
+
+	def test_a_server_without_a_price_list_reads_nothing(self):
+		load_wc_product, _add_product_prices, _log_error = self.add(
+			[line(1, 10, 1, 5)], {"10": "MUG"}, price_list=None
+		)
+		load_wc_product.assert_not_called()
+
+	def test_a_product_the_shop_no_longer_has_leaves_its_item_without_a_price(self):
+		def load(name):
+			if name == f"{SERVER}~10":
+				raise frappe.DoesNotExistError
+			return _dict(name=name)
+
+		_load_wc_product, add_product_prices, log_error = self.add(
+			[line(1, 10, 1, 5), line(2, 11, 1, 5)], {"10": "MUG", "11": "CUP"}, load=load
+		)
+
+		self.assertEqual([call.args[0] for call in add_product_prices.call_args_list], ["CUP"])
+		log_error.assert_not_called()
+
+	def test_a_read_that_fails_is_logged_and_the_order_goes_on(self):
+		def load(name):
+			if name == f"{SERVER}~10":
+				raise ConnectionError
+			return _dict(name=name)
+
+		_load_wc_product, add_product_prices, log_error = self.add(
+			[line(1, 10, 1, 5), line(2, 11, 1, 5)], {"10": "MUG", "11": "CUP"}, load=load
+		)
+
+		log_error.assert_called_once()
+		self.assertIn("Item MUG", log_error.call_args.args[1])
+		self.assertEqual([call.args[0] for call in add_product_prices.call_args_list], ["CUP"])
+
+	def test_an_import_that_runs_out_of_time_stops(self):
+		def load(_name):
+			raise JobTimeoutException
+
+		with self.assertRaises(JobTimeoutException):
+			self.add([line(1, 10, 1, 5)], {"10": "MUG"}, load=load)
+
+	def test_items_without_a_price_in_the_shops_price_list_are_named(self):
+		rows = [
+			{"item_code": "MUG"},
+			{"item_code": "MUG"},
+			{"item_code": "CUP"},
+			{"item_code": order_lines.PLACEHOLDER_ITEM},
+		]
+		server = _dict(price_list="Shop")
+		with patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code == "CUP"):
+			issues = order_lines.get_price_issues(rows, server, "Shop")
+
+		# Once each, and not the placeholder, whose line is flagged already
+		self.assertEqual(issues, ["Item MUG has no price in Price List Shop"])
+
+	def test_a_sales_order_of_another_price_list_is_not_told_of(self):
+		with patch.object(order_lines, "has_item_price") as has_item_price:
+			for price_list in ("Standard Selling", None):
+				with self.subTest(price_list=price_list):
+					issues = order_lines.get_price_issues(
+						[{"item_code": "MUG"}], _dict(price_list="Shop"), price_list
+					)
+					self.assertEqual(issues, [])
+		has_item_price.assert_not_called()
+
 
 class TestNewSalesOrderLines(IntegrationTestCase):
 	def test_lines_and_charges_of_a_new_sales_order(self):
@@ -2511,7 +2651,7 @@ class TestCustomer(IntegrationTestCase):
 			("Ann Smith", "ann@example.com", "555-0100"),
 		)
 
-	def create_sales_order(self, sync, customer_issues=(), phone_issues=(), line_issues=()):
+	def create_sales_order(self, sync, customer_issues=(), phone_issues=(), line_issues=(), price_issues=()):
 		"""
 		The Sales Order that `sync` makes of an order whose customer step and lines found these issues, and what
 		it was flagged with when it was submitted
@@ -2525,6 +2665,7 @@ class TestCustomer(IntegrationTestCase):
 			currency="PLN",
 		)
 		sync.line_issues = list(line_issues)
+		sync.price_issues = list(price_issues)
 		sales_order = MagicMock(flags=_dict(), woocommerce_sync_issue=None)
 		flagged_at_submit = []
 		sales_order.submit.side_effect = lambda: flagged_at_submit.append(sales_order.woocommerce_sync_issue)
@@ -2537,6 +2678,7 @@ class TestCustomer(IntegrationTestCase):
 		with (
 			patch.object(sync, "create_or_link_customer_and_address", side_effect=customer_step),
 			patch.object(sync, "create_missing_items"),
+			patch.object(sync, "add_missing_prices"),
 			patch.object(sync, "set_customer_in_sales_order"),
 			patch.object(sync, "set_items_in_sales_order"),
 			patch.object(sync, "check_totals", return_value=None),
@@ -2582,6 +2724,33 @@ class TestCustomer(IntegrationTestCase):
 		# A flag would hold back the invoice of an order that shipped long ago
 		self.assertEqual(flagged_at_submit, [None])
 		sales_order.add_comment.assert_called_once_with("Comment", frappe.utils.escape_html(note))
+
+	def test_an_item_without_a_price_is_flagged_by_the_sync(self):
+		# A person gives it its price, which ERPNext doesn't take from the order
+		note = "Item MUG has no price in Price List Shop"
+
+		sales_order, flagged_at_submit = self.create_sales_order(
+			make_sync(woocommerce_order_name=f"{SERVER}~12"),
+			line_issues=["Line 1 has no Item"],
+			price_issues=[note],
+		)
+
+		self.assertEqual(flagged_at_submit, [f"{note}; Line 1 has no Item"])
+		sales_order.add_comment.assert_not_called()
+
+	def test_an_import_tells_of_an_item_without_a_price_in_a_comment(self):
+		phone_note = "The billing phone 1 / 2 isn't a number ERPNext takes"
+		price_note = "Item MUG has no price in Price List Shop"
+		importer = order_import.OrderImport(MagicMock(), f"{SERVER}~12")
+
+		sales_order, flagged_at_submit = self.create_sales_order(
+			importer, phone_issues=[phone_note], price_issues=[price_note]
+		)
+
+		self.assertEqual(flagged_at_submit, [None])
+		sales_order.add_comment.assert_called_once_with(
+			"Comment", f"{frappe.utils.escape_html(phone_note)}<br>{frappe.utils.escape_html(price_note)}"
+		)
 
 	def test_tax_ids_are_compared_however_they_are_written(self):
 		for tax_id in ("PL 679-100-38-01", "pl6791003801", "679 100 38 01"):

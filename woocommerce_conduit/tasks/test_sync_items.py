@@ -12,6 +12,7 @@ from woocommerce_conduit.tasks import field_map, sync_items
 from woocommerce_conduit.tasks.sync_items import (
 	ERPNextItemToSync,
 	SynchroniseItem,
+	add_product_prices,
 	find_item_by_sku,
 	get_item_field_changes,
 	get_primary_connection,
@@ -186,6 +187,49 @@ class TestItemCreation(IntegrationTestCase):
 
 	def test_a_price_list_with_a_price_keeps_it(self):
 		self.insert_price(existing_price="PRICE-1").assert_not_called()
+
+	def add_product_prices(self, rows):
+		"""
+		What add_product_prices gives create_item_prices for an order's Item with these connections
+		"""
+		item = _dict(
+			name="MUG-1", woocommerce_servers=[_dict(idx=idx, **row) for idx, row in enumerate(rows, 1)]
+		)
+		product = make_product(woocommerce_id="7")
+		server = _dict(name="one.example.com", price_list="Shop")
+		syncs = []
+		with (
+			patch.object(frappe, "get_doc", return_value=item),
+			patch.object(
+				SynchroniseItem,
+				"create_item_prices",
+				autospec=True,
+				side_effect=lambda sync, _s: syncs.append(sync),
+			) as create_item_prices,
+		):
+			add_product_prices("MUG-1", product, server)  # type: ignore
+		if syncs:
+			create_item_prices.assert_called_once_with(syncs[0], server)
+		return syncs, product
+
+	def test_an_orders_item_without_a_price_takes_its_products(self):
+		# Linked to two shops, the price comes from the order's
+		syncs, product = self.add_product_prices(
+			[
+				{"woocommerce_server": "two.example.com", "woocommerce_id": "7"},
+				{"woocommerce_server": "one.example.com", "woocommerce_id": "7"},
+			]
+		)
+
+		self.assertEqual(len(syncs), 1)
+		self.assertEqual(syncs[0].item.item_woocommerce_server_idx, 2)
+		self.assertIs(syncs[0].woocommerce_product, product)
+
+	def test_an_item_no_longer_linked_to_the_product_takes_nothing(self):
+		syncs, _product = self.add_product_prices(
+			[{"woocommerce_server": "one.example.com", "woocommerce_id": "8"}]
+		)
+		self.assertEqual(syncs, [])
 
 	def test_a_variation_without_its_parent_is_not_created(self):
 		product = make_product(type="variation", parent_id=5, attributes="[]")

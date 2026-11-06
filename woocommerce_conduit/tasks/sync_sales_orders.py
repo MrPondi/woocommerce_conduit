@@ -211,8 +211,9 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	completed.
 	"""
 
-	# A phone number ERPNext can't take is flagged on the new Sales Order, so whoever ships the order sees it
-	flag_refused_phones = True
+	# Notes, what a person should see though the order isn't wrong (a phone number ERPNext can't take, an Item
+	# without a price), are flagged on the new Sales Order, so whoever ships the order sees them
+	flag_notes = True
 
 	def __init__(
 		self,
@@ -227,6 +228,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		self.deleted_in_woocommerce = False
 		self.customer_issues: list[str] = []
 		self.phone_issues: list[str] = []
+		self.price_issues: list[str] = []
 
 	def get_lock_name(self) -> str:
 		"""
@@ -496,6 +498,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			)
 			return
 		self.create_missing_items()
+		self.add_missing_prices()
 
 		new_sales_order: SyncedOrder = frappe.new_doc("Sales Order")  # type: ignore
 		self.set_customer_in_sales_order(new_sales_order)
@@ -537,8 +540,8 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		new_sales_order.insert(set_name=get_sales_order_name(wc_server, order_number))
 
 		# Kept, but flagged for a person to look at
-		phone_issues = self.phone_issues if self.flag_refused_phones else []
-		issues = [*self.customer_issues, *phone_issues, *self.line_issues]
+		notes = [*self.phone_issues, *self.price_issues]
+		issues = [*self.customer_issues, *(notes if self.flag_notes else []), *self.line_issues]
 		if issue := self.check_totals(new_sales_order):
 			issues.append(issue)
 		if issues:
@@ -547,10 +550,10 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 
 		new_sales_order.reload()
 		new_sales_order.flags.created_by_sync = True
-		if self.phone_issues and not self.flag_refused_phones:
+		if notes and not self.flag_notes:
 			# Told in a comment, which holds nothing back. The numbers are as the customer typed them.
 			new_sales_order.add_comment(
-				"Comment", "<br>".join(frappe.utils.escape_html(issue) for issue in self.phone_issues)
+				"Comment", "<br>".join(frappe.utils.escape_html(note) for note in notes)
 			)
 
 		self.sales_order = new_sales_order

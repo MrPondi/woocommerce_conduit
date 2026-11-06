@@ -362,6 +362,37 @@ def load_wc_product(woocommerce_product_name: str) -> WooCommerceProduct:
 	return wc_product
 
 
+def has_item_price(item_code: str, price_list: str) -> bool:
+	"""
+	Whether the Item has a price in the Price List, whatever its dates, unit or customer. The sync takes a
+	product's prices only into the price lists its Item has none in.
+	"""
+	return bool(frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}))
+
+
+def add_product_prices(item_code: str, product: WooCommerceProduct, wc_server: WooCommerceServer) -> None:
+	"""
+	Give a linked Item the prices of its WooCommerce Product in the server's price lists it has none in, as
+	when the product is linked to it (`SynchroniseItem.create_item_prices`). A price the Item has is kept, as
+	ERPNext's prices go to the shop.
+	"""
+	item: SyncedItem = frappe.get_doc("Item", item_code)  # type: ignore
+	row = next(
+		(
+			row
+			for row in item.woocommerce_servers
+			if row.woocommerce_server == wc_server.name
+			and cstr(row.woocommerce_id) == cstr(product.woocommerce_id)
+		),
+		None,
+	)
+	if row:
+		SynchroniseItem(
+			item=ERPNextItemToSync(item=item, item_woocommerce_server_idx=row.idx),
+			woocommerce_product=product,
+		).create_item_prices(wc_server)
+
+
 def run_item_sync(
 	item_code: str | None = None,
 	item: SyncedItem | None = None,
@@ -746,8 +777,9 @@ class SynchroniseItem:
 
 	def create_item_prices(self, wc_server: WooCommerceServer):
 		"""
-		Create the Item Prices of a new Item from its WooCommerce Product: the regular price in the server's
-		Price List and a running or scheduled sale in its Sales Price List
+		Create the Item Prices of an Item from its WooCommerce Product: the regular price in the server's Price
+		List and a running or scheduled sale in its Sales Price List, each only where the Item has none. A new
+		Item, one a product is linked to, and an order's Item without a price (`add_product_prices`) get them.
 		"""
 		product = self.woocommerce_product
 		if not product or not self.item or product.type == "variable":
@@ -767,7 +799,7 @@ class SynchroniseItem:
 
 	def _insert_item_price(self, price_list: str, rate: float, valid_from=None, valid_upto=None):
 		item_code = self.item.item.name  # type: ignore
-		if frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}):
+		if has_item_price(item_code, price_list):
 			return
 		item_price = frappe.get_doc(
 			{
