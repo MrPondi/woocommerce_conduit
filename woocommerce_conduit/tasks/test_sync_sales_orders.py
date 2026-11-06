@@ -52,6 +52,7 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 	sync_woocommerce_orders_modified_since,
 	wc_order_changed,
 )
+from woocommerce_conduit.tasks.test_sync import read_item_price_writes, tick_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
@@ -388,6 +389,21 @@ class TestJobs(IntegrationTestCase):
 		sync = make_sync(woocommerce_order_name="../shop:8080~1")
 		self.assertNotIn("/", sync.get_lock_name())
 		self.assertNotIn(":", sync.get_lock_name())
+
+	def test_erpnext_writes_no_item_prices_from_what_the_sync_makes(self):
+		# Everything the sync makes runs under the order's lock: its Sales Orders, amendments, the import's
+		# invoices and Delivery Notes
+		tick_item_price_writes(self)
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		seen = []
+		with (
+			patch.object(sync, "load_orders"),
+			patch.object(sync, "get_corresponding_sales_order_or_woocommerce_order"),
+		):
+			sync.run_locked(lambda: seen.append(read_item_price_writes()), while_paused=True)
+
+		self.assertEqual(seen, [[0, 0]])
+		self.assertEqual(read_item_price_writes(), [1, 1])
 
 
 class TestPausedSync(IntegrationTestCase):

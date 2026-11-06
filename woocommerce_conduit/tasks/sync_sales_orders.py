@@ -19,6 +19,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_status_to_push,
 	get_statuses_to_sync,
 )
+from woocommerce_conduit.tasks.sync import without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -283,7 +284,9 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 				)
 			return
 
-		with filelock(self.get_lock_name(), timeout=120):
+		# Everything the sync makes or saves for the order is made in here: its Sales Order, an amendment, the
+		# Order Import's invoice and Delivery Note. ERPNext writes no Item Prices from their lines.
+		with filelock(self.get_lock_name(), timeout=120), without_item_price_writes():
 			try:
 				self.load_orders()
 				self.get_corresponding_sales_order_or_woocommerce_order()

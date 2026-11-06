@@ -1,5 +1,6 @@
 import html
 import re
+from contextlib import contextmanager
 
 import frappe
 from erpnext.stock.get_item_details import get_conversion_factor
@@ -10,6 +11,32 @@ from rq.job import JobStatus
 
 # An HTML entity, as WordPress writes them: always with its semicolon
 HTML_ENTITY = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+# The Stock Settings with which ERPNext writes the rate of a line into the Price List of its document
+ITEM_PRICE_WRITES = ("auto_insert_price_list_rate_if_missing", "update_existing_price_list_rate")
+
+
+@contextmanager
+def without_item_price_writes():
+	"""
+	Keep ERPNext from writing Item Prices meanwhile. With Stock Settings' Auto insert Item Price if missing,
+	which the setup wizard ticks, a line whose Item has no price in its document's Price List adds one at the
+	line's rate, and with Update existing Price List Rate the line's rate replaces the price. A synced line's
+	rate is what the customer paid, after a sale or coupon, and its Price List is the shop's, so the price
+	sync would send it to the shop as the regular price.
+
+	ERPNext reads both from the cached Stock Settings (`insert_item_price`, `get_price_list_rate`). That is the
+	request's or job's own copy, in frappe.local.cache, which Frappe pickled to Redis when it cached it and
+	never writes back. So they are unticked on that copy, for this request or job alone, and ticked again
+	after. Anything that drops the copy meanwhile (a save of Stock Settings, frappe.clear_cache,
+	frappe.set_user) brings the site's values back. The copy is never saved.
+	"""
+	settings = frappe.get_cached_doc("Stock Settings")
+	ticked = {fieldname: settings.get(fieldname) for fieldname in ITEM_PRICE_WRITES}
+	settings.update(dict.fromkeys(ITEM_PRICE_WRITES, 0))
+	try:
+		yield
+	finally:
+		settings.update(ticked)
 
 
 def unescape_text(value):
