@@ -2,8 +2,9 @@
 The Customers that look like the same buyer, by email, tax ID, phone, email domain or name, so that those of
 earlier orders can be merged by hand: with Review in the Possible Duplicates of the Customer form, or with
 Rename (Merge with existing). Every Customer is read, also one made by hand or by another app, which may be the
-same buyer as one the shop's orders made. Pairs a person decided are not the same are left out, and so are the
-email domains WooCommerce Settings ignores. It changes nothing.
+same buyer as one the shop's orders made. A shop picked in the filter keeps the groups that have one of its
+Customers, with all of theirs. Pairs a person decided are not the same are left out, and so are the email
+domains WooCommerce Settings ignores. It changes nothing.
 """
 
 from collections import defaultdict
@@ -14,8 +15,10 @@ from frappe.query_builder.functions import Count, Sum
 from frappe.utils import cint, cstr
 
 from woocommerce_conduit.tasks.customer_duplicates import (
+	describe_shop,
 	get_customer_emails,
 	get_customer_phones,
+	get_customer_shops,
 	get_decided_pairs,
 )
 from woocommerce_conduit.tasks.order_customer import GUEST_PREFIX, normalise_tax_id, normalise_text
@@ -27,9 +30,12 @@ EMAIL, TAX_ID, PHONE, EMAIL_DOMAIN, NAME = "Email", "Tax ID", "Phone", "Email Do
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
-	customers = get_customers(filters)
+	customers = get_customers()
 	groups = build_groups(customers, filters, get_ignored_email_domains())
-	return get_columns(), get_rows(drop_decided_pairs(groups, get_decided_pairs()), customers)
+	groups = drop_decided_pairs(groups, get_decided_pairs())
+	if filters.get("woocommerce_server"):
+		groups = keep_groups_of_shop(groups, customers, filters.woocommerce_server)
+	return get_columns(), get_rows(groups, customers)
 
 
 def get_columns() -> list[dict]:
@@ -46,15 +52,9 @@ def get_columns() -> list[dict]:
 		{"label": _("Customer Name"), "fieldname": "customer_name", "fieldtype": "Data", "width": 180},
 		{"label": _("Type"), "fieldname": "customer_type", "fieldtype": "Data", "width": 90},
 		{"label": _("Tax ID"), "fieldname": "tax_id", "fieldtype": "Data", "width": 130},
-		{"label": _("WooCommerce Identifier"), "fieldname": "identifier", "fieldtype": "Data", "width": 200},
+		# The shops it buys in, each with how it knows the Customer: `kosiarkiluba.pl · ann`
+		{"label": _("WooCommerce"), "fieldname": "woocommerce", "fieldtype": "Data", "width": 260},
 		{"label": _("Guest"), "fieldname": "is_guest", "fieldtype": "Check", "width": 60},
-		{
-			"label": _("WooCommerce Server"),
-			"fieldname": "woocommerce_server",
-			"fieldtype": "Link",
-			"options": "WooCommerce Server",
-			"width": 150,
-		},
 		{"label": _("Sales Orders"), "fieldname": "orders", "fieldtype": "Int", "width": 110},
 		{"label": _("Ordered"), "fieldname": "ordered", "fieldtype": "Currency", "width": 120},
 		{"label": _("Created"), "fieldname": "creation", "fieldtype": "Datetime", "width": 150},
@@ -87,23 +87,9 @@ def parse_email_domains(listed: str | None) -> set[str]:
 	}
 
 
-def get_customers(filters) -> list[frappe._dict]:
-	conditions = {}
-	if filters.get("woocommerce_server"):
-		conditions["woocommerce_server"] = filters.woocommerce_server
-
+def get_customers() -> list[frappe._dict]:
 	customers = frappe.get_all(
-		"Customer",
-		filters=conditions,
-		fields=[
-			"name",
-			"customer_name",
-			"customer_type",
-			"tax_id",
-			"woocommerce_identifier",
-			"woocommerce_server",
-			"creation",
-		],
+		"Customer", fields=["name", "customer_name", "customer_type", "tax_id", "creation"]
 	)
 
 	# The Sales Orders of each, so the Customer worth keeping is plain to see
@@ -121,7 +107,7 @@ def get_customers(filters) -> list[frappe._dict]:
 			.groupby(sales_order.customer)
 		).run(as_dict=True)
 	}
-	emails, phones = get_customer_emails(), get_customer_phones()
+	emails, phones, shops = get_customer_emails(), get_customer_phones(), get_customer_shops()
 
 	for customer in customers:
 		row = totals.get(customer.name)
@@ -129,6 +115,7 @@ def get_customers(filters) -> list[frappe._dict]:
 		customer.ordered = row.ordered if row else 0
 		customer.emails = emails.get(customer.name, set())
 		customer.phones = phones.get(customer.name, set())
+		customer.shops = shops.get(customer.name, [])
 	return customers
 
 
@@ -175,6 +162,30 @@ def drop_decided_pairs(groups: dict, decided: set[frozenset[str]]) -> dict[tuple
 	return kept
 
 
+def keep_groups_of_shop(
+	groups: dict, customers: list, woocommerce_server: str
+) -> dict[tuple[str, str], list[str]]:
+	"""
+	The groups that have a Customer of the shop, with all their Customers: those of other shops and those made by
+	hand are its own Customers' duplicates as much as the shop's others are
+	"""
+	in_shop = {
+		customer.name
+		for customer in customers
+		if any(row.woocommerce_server == woocommerce_server for row in customer.shops)
+	}
+	return {key: names for key, names in groups.items() if in_shop.intersection(names)}
+
+
+def is_guest(customer) -> bool:
+	"""
+	Whether the shops know the Customer only from guests' orders, no account of theirs
+	"""
+	return bool(customer.shops) and all(
+		cstr(row.woocommerce_identifier).startswith(GUEST_PREFIX) for row in customer.shops
+	)
+
+
 def get_rows(groups: dict, customers: list) -> list[dict]:
 	by_name = {customer.name: customer for customer in customers}
 	labels = get_grouping_labels()
@@ -193,9 +204,8 @@ def get_rows(groups: dict, customers: list) -> list[dict]:
 					"customer_name": customer.customer_name,
 					"customer_type": customer.customer_type,
 					"tax_id": customer.tax_id,
-					"identifier": customer.woocommerce_identifier,
-					"is_guest": cint(cstr(customer.woocommerce_identifier).startswith(GUEST_PREFIX)),
-					"woocommerce_server": customer.woocommerce_server,
+					"woocommerce": ", ".join(describe_shop(row) for row in customer.shops),
+					"is_guest": cint(is_guest(customer)),
 					"orders": customer.orders,
 					"ordered": customer.ordered,
 					"creation": customer.creation,

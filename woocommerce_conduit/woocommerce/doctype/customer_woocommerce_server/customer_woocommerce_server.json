@@ -1,0 +1,44 @@
+{
+ "actions": [],
+ "creation": "2026-11-06 18:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "woocommerce_server",
+  "woocommerce_identifier"
+ ],
+ "fields": [
+  {
+   "fieldname": "woocommerce_server",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "WooCommerce Server",
+   "options": "WooCommerce Server",
+   "reqd": 1
+  },
+  {
+   "description": "How the shop knows the Customer. An account's username finds it for the account's orders, or the account's email when the shop no longer has the account. Guest-… (the order it first bought as a guest) and TaxID-… are of a Customer the shop's orders find by its email or tax ID.",
+   "fieldname": "woocommerce_identifier",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "WooCommerce Identifier",
+   "reqd": 1,
+   "search_index": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-06 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "WooCommerce",
+ "name": "Customer WooCommerce Server",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

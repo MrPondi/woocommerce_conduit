@@ -476,7 +476,7 @@ class TestWooCommerceServer(IntegrationTestCase):
 		# Who the Customer is, which the sync decides, and how it is billed
 		for erpnext_field_name in (
 			"customer_name | Customer Name",
-			"woocommerce_identifier | Woocommerce Identifier",
+			"woocommerce_servers | WooCommerce",
 			"default_price_list | Default Price List",
 		):
 			with self.subTest(field=erpnext_field_name), self.assertRaises(frappe.ValidationError):

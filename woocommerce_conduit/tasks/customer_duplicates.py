@@ -5,7 +5,7 @@ email or a phone, or they have the same tax ID. Customers are never merged witho
 
 What was decided is kept as a WooCommerce Customer Decision. Its links to Customer follow any merge, as Frappe's
 merge moves every link to the Customer it removes, also a merge made with Rename in the desk. The Customer hooks
-record that merge too.
+record that merge too, and give the kept Customer the rows of the shops the merged one bought in.
 """
 
 from collections import defaultdict
@@ -16,6 +16,7 @@ from frappe.query_builder.functions import Count, Sum
 from frappe.utils import cstr, flt
 
 from woocommerce_conduit.tasks.order_customer import (
+	SHOP_ROW_DOCTYPE,
 	get_addresses_linking_to,
 	normalise_phone,
 	normalise_tax_id,
@@ -83,6 +84,32 @@ def get_customer_phones(customers: list[str] | None = None) -> dict[str, set[str
 		if phone := normalise_phone(row.value):
 			phones[row.customer].add(phone)
 	return phones
+
+
+def get_customer_shops(customers: list[str] | None = None) -> dict[str, list[frappe._dict]]:
+	"""
+	The rows of the shops each Customer buys in, each with how the shop knows it, by Customer: of `customers`
+	only, when they are given
+	"""
+	filters = {"parenttype": "Customer"}
+	if customers is not None:
+		filters["parent"] = ["in", customers or [""]]
+	shops = defaultdict(list)
+	for row in frappe.get_all(
+		SHOP_ROW_DOCTYPE,
+		filters=filters,
+		fields=["parent", "woocommerce_server", "woocommerce_identifier"],
+		order_by="idx asc",
+	):
+		shops[row.parent].append(row)
+	return shops
+
+
+def describe_shop(row) -> str:
+	"""
+	A row of a Customer's shops as the review dialog and the report show it: `kosiarkiluba.pl · ann`
+	"""
+	return f"{row.woocommerce_server} · {row.woocommerce_identifier}"
 
 
 def get_decided_pairs(customer: str | None = None) -> set[frozenset[str]]:
@@ -166,17 +193,10 @@ def get_customer_summary(customer: str) -> frappe._dict:
 	summary = frappe.db.get_value(
 		"Customer",
 		customer,
-		[
-			"name",
-			"customer_name",
-			"customer_type",
-			"tax_id",
-			"woocommerce_server",
-			"woocommerce_identifier",
-			"creation",
-		],
+		["name", "customer_name", "customer_type", "tax_id", "creation"],
 		as_dict=True,
 	)
+	summary.shops = [describe_shop(row) for row in get_customer_shops([customer]).get(customer, [])]
 	summary.emails = sorted(get_customer_emails([customer]).get(customer, set()))
 	summary.phones = sorted(
 		{cstr(row.value).strip() for row in get_contact_rows("Contact Phone", "phone", [customer])} - {""}
@@ -264,24 +284,17 @@ def remember_kept_customer_name(doc, method, old, new, merge=False):
 def record_merge(doc, method, old, new, merge=False):
 	"""
 	Customer after_rename: after `old` was merged into `doc`, before Frappe removes `old`. The links of the
-	merged Customer, its decisions among them, point at `doc` already.
-	- `doc` keeps its name, and gets what it lacks of the merged Customer: its tax ID, and the shop and
-	  identifier of a Customer made by hand, so the shop's orders find it.
-	- The merge is kept as a decision, whose identifier the order sync finds `doc` by (get_merged_customer).
+	merged Customer, its decisions among them, point at `doc` already, but the rows of the shops it buys in
+	don't: Frappe deletes a merged document's child rows with it.
+	- `doc` keeps its name, and gets what it lacks of the merged Customer: its tax ID, and the rows of its shops,
+	  so the orders of its accounts find `doc` (find_customer_by_account).
+	- The merge is kept as a decision.
 	- Decisions that now pair `doc` with itself are dropped.
 	"""
 	if not merge:
 		return
 
-	merged = (
-		frappe.db.get_value(
-			"Customer",
-			old,
-			["customer_name", "tax_id", "woocommerce_server", "woocommerce_identifier"],
-			as_dict=True,
-		)
-		or frappe._dict()
-	)
+	merged = frappe.db.get_value("Customer", old, ["customer_name", "tax_id"], as_dict=True) or frappe._dict()
 
 	updates = {}
 	kept_name = frappe.flags.get(KEPT_NAMES_FLAG, {}).pop(new, None)
@@ -289,11 +302,10 @@ def record_merge(doc, method, old, new, merge=False):
 		updates["customer_name"] = kept_name
 	if merged.tax_id and not doc.tax_id:
 		updates["tax_id"] = merged.tax_id
-	if merged.woocommerce_server and not doc.woocommerce_server:
-		updates["woocommerce_server"] = merged.woocommerce_server
-		updates["woocommerce_identifier"] = merged.woocommerce_identifier
-	if updates:
-		doc.db_set(updates)
+	move_shop_rows(old, new)
+	# Also when it lacks nothing, as it changes its `modified`: a form of `doc` opened before the merge would
+	# otherwise save over the rows it took
+	doc.db_set(updates)
 
 	frappe.get_doc(
 		{
@@ -302,10 +314,29 @@ def record_merge(doc, method, old, new, merge=False):
 			"customer": new,
 			"merged_customer": old,
 			"merged_customer_name": merged.customer_name,
-			"woocommerce_server": merged.woocommerce_server,
-			"woocommerce_identifier": merged.woocommerce_identifier,
 		}
 	).insert(ignore_permissions=True)
 	frappe.db.delete(
 		DECISION_DOCTYPE, {"decision": DECISION_NOT_THE_SAME, "customer": new, "other_customer": new}
 	)
+
+
+def move_shop_rows(old: str, new: str) -> None:
+	"""
+	Give the Customer `new` the rows of the shops the Customer `old` buys in, after its own, leaving out those it
+	has. Those stay with `old`, and go when it is removed.
+	"""
+	rows = frappe.get_all(
+		SHOP_ROW_DOCTYPE,
+		filters={"parenttype": "Customer", "parent": ["in", [old, new]]},
+		fields=["name", "parent", "idx", "woocommerce_server", "woocommerce_identifier"],
+		order_by="idx asc",
+	)
+	kept = {(row.woocommerce_server, row.woocommerce_identifier) for row in rows if row.parent == new}
+	idx = max((row.idx for row in rows if row.parent == new), default=0)
+	for row in rows:
+		if row.parent != old or (row.woocommerce_server, row.woocommerce_identifier) in kept:
+			continue
+		kept.add((row.woocommerce_server, row.woocommerce_identifier))
+		idx += 1
+		frappe.db.set_value(SHOP_ROW_DOCTYPE, row.name, {"parent": new, "idx": idx}, update_modified=False)

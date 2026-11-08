@@ -5,6 +5,9 @@ MODULE = "WooCommerce"
 HAS_POSSIBLE_DUPLICATES = (
 	"eval:doc.__onload && doc.__onload.woocommerce_duplicates && doc.__onload.woocommerce_duplicates.length"
 )
+# A Customer's form shows its shops only when it has some: Frappe hides an empty read-only field only when a
+# System Setting says so, and a Customer made by hand has none until a shop's order finds it
+HAS_SHOPS = "eval:(doc.woocommerce_servers || []).length"
 
 
 def _(text: str) -> str:
@@ -35,8 +38,8 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 		],
-		# At the top of the form, above ERPNext's fields: the Customers that may be the same buyer, then who the
-		# Customer is in the shop it was made for
+		# At the top of the form, above ERPNext's fields: the Customers that may be the same buyer, then the shops
+		# the Customer buys in
 		"Customer": [
 			# The possible duplicates, in a section of their own so they take the whole width, shown only when
 			# there are some. A field without insert_after goes to the top of the form (Meta.sort_fields). It is
@@ -64,33 +67,23 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"insert_after": "woocommerce_duplicates",
 				"module": MODULE,
 			},
+			# A row per shop and identifier, which the order sync finds the Customer by and adds (order_customer.py),
+			# and which a merge moves to the Customer it keeps (customer_duplicates.py). No-copy, so a Duplicate
+			# isn't another Customer of the same accounts.
 			{
-				"fieldname": "woocommerce_identifier",
-				"label": _("Woocommerce Identifier"),
-				"fieldtype": "Data",
+				"fieldname": "woocommerce_servers",
+				"label": _("WooCommerce"),
+				"fieldtype": "Table",
+				"options": "Customer WooCommerce Server",
+				"description": _(
+					"The shops this Customer buys in, and how each knows it. The order sync adds them, and a merge"
+					" moves those of the merged Customer here."
+				),
 				"read_only": 1,
-				"in_list_view": 1,
-				"search_index": 1,
+				"no_copy": 1,
 				"print_hide": 1,
+				"depends_on": HAS_SHOPS,
 				"insert_after": "woocommerce_section",
-				"module": MODULE,
-			},
-			{
-				"fieldname": "woocommerce_column_break",
-				"fieldtype": "Column Break",
-				"print_hide": 1,
-				"insert_after": "woocommerce_identifier",
-				"module": MODULE,
-			},
-			{
-				"fieldname": "woocommerce_server",
-				"label": _("WooCommerce Server"),
-				"fieldtype": "Link",
-				"options": "WooCommerce Server",
-				"read_only": 1,
-				"in_standard_filter": 1,
-				"print_hide": 1,
-				"insert_after": "woocommerce_column_break",
 				"module": MODULE,
 			},
 		],

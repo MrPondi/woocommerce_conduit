@@ -34,20 +34,6 @@ The sync's own documents write no Item Prices (`without_item_price_writes`), but
 
 Start at: `WooCommerceServer.onload`, `woocommerce_server.js` (`refresh`), ERPNext's `insert_item_price`.
 
-## Customers
-
-### One Customer across shops, and Customers made by hand
-
-Every Customer lookup searches only the order's shop (`Customer.woocommerce_server`): the tax ID, the account's identifier and the email. So a company or person who buys in two shops, or whom someone made by hand for an offline sale, gets another Customer with its first order there, and a person merges the two in the duplicate review, which compares all Customers already. After a merge a registered account's orders go to the kept Customer (`get_merged_customer`), but a guest's next order in the other shop makes a new one again, as the email lookup doesn't look beyond its shop.
-
-Decided: the order sync matches across shops and with Customers made by hand, by tax ID and by email.
-
-- The tax ID and email lookups search every enabled Customer: the order's shop's first, then the others, made by hand or of another shop, oldest first. A Customer found by email that bears another name than the order still flags the Sales Order.
-- One shop field can't say which shops a Customer is in, nor keep an account's username for each. A child table on Customer, a row per shop with its identifier (as `Item WooCommerce Server` is for Items), would replace `woocommerce_server` and `woocommerce_identifier`, with a patch that moves them. A registered account that no row names yet is looked up by its email, like a guest, and its row added. A Customer made by hand gets its shop's row with its first order.
-- What reads the two fields follows: `get_merged_customer` and the Merged decision (`record_merge` keeps the merged Customer's shop and identifier), the Customer form's WooCommerce section, and the Duplicate Customers report's shop filter.
-
-Start at: `SalesOrderCustomerMixin` in `order_customer.py` (`find_customer_by_tax_id`, `find_customer_by_email`, `create_customer`), `custom_fields.py`, `tasks/customer_duplicates.py`, `public/js/customer.js`, the `woocommerce_duplicate_customers` report, `patches/v1/set_customer_woocommerce_server.py`.
-
 ## Items
 
 ### Variations 100 a request

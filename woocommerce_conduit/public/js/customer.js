@@ -148,15 +148,8 @@ function render_comparison(review) {
 		[__("Customer Name"), (customer) => escape(customer.customer_name)],
 		[__("Customer Type"), (customer) => escape(__(customer.customer_type))],
 		[__("Tax ID"), (customer) => escape(customer.tax_id)],
-		[
-			__("WooCommerce"),
-			(customer) =>
-				escape(
-					[customer.woocommerce_server, customer.woocommerce_identifier]
-						.filter(Boolean)
-						.join(" · ")
-				),
-		],
+		// The shops each buys in, and how each knows it
+		[__("WooCommerce"), (customer) => list(customer.shops)],
 		[__("Emails"), (customer) => list(customer.emails)],
 		[__("Phones"), (customer) => list(customer.phones)],
 		[__("Addresses"), (customer) => list(customer.addresses)],

@@ -20,18 +20,16 @@ class TestCustomFields(IntegrationTestCase):
 					self.assertEqual(field.pop("is_system_generated"), 1)
 					self.assertEqual(field, df)
 
-	def test_the_customer_form_starts_with_its_possible_duplicates_then_its_shop(self):
+	def test_the_customer_form_starts_with_its_possible_duplicates_then_its_shops(self):
 		# Above ERPNext's first section, the duplicates in a section of their own, so they take the whole width
 		fieldnames = [df.fieldname for df in frappe.get_meta("Customer").fields]
 		self.assertEqual(
-			fieldnames[:7],
+			fieldnames[:5],
 			[
 				"woocommerce_duplicates_section",
 				"woocommerce_duplicates",
 				"woocommerce_section",
-				"woocommerce_identifier",
-				"woocommerce_column_break",
-				"woocommerce_server",
+				"woocommerce_servers",
 				"basic_info",
 			],
 		)

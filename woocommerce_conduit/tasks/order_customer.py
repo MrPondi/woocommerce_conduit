@@ -1,7 +1,13 @@
 """
 The Customer of a new Sales Order, with the Address and Contact of its order. An order goes to the Customer
-with its tax ID, else to a registered customer's by their account, else, for a guest or an order the shop's
-staff placed for someone, to the one with its email. Only when there is none is a Customer made for it.
+with its tax ID, else to a registered customer's by their account, else, for a guest, an account no Customer is
+known by yet, or an order the shop's staff placed for someone, to the one with its email. The tax ID and the
+email find any Customer, of another shop or made by hand, those of the order's shop first. Only when there is
+none is a Customer made for it.
+
+A Customer's rows (Customer WooCommerce Server) are the shops it buys in, each with how the shop knows it: an
+account's username, which finds it for the account's orders, or how the shop's first order found it. A Customer
+an order surely belongs to gets the row it lacks, and a merge moves the merged Customer's rows to the kept one.
 
 An order never renames the Customer it finds or rewrites its Addresses: ERPNext puts the Customer's name and
 tax ID on every Sales Order, invoice and delivery of it, and renders their addresses from the linked Address
@@ -23,9 +29,6 @@ from frappe.contacts.doctype.contact.contact import Contact
 from frappe.utils import cint, cstr, validate_phone_number
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values
-from woocommerce_conduit.woocommerce.doctype.woocommerce_customer_decision.woocommerce_customer_decision import (
-	DECISION_MERGED,
-)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import (
 	WooCommerceOrder,
 	get_address_data,
@@ -34,10 +37,16 @@ from woocommerce_conduit.woocommerce.woocommerce_api import log_and_raise_error
 
 if TYPE_CHECKING:
 	from woocommerce_conduit.tasks.sync_sales_orders import SyncedOrder
+	from woocommerce_conduit.woocommerce.doctype.customer_woocommerce_server.customer_woocommerce_server import (
+		CustomerWooCommerceServer,
+	)
 	from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 		WooCommerceServer,
 	)
 
+# The rows of the shops a Customer buys in, each with how the shop knows it
+SHOP_ROW_DOCTYPE = "Customer WooCommerce Server"
+SHOP_ROWS_FIELD = "woocommerce_servers"
 # The WordPress roles of a shop's staff, who place orders for other people
 STAFF_ROLES = ("administrator", "shop_manager")
 # The identifier of a guest's Customer, before the id of the order it was made for
@@ -53,8 +62,7 @@ PHONE_NUMBER_ENDS = " .,-_"
 
 
 class WooCustomer(Customer):
-	woocommerce_identifier: str
-	woocommerce_server: str
+	woocommerce_servers: list["CustomerWooCommerceServer"]
 
 
 def normalise_text(value) -> str:
@@ -157,21 +165,42 @@ def get_country_code(country: str | None) -> str | None:
 	return cstr(code).upper() or None
 
 
-def get_merged_customer(woocommerce_server: str, identifier: str) -> str | None:
+def get_shop_first(names: list[str], woocommerce_server: str) -> str | None:
 	"""
-	The Customer that the shop's Customer with this identifier was merged into, so its account's orders go there
-	rather than to a new one. The decision's link follows any later merge, as Frappe's merge moves every link
-	to the Customer it removes.
+	The first of `names`, Customers the oldest first, that has a row of the shop, else the first of them: a
+	Customer of the order's shop goes before those of other shops and those made by hand
+	"""
+	if not names:
+		return None
+	in_shop = set(
+		frappe.get_all(
+			SHOP_ROW_DOCTYPE,
+			filters={
+				"parenttype": "Customer",
+				"parent": ["in", names],
+				"woocommerce_server": woocommerce_server,
+			},
+			pluck="parent",
+		)
+	)
+	return next((name for name in names if name in in_shop), names[0])
+
+
+def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | None:
+	"""
+	The Customer whose row names the account in the shop: its username, or its email when the shop no longer
+	has the account. A merge moves the merged Customer's rows to the one it keeps, so the account's orders go
+	there rather than to a new one.
 	"""
 	return frappe.db.get_value(
-		"WooCommerce Customer Decision",
+		SHOP_ROW_DOCTYPE,
 		{
-			"decision": DECISION_MERGED,
+			"parenttype": "Customer",
 			"woocommerce_server": woocommerce_server,
 			"woocommerce_identifier": identifier,
 		},
-		"customer",
-		order_by="creation desc",
+		"parent",
+		order_by="creation asc",
 	)
 
 
@@ -236,24 +265,28 @@ def get_order_data(order) -> dict:
 
 def find_customer_by_tax_id(woocommerce_server: str, tax_id: str | None) -> str | None:
 	"""
-	The shop's oldest enabled Customer with this tax ID, however either of them is written
+	The oldest enabled Customer with this tax ID, however either of them is written, one of the order's shop
+	first: a tax ID names one company, in every shop and offline
 	"""
 	key = normalise_tax_id(tax_id)
 	if not key:
 		return None
 	customers = frappe.get_all(
 		"Customer",
-		filters={"woocommerce_server": woocommerce_server, "disabled": 0, "tax_id": ["is", "set"]},
+		filters={"disabled": 0, "tax_id": ["is", "set"]},
 		fields=["name", "tax_id"],
 		order_by="creation asc",
 	)
-	return next((row.name for row in customers if normalise_tax_id(row.tax_id) == key), None)
+	return get_shop_first(
+		[row.name for row in customers if normalise_tax_id(row.tax_id) == key], woocommerce_server
+	)
 
 
 def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | None:
 	"""
-	The shop's oldest enabled Customer with a Contact that has this email, say a guest's who ordered before. A
-	parcel's recipient isn't the Customer, should a person have given their Contact an email.
+	The oldest enabled Customer with a Contact that has this email, one of the order's shop first: a guest's who
+	ordered before, in this shop or another, say, or one made by hand. A parcel's recipient isn't the Customer,
+	should a person have given their Contact an email.
 	"""
 	if not email:
 		return None
@@ -273,12 +306,11 @@ def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | 
 		.where(contact_email.parenttype == "Contact")
 		.where(contact_email.email_id == email)
 		.where(contact.woocommerce_recipient == 0)
-		.where(customer.woocommerce_server == woocommerce_server)
 		.where(customer.disabled == 0)
 		.orderby(customer.creation)
-		.limit(1)
 	).run(pluck=True)
-	return names[0] if names else None
+	# A Customer with two Contacts of the email comes twice
+	return get_shop_first(list(dict.fromkeys(names)), woocommerce_server)
 
 
 def takes_tax_id(customer_name: str, buyer) -> bool:
@@ -448,14 +480,16 @@ class SalesOrderCustomerMixin:
 	def create_or_link_customer_and_address(self) -> str | None:
 		"""
 		Find or make the Customer of the order, and its Address and Contact, which set_customer_in_sales_order
-		puts on the Sales Order. The Customer is looked up within the order's shop, as ids and usernames repeat
-		across shops:
+		puts on the Sales Order:
 		- the one with the order's tax ID, which says which company it is
-		- else a registered customer's, by their username (or the Customer theirs was merged into); or, for a
-		  guest's order or one the shop's staff placed for someone, the one with the order's email
+		- else a registered customer's, by the row of their account in the order's shop, as usernames repeat
+		  across shops; or, for an account no row names, a guest's order or one the shop's staff placed for
+		  someone, the one with the order's email
 		- else a new one
-		A Customer that is found keeps its name and details and only gets what it lacks. Its Sales Order is
-		flagged when it bears another name than the order, as the order may be someone else's.
+		The tax ID and the email find any Customer, of another shop or made by hand, those of the order's shop
+		first. A Customer that is found keeps its name and details and only gets what it lacks, the row of the
+		shop or the account among them. Its Sales Order is flagged when it bears another name than the order, as
+		the order may be someone else's, and it then gets nothing.
 		"""
 		self.customer_issues = []
 		self.phone_issues = []
@@ -487,22 +521,23 @@ class SalesOrderCustomerMixin:
 		server = order.woocommerce_server
 		name = find_customer_by_tax_id(server, buyer.tax_id)
 		found_by_tax_id = bool(name)
+		# An account no row names, whose Customer is found by email and then gets the account's row
+		account_by_email = False
 		if not name:
 			if identifier:
-				name = frappe.db.get_value(
-					"Customer", {"woocommerce_server": server, "woocommerce_identifier": identifier}, "name"
-				) or get_merged_customer(server, identifier)
-			else:
+				name = find_customer_by_account(server, identifier)
+			if not name:
 				name = find_customer_by_email(server, buyer.email)
+				account_by_email = bool(name and identifier)
 			# An order with a tax ID is a company's. The Customer of its account or email is that company only
 			# while it has no tax ID and the company's name: a person who also buys for their firm gets two.
 			if name and buyer.tax_id and not takes_tax_id(name, buyer):
-				name = None
+				name, account_by_email = None, False
 				if identifier:
-					# The account's identifier names its other Customer
+					# The account's identifier names its other Customer, the person's
 					identifier, avatar_url = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id), None
 
-		updates = {}
+		updates, rows = {}, []
 		if name:
 			self.customer = frappe.get_doc("Customer", name)  # type: ignore
 			# The tax ID says which company it is, there is nothing to check
@@ -513,12 +548,13 @@ class SalesOrderCustomerMixin:
 					)
 				)
 			# What the Customer lacks, from an order that is surely its own
-			elif values:
+			else:
 				updates = {
 					fieldname: value
 					for fieldname, value in values.items()
 					if value not in (None, "") and not self.customer.get(fieldname)
 				}
+				rows = self.get_missing_rows(buyer, identifier if account_by_email else None, found_by_tax_id)
 		else:
 			self.customer = self.create_customer(
 				buyer, values, identifier or f"{GUEST_PREFIX}{order.woocommerce_id}", avatar_url
@@ -532,10 +568,30 @@ class SalesOrderCustomerMixin:
 			updates["customer_primary_address"] = self.billing_address
 		if self.contact and not self.customer.customer_primary_contact:
 			updates["customer_primary_contact"] = self.contact
-		if updates:
-			self.update_customer(updates)
+		if updates or rows:
+			self.update_customer(updates, rows)
 
 		return self.customer.name
+
+	def get_missing_rows(self, buyer, account: str | None, found_by_tax_id: bool) -> list[dict]:
+		"""
+		The row a Customer the order found lacks, from an order that is surely its own: the account's, when it was
+		found by email for an account no row names, so the account's next order finds it by the row. Else the
+		shop's, for a Customer of other shops or made by hand, after how the shop's order found it: by its tax ID,
+		or by email, as a guest's. A Customer found by tax ID never gets the account's row: a person who also buys
+		for their firm would have their own orders go to the firm.
+		"""
+		order = self.woocommerce_order
+		server = order.woocommerce_server
+		if account:
+			identifier = account
+		elif any(row.woocommerce_server == server for row in self.customer.get(SHOP_ROWS_FIELD) or []):
+			return []
+		elif found_by_tax_id:
+			identifier = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id)
+		else:
+			identifier = f"{GUEST_PREFIX}{order.woocommerce_id}"
+		return [{"woocommerce_server": server, "woocommerce_identifier": identifier}]
 
 	def get_customer_field_values(self) -> dict:
 		"""
@@ -566,12 +622,17 @@ class SalesOrderCustomerMixin:
 	def create_customer(self, buyer, values: dict, identifier: str, avatar_url: str | None) -> WooCustomer:
 		"""
 		A Customer for the order, named and typed as the order gives the buyer, with what the Customer Field Map
-		takes from it
+		takes from it, and the row of its shop and identifier
 		"""
 		customer: WooCustomer = frappe.new_doc("Customer")  # type: ignore
 		customer.update(values)
-		customer.woocommerce_server = self.woocommerce_order.woocommerce_server
-		customer.woocommerce_identifier = identifier
+		customer.append(
+			SHOP_ROWS_FIELD,
+			{
+				"woocommerce_server": self.woocommerce_order.woocommerce_server,
+				"woocommerce_identifier": identifier,
+			},
+		)
 		customer.customer_name = buyer.name
 		customer.customer_type = "Company" if buyer.company else "Individual"
 		if avatar_url:
@@ -580,15 +641,18 @@ class SalesOrderCustomerMixin:
 		customer.insert()
 		return customer
 
-	def update_customer(self, updates: dict) -> None:
+	def update_customer(self, updates: dict, rows: list[dict]) -> None:
 		"""
-		Give the Customer what it lacks. One that can't be saved is logged and left as it was, as the order is
-		still worth its Sales Order.
+		Give the Customer what it lacks: values of its fields, and rows of its shops. The rows go through its save,
+		which changes its `modified`, so a form opened before can't save over them. One that can't be saved is
+		logged and left as it was, as the order is still worth its Sales Order.
 		"""
 		customer = self.customer
 		# The Addresses and Contact made for it may have changed it in the database
 		customer.reload()
 		customer.update(updates)
+		for row in rows:
+			customer.append(SHOP_ROWS_FIELD, row)
 		customer.flags.ignore_mandatory = True
 		savepoint = "woocommerce_customer"
 		frappe.db.savepoint(savepoint)

@@ -12,6 +12,7 @@ from woocommerce_conduit.woocommerce.report.woocommerce_duplicate_customers.wooc
 	execute,
 	get_ignored_email_domains,
 	get_rows,
+	keep_groups_of_shop,
 	parse_email_domains,
 )
 
@@ -19,23 +20,33 @@ SERVER = "one.example.com"
 
 
 def customer(
-	name, emails=(), tax_id=None, customer_name=None, identifier=None, creation="2026-01-01", phones=()
+	name,
+	emails=(),
+	tax_id=None,
+	customer_name=None,
+	identifier=None,
+	creation="2026-01-01",
+	phones=(),
+	shops=None,
 ):
 	"""
-	A Customer as the report reads it
+	A Customer as the report reads it, of the shops it has rows of, as (shop, identifier): of this shop by
+	`identifier`, and of none without either
 	"""
 	return frappe._dict(
 		name=name,
 		customer_name=customer_name or name,
 		customer_type="Individual",
 		tax_id=tax_id,
-		woocommerce_identifier=identifier,
-		woocommerce_server=SERVER,
 		creation=creation,
 		orders=0,
 		ordered=0,
 		emails=set(emails),
 		phones=set(phones),
+		shops=[
+			frappe._dict(woocommerce_server=server, woocommerce_identifier=shop_identifier)
+			for server, shop_identifier in shops or ([(SERVER, identifier)] if identifier else [])
+		],
 	)
 
 
@@ -115,6 +126,44 @@ class TestDuplicateCustomers(IntegrationTestCase):
 			],
 		)
 		self.assertEqual([row["is_guest"] for row in rows[:3]], [0, 0, 1])
+		self.assertEqual(
+			[row["woocommerce"] for row in rows[:3]], [f"{SERVER} · ann", "", f"{SERVER} · Guest-12"]
+		)
+
+	def test_a_customer_with_an_account_in_any_shop_is_no_guest(self):
+		customers = [
+			customer("Guest", ["a@firma.pl"], shops=[(SERVER, "Guest-12"), ("two.example.com", "Guest-3")]),
+			customer("Ann", ["a@firma.pl"], shops=[(SERVER, "Guest-5"), ("two.example.com", "ann")]),
+		]
+
+		rows = get_rows(build_groups(customers, frappe._dict(grouped_by="Email"), set()), customers)
+
+		self.assertEqual(
+			[(row["customer"], row["is_guest"], row["woocommerce"]) for row in rows],
+			[
+				("Guest", 1, f"{SERVER} · Guest-12, two.example.com · Guest-3"),
+				("Ann", 0, f"{SERVER} · Guest-5, two.example.com · ann"),
+			],
+		)
+
+	def test_a_shop_keeps_the_groups_of_its_customers_with_all_of_theirs(self):
+		customers = [
+			customer("Ann", identifier="ann"),
+			customer("Ann Two", shops=[("two.example.com", "ann")]),
+			customer("Ann By Hand"),
+			customer("Bob Two", shops=[("two.example.com", "bob")]),
+			customer("Bob By Hand"),
+		]
+		groups = {
+			("Email", "ann@firma.pl"): ["Ann", "Ann Two", "Ann By Hand"],
+			("Email", "bob@firma.pl"): ["Bob Two", "Bob By Hand"],
+		}
+
+		self.assertEqual(
+			keep_groups_of_shop(groups, customers, SERVER),
+			{("Email", "ann@firma.pl"): ["Ann", "Ann Two", "Ann By Hand"]},
+		)
+		self.assertEqual(keep_groups_of_shop(groups, customers, "two.example.com"), groups)
 
 	def test_the_emails_are_those_of_the_customers_contacts(self):
 		frappe.db.savepoint("test_duplicate_customers")
@@ -124,17 +173,21 @@ class TestDuplicateCustomers(IntegrationTestCase):
 			("_Test WC Guest", "2026-02-01", SERVER),
 			# Made by hand, which may be the same buyer as well
 			("_Test WC By Hand", "2026-03-01", None),
+			# Of another shop, and alike only by name
+			("_Test WC Other", "2026-04-01", "two.example.com"),
 		):
-			frappe.get_doc(
-				{
-					"doctype": "Customer",
-					"name": name,
-					"customer_name": "Ann Smith",
-					"woocommerce_server": server,
-					"woocommerce_identifier": name if server else None,
-					"creation": creation,
-				}
-			).db_insert()
+			doc = frappe.get_doc(
+				{"doctype": "Customer", "name": name, "customer_name": "Ann Smith", "creation": creation}
+			)
+			if server:
+				doc.append(
+					"woocommerce_servers", {"woocommerce_server": server, "woocommerce_identifier": name}
+				)
+			doc.db_insert()
+			for row in doc.woocommerce_servers:
+				row.db_insert()
+			if name == "_Test WC Other":
+				continue
 			frappe.get_doc(
 				{
 					"doctype": "Contact",
@@ -153,19 +206,18 @@ class TestDuplicateCustomers(IntegrationTestCase):
 			}
 		).db_insert()
 
-		def get_group(filters):
+		def get_group(filters, group="ann@example.com"):
 			_columns, rows = execute({"grouped_by": "Email", **filters})
-			return [
-				(row["customer"], row["orders"], row["ordered"])
-				for row in rows
-				if row["group"] == "ann@example.com"
-			]
+			return [(row["customer"], row["orders"], row["ordered"]) for row in rows if row["group"] == group]
 
+		every_one = [("_Test WC Ann", 1, 120), ("_Test WC Guest", 0, 0), ("_Test WC By Hand", 0, 0)]
 		# Every Customer, whoever made it
+		self.assertEqual(get_group({}), every_one)
+		# The shop's group keeps the Customer made by hand
+		self.assertEqual(get_group({"woocommerce_server": SERVER}), every_one)
+		self.assertEqual(get_group({"woocommerce_server": "two.example.com"}), [])
+		# The name groups the Customer of the other shop with them, so that shop has the group too
 		self.assertEqual(
-			get_group({}),
-			[("_Test WC Ann", 1, 120), ("_Test WC Guest", 0, 0), ("_Test WC By Hand", 0, 0)],
-		)
-		self.assertEqual(
-			get_group({"woocommerce_server": SERVER}), [("_Test WC Ann", 1, 120), ("_Test WC Guest", 0, 0)]
+			get_group({"grouped_by": "Name", "woocommerce_server": "two.example.com"}, "ann smith"),
+			[*every_one, ("_Test WC Other", 0, 0)],
 		)

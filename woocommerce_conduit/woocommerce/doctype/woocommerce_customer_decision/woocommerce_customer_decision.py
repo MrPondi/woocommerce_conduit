@@ -22,8 +22,6 @@ class WooCommerceCustomerDecision(Document):
 		merged_customer: DF.Data | None
 		merged_customer_name: DF.Data | None
 		other_customer: DF.Link | None
-		woocommerce_identifier: DF.Data | None
-		woocommerce_server: DF.Link | None
 	# end: auto-generated types
 
 	pass

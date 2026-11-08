@@ -16,7 +16,7 @@ from woocommerce_conduit.tasks.customer_duplicates import (
 	mark_customers_different,
 	merge_customers,
 )
-from woocommerce_conduit.tasks.order_customer import get_merged_customer, normalise_phone
+from woocommerce_conduit.tasks.order_customer import find_customer_by_account, normalise_phone
 
 SERVER = "one.example.com"
 DECISION = "WooCommerce Customer Decision"
@@ -37,7 +37,13 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			{"doctype": "WooCommerce Server", "name": SERVER, "woocommerce_server_url": f"https://{SERVER}"}
 		).db_insert()
 
-	def make_customer(self, name, email=None, phone=None, creation="2026-01-01 10:00:00", **values) -> str:
+	def make_customer(
+		self, name, email=None, phone=None, creation="2026-01-01 10:00:00", shops=(), **values
+	) -> str:
+		"""
+		A Customer, with a Contact of its email and phone, and the rows of the shops it buys in, as (shop,
+		identifier)
+		"""
 		customer = frappe.get_doc(
 			{
 				"doctype": "Customer",
@@ -48,7 +54,13 @@ class TestCustomerDuplicates(IntegrationTestCase):
 				**values,
 			}
 		)
+		for server, identifier in shops:
+			customer.append(
+				"woocommerce_servers", {"woocommerce_server": server, "woocommerce_identifier": identifier}
+			)
 		customer.db_insert()
+		for row in customer.woocommerce_servers:
+			row.db_insert()
 		if email or phone:
 			contact = frappe.get_doc(
 				{
@@ -64,20 +76,31 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			contact.insert()
 		return customer.name
 
-	def merge(self, customer, into):
+	def merge(self, customer, into, naming="Customer Name"):
 		"""
 		Merge as Rename does in the desk, with Customers named by their name, which ERPNext then names after
-		their ID
+		their ID, or by a naming series
 		"""
 		get_global_default = frappe.defaults.get_global_default
 		with patch.object(
 			frappe.defaults,
 			"get_global_default",
 			side_effect=lambda key, *args, **kwargs: (
-				"Customer Name" if key == "cust_master_name" else get_global_default(key, *args, **kwargs)
+				naming if key == "cust_master_name" else get_global_default(key, *args, **kwargs)
 			),
 		):
 			frappe.rename_doc("Customer", customer, into, merge=True, rebuild_search=False)
+
+	def get_shops(self, customer) -> list[tuple[str, str]]:
+		return [
+			(row.woocommerce_server, row.woocommerce_identifier)
+			for row in frappe.get_all(
+				"Customer WooCommerce Server",
+				filters={"parenttype": "Customer", "parent": customer},
+				fields=["woocommerce_server", "woocommerce_identifier"],
+				order_by="idx asc",
+			)
+		]
 
 	def test_customers_that_share_an_email_a_phone_or_a_tax_id_may_be_the_same(self):
 		ann = self.make_customer(
@@ -149,7 +172,11 @@ class TestCustomerDuplicates(IntegrationTestCase):
 	def test_the_review_keeps_the_customer_with_more_orders(self):
 		ann = self.make_customer("Ann", "shared@duplicates.example", tax_id="PL0001112233")
 		bob = self.make_customer(
-			"Bob", "shared@duplicates.example", tax_id="PL9998887766", creation="2026-02-01 10:00:00"
+			"Bob",
+			"shared@duplicates.example",
+			tax_id="PL9998887766",
+			creation="2026-02-01 10:00:00",
+			shops=[(SERVER, "bob"), ("two.example.com", "Guest-7")],
 		)
 		frappe.get_doc(
 			{
@@ -171,6 +198,11 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			(ann_summary.emails, bob_summary.orders, bob_summary.ordered),
 			(["shared@duplicates.example"], 1, 120),
 		)
+		# The shops each buys in, and how each knows it
+		self.assertEqual(
+			(ann_summary.shops, bob_summary.shops),
+			([], [f"{SERVER} · bob", "two.example.com · Guest-7"]),
+		)
 
 	def test_a_merge_keeps_what_was_decided_and_what_the_merged_customer_was(self):
 		# A shop's Customer, and one made by hand for an offline sale, whose ID isn't its name
@@ -179,8 +211,7 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			"ann@duplicates.example",
 			customer_name="Ann Smith",
 			tax_id="PL0001112233",
-			woocommerce_server=SERVER,
-			woocommerce_identifier="ann",
+			shops=[(SERVER, "ann")],
 		)
 		hand = self.make_customer("Ann", customer_name="Ann Smith")
 		bob = self.make_customer("Bob", "bob@duplicates.example")
@@ -192,45 +223,50 @@ class TestCustomerDuplicates(IntegrationTestCase):
 		kept = frappe.get_doc("Customer", hand)
 		# ERPNext would have named it "_Test WC Ann"
 		self.assertEqual(kept.customer_name, "Ann Smith")
-		self.assertEqual(
-			(kept.tax_id, kept.woocommerce_server, kept.woocommerce_identifier),
-			("PL0001112233", SERVER, "ann"),
-		)
+		self.assertEqual(kept.tax_id, "PL0001112233")
+		# The account's orders find the kept Customer by the row it took
+		self.assertEqual(self.get_shops(hand), [(SERVER, "ann")])
+		self.assertEqual(find_customer_by_account(SERVER, "ann"), hand)
 		self.assertEqual(
 			frappe.get_all(
 				DECISION,
 				filters={"decision": "Merged", "customer": hand},
-				fields=["customer", "merged_customer", "merged_customer_name", "woocommerce_identifier"],
+				fields=["customer", "merged_customer", "merged_customer_name"],
 			),
-			[
-				{
-					"customer": hand,
-					"merged_customer": shop,
-					"merged_customer_name": "Ann Smith",
-					"woocommerce_identifier": "ann",
-				}
-			],
+			[{"customer": hand, "merged_customer": shop, "merged_customer_name": "Ann Smith"}],
 		)
 		# What was decided about the merged Customer is the kept one's, and the pair of the two is gone
 		self.assertEqual(get_decided_pairs(hand), {frozenset((hand, bob))})
-		self.assertEqual(get_merged_customer(SERVER, "ann"), hand)
 		# Its Contacts are the kept one's, so are its emails
 		self.assertEqual(get_possible_duplicates(hand), [])
 
-	def test_a_merge_into_a_shops_customer_keeps_its_identity(self):
+	def test_a_merge_gives_the_kept_customer_the_rows_it_lacks(self):
 		kept = self.make_customer(
-			"Ann", customer_name="Ann Smith", woocommerce_server=SERVER, woocommerce_identifier="ann"
+			"Ann",
+			customer_name="Ann Smith",
+			shops=[(SERVER, "ann")],
+			modified="2026-01-01 10:00:00",
 		)
-		guest = self.make_customer("Guest", woocommerce_server=SERVER, woocommerce_identifier="Guest-12")
+		# A row the kept Customer has already isn't doubled
+		merged = self.make_customer(
+			"Guest", shops=[("two.example.com", "ann2"), (SERVER, "ann"), (SERVER, "Guest-12")]
+		)
 
-		self.merge(guest, kept)
+		# By a naming series, ERPNext's own after_rename doesn't touch the kept Customer
+		self.merge(merged, kept, naming="Naming Series")
 
+		self.assertEqual(frappe.db.get_value("Customer", kept, "customer_name"), "Ann Smith")
 		self.assertEqual(
-			frappe.db.get_value("Customer", kept, ["customer_name", "woocommerce_identifier"]),
-			("Ann Smith", "ann"),
+			self.get_shops(kept), [(SERVER, "ann"), ("two.example.com", "ann2"), (SERVER, "Guest-12")]
 		)
-		# The guest's identifier finds the kept Customer, though no guest order comes again
-		self.assertEqual(get_merged_customer(SERVER, "Guest-12"), kept)
+		self.assertEqual(find_customer_by_account("two.example.com", "ann2"), kept)
+		# Nothing is left of the merged Customer
+		self.assertEqual(self.get_shops(merged), [])
+		# So a form opened before the merge can't save over the rows
+		self.assertGreater(
+			frappe.db.get_value("Customer", kept, "modified"),
+			frappe.utils.get_datetime("2026-01-01 10:00:00"),
+		)
 
 	def test_merge_customers_is_frappes_merge(self):
 		with patch.object(frappe, "rename_doc", return_value="_Test WC Kept") as rename_doc:
