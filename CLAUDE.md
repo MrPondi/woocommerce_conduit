@@ -4,22 +4,37 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Frappe/ERPNext app (`woocommerce_conduit`, requires `erpnext`) that syncs WooCommerce items, item prices and orders with ERPNext. It is a slimmer rewrite related to the `woocommerce_fusion` app that sits beside it in `apps/`. Fusion has features Conduit does not: a sync queue, field transforms, two-way Item sync. Conduit's stock sync (`tasks/stock_update.py`) and Item form buttons (`public/js/item.js`) are ported from Fusion. Do not assume Fusion code can be copied as-is, because the sync classes differ.
+A Frappe/ERPNext app (`woocommerce_conduit`, requires `erpnext`) that syncs WooCommerce items, item prices and orders with ERPNext. It is a slimmer rewrite related to the `woocommerce_fusion` app ([dvdl16/woocommerce_fusion](https://github.com/dvdl16/woocommerce_fusion)), which is no longer on this bench. Fusion has features Conduit does not: a sync queue, two-way Item sync. Conduit's stock sync (`tasks/stock_update.py`) and Item form buttons (`public/js/item.js`) are ported from Fusion. Do not assume Fusion code can be copied as-is, because the sync classes differ.
 
 The repo root is the app dir; the Python package is the nested `woocommerce_conduit/` folder. The Frappe module is `woocommerce_conduit/woocommerce/`, which holds all doctypes.
 
+## Development setup
+
+The bench is a [frappe_docker](https://github.com/frappe/frappe_docker) devcontainer. `/home/dev/workspace/frappe_docker` on the host is `/workspace` in the containers, so the bench is `/home/dev/workspace/frappe_docker/development/frappe-bench` on the host and `/workspace/development/frappe-bench` in the container. Edit the app's files from the host, where git and the app's checkout are. Bench, its Python env (Python 3.14, Node 24) and Frappe itself run only in the container `frappe_docker_devcontainer-frappe-1`, beside `-mariadb-1`, `-redis-cache-1` and `-redis-queue-1`. The host has no `bench`.
+
+- `/home/dev/workspace/frappe_docker/development/start-frappe.sh` starts the containers and `bench start` (web, socketio, worker, scheduler, watch), unless they run already, and waits for the site to answer. Its log is `frappe-bench/logs/bench-start.log`. The web server listens on `127.0.0.1:8000` in the container only, so reach it with `docker exec … curl -H "Host: development.localhost" http://127.0.0.1:8000/…`.
+- The one site is `development.localhost` (the bench's `default_site`), in developer mode and with `allow_tests` set. Its data is the dev data, not a throwaway test site: test records that Frappe's test runner commits stay in it.
+- The bench's apps are Frappe and ERPNext (`version-16`, upstream checkouts with no remote), `woocommerce_conduit`, `polish_shipping` (DHL24 as a provider of ERPNext Shipping), `erpnext_shipping` (a fork of frappe/erpnext-shipping that adds the `shipping_providers` hook polish_shipping needs: push to `origin`, the fork, never `upstream`) and `prestige_garden` (`version-16`). Conduit, polish_shipping and erpnext_shipping are worked on on `develop`, one person's repos, without feature branches.
+
 ## Commands
 
-Run from the bench root (`/workspace/development/frappe-bench`), not the app dir. The site used for development is `conduit.localhost`.
+Run bench in the container, from the bench root, not the app dir:
 
 ```bash
-bench --site conduit.localhost migrate                       # after doctype JSON, custom field or patch changes
-bench --site conduit.localhost clear-cache
-bench --site conduit.localhost set-config allow_tests true   # once, needed for tests
-bench --site conduit.localhost run-tests --app woocommerce_conduit
-bench --site conduit.localhost run-tests --module woocommerce_conduit.woocommerce.doctype.woocommerce_product.test_woocommerce_product
-bench --site conduit.localhost run-tests --doctype "WooCommerce Product"
+docker exec -u frappe -w /workspace/development/frappe-bench frappe_docker_devcontainer-frappe-1 bash -lc '<bench command>'
 ```
+
+```bash
+bench --site development.localhost migrate                       # after doctype JSON, custom field or patch changes
+bench --site development.localhost clear-cache
+bench --site development.localhost set-config allow_tests true   # once, needed for tests (set already)
+bench --site development.localhost run-tests --app woocommerce_conduit
+bench --site development.localhost run-tests --module woocommerce_conduit.woocommerce.doctype.woocommerce_product.test_woocommerce_product
+bench --site development.localhost run-tests --doctype "WooCommerce Product"
+bench build --app woocommerce_conduit                            # `bench watch` rebuilds while bench start runs
+```
+
+`bench start` serves Python changes after a reload, but its worker keeps the code it started with: restart bench (stop `bench start`, then run the start script) after changing code a job runs. For a quick script against the site, multi-line Python piped into `bench console` breaks. Run a file with `env/bin/python` that `os.chdir("sites")`, then calls `frappe.init("development.localhost")` and `frappe.connect()`. It must be under `/workspace` to be seen in the container.
 
 Lint/format (run in the app dir): `pre-commit run --all-files`. It uses ruff (lint, including the pyupgrade rules, import sort and format), eslint and prettier. pre-commit only checks files git tracks, so `git add` new files first.
 
