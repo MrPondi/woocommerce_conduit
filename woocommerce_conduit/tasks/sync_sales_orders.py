@@ -1,3 +1,4 @@
+import json
 import re
 from collections import defaultdict
 from datetime import datetime
@@ -8,7 +9,7 @@ from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
 from erpnext.selling.doctype.sales_order_item.sales_order_item import SalesOrderItem
 from frappe import _
 from frappe.utils import cint, cstr, get_datetime
-from frappe.utils.data import now
+from frappe.utils.data import map_trackers, now
 from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
@@ -19,7 +20,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_status_to_push,
 	get_statuses_to_sync,
 )
-from woocommerce_conduit.tasks.sync import without_item_price_writes
+from woocommerce_conduit.tasks.sync import unescape_text, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -43,6 +44,16 @@ from woocommerce_conduit.woocommerce.woocommerce_api import (
 MAX_ORDERS_PER_SYNC = 10_000
 # The field the title of the payment method is stored in is this long
 PAYMENT_METHOD_LENGTH = 140
+# The order attribution WooCommerce keeps in an order's meta (WooCommerce 8.5 and later), by the tracker of
+# ERPNext's Sales Order it fills
+ATTRIBUTION_META_KEYS = {
+	"utm_source": "_wc_order_attribution_utm_source",
+	"utm_medium": "_wc_order_attribution_utm_medium",
+	"utm_campaign": "_wc_order_attribution_utm_campaign",
+	"utm_content": "_wc_order_attribution_utm_content",
+}
+# The longest UTM value a Sales Order takes: the name of a UTM Source, Medium or Campaign, and utm_content
+UTM_LENGTH = 140
 
 
 class SyncedOrderItem(SalesOrderItem):
@@ -517,6 +528,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		new_sales_order.woocommerce_server = self.woocommerce_order.woocommerce_server
 		if payment_method := get_payment_method(self.woocommerce_order):
 			new_sales_order.woocommerce_payment_method = payment_method
+		new_sales_order.update(get_utm_values(self.woocommerce_order))
 		created_date = str(self.woocommerce_order.woocommerce_date_created).split("T", 1)
 		new_sales_order.transaction_date = created_date[0]
 		delivery_after = 7 if wc_server.delivery_after_days is None else cint(wc_server.delivery_after_days)
@@ -575,6 +587,45 @@ def get_payment_method(wc_order) -> str | None:
 	if title and len(title) < PAYMENT_METHOD_LENGTH:
 		return title
 	return wc_order.payment_method or None
+
+
+def get_utm_values(wc_order) -> dict:
+	"""
+	ERPNext's UTM fields of a new Sales Order, from the attribution WooCommerce keeps on the order: where the
+	buyer came from. Frappe's own map_trackers finds the UTM Source, Medium and Campaign by their slug and makes
+	those that are missing, as a web form does. A value too long for its field is left out, and anything that
+	fails is logged and leaves them all out: attribution must never fail an order.
+	"""
+	try:
+		meta = json.loads(wc_order.get("meta_data") or "[]")
+	except ValueError:
+		return {}
+	if not isinstance(meta, list):
+		return {}
+	values = {row.get("key"): row.get("value") for row in meta if isinstance(row, dict)}
+	trackers = {}
+	for tracker, key in ATTRIBUTION_META_KEYS.items():
+		value = values.get(key)
+		# WordPress keeps the text sanitised and HTML-escaped
+		value = unescape_text(value.strip()) if isinstance(value, str) else None
+		if value and len(value) <= UTM_LENGTH:
+			trackers[tracker] = value
+	if not trackers:
+		return {}
+
+	savepoint = "woocommerce_utm"
+	frappe.db.savepoint(savepoint)
+	try:
+		mapped = map_trackers(trackers, create=True)
+	except Exception:
+		frappe.db.rollback(save_point=savepoint)
+		frappe.log_error(
+			"WooCommerce Error",
+			f"{frappe.get_traceback()}\n\nThe order attribution of {wc_order.get('name')}: {trackers}",
+		)
+		return {}
+	# It gives a record it has just made as the document, and one it found by its name
+	return {tracker: getattr(value, "name", value) for tracker, value in mapped.items()}
 
 
 def push_order_status(sales_order_name: str) -> None:

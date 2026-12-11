@@ -49,6 +49,7 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 	get_names_of_wc_orders,
 	get_payment_method,
 	get_sales_order_name,
+	get_utm_values,
 	sync_woocommerce_orders_modified_since,
 	wc_order_changed,
 )
@@ -1344,6 +1345,81 @@ class TestOrderDocuments(IntegrationTestCase):
 			get_payment_method(_dict(payment_method_title="C" * 140, payment_method="stripe")), "stripe"
 		)
 		self.assertIsNone(get_payment_method(_dict(payment_method_title="", payment_method="")))
+
+
+def attributed_order(**utm):
+	"""
+	An order with WooCommerce's order attribution in its meta, `utm` by tracker (`source="google"`)
+	"""
+	meta = [{"id": 1, "key": "_wc_order_attribution_source_type", "value": "utm"}]
+	meta += [
+		{"id": index, "key": f"_wc_order_attribution_utm_{tracker}", "value": value}
+		for index, (tracker, value) in enumerate(utm.items(), start=2)
+	]
+	return _dict(name=f"{SERVER}~31", meta_data=json.dumps(meta))
+
+
+class TestOrderAttribution(IntegrationTestCase):
+	"""Where the buyer came from, in ERPNext's UTM fields of the Sales Order"""
+
+	def test_the_attribution_fills_the_utm_fields_and_makes_their_records(self):
+		values = get_utm_values(
+			attributed_order(
+				source="_test-wc-search",
+				medium="_test-wc-cpc",
+				campaign="_test-wc-sale",
+				content="ad &amp; text",
+			)
+		)
+
+		self.assertEqual(
+			values,
+			{
+				"utm_source": "_test-wc-search",
+				"utm_medium": "_test-wc-cpc",
+				"utm_campaign": "_test-wc-sale",
+				# Unescaped, as WordPress keeps the text HTML-escaped
+				"utm_content": "ad & text",
+			},
+		)
+		self.assertTrue(frappe.db.exists("UTM Source", "_test-wc-search"))
+		self.assertTrue(frappe.db.exists("UTM Medium", "_test-wc-cpc"))
+		self.assertTrue(frappe.db.exists("UTM Campaign", "_test-wc-sale"))
+
+	def test_a_utm_record_is_found_by_its_slug(self):
+		source = frappe.new_doc("UTM Source")
+		source.name = "_Test WC Newsletter"
+		source.slug = "_test-wc-newsletter"
+		source.insert()
+
+		self.assertEqual(
+			get_utm_values(attributed_order(source="_Test WC newsletter")),
+			{"utm_source": "_Test WC Newsletter"},
+		)
+
+	def test_values_that_do_not_fit_are_left_out(self):
+		cases = {
+			"no meta": _dict(name=f"{SERVER}~31", meta_data=None),
+			"no attribution": _dict(name=f"{SERVER}~31", meta_data='[{"id": 1, "key": "_x", "value": "y"}]'),
+			"meta that isn't JSON": _dict(name=f"{SERVER}~31", meta_data="not json"),
+			"empty": attributed_order(source="  "),
+			"not text": attributed_order(source=["google"]),
+			"too long for its field": attributed_order(source="s" * 141),
+		}
+		for case, wc_order in cases.items():
+			with self.subTest(case):
+				self.assertEqual(get_utm_values(wc_order), {})
+
+	def test_attribution_that_fails_is_logged_and_left_out(self):
+		with (
+			patch.object(sync_sales_orders, "map_trackers", side_effect=frappe.ValidationError("bad name")),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			values = get_utm_values(attributed_order(source="_test-wc-broken"))
+
+		self.assertEqual(values, {})
+		log_error.assert_called_once()
+		self.assertIn("_test-wc-broken", log_error.call_args.args[1])
 
 
 def line(line_id, product_id, qty, total, total_tax=0, variation_id=0, name="Mug"):
@@ -2949,6 +3025,16 @@ class TestCustomer(IntegrationTestCase):
 		self.assertEqual(
 			flagged_at_submit, ["Placed as Ann Smith, but its Customer is Bob Smith; Line 1 has no Item"]
 		)
+
+	def test_a_new_sales_order_gets_the_utm_values_of_its_order(self):
+		utm = {"utm_source": "google", "utm_medium": "cpc"}
+		with patch.object(sync_sales_orders, "get_utm_values", return_value=utm) as get_utm:
+			sales_order, _flagged_at_submit = self.create_sales_order(
+				make_sync(woocommerce_order_name=f"{SERVER}~12")
+			)
+
+		get_utm.assert_called_once()
+		sales_order.update.assert_called_once_with(utm)
 
 	def test_a_phone_erpnext_can_not_take_is_flagged_by_the_sync(self):
 		customer_issue = "Placed as Ann Smith, but its Customer is Bob Smith"
