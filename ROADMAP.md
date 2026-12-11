@@ -110,7 +110,7 @@ Start at: `public/js/sales_order.js`, `woocommerce_order.js`, `woocommerce_produ
 
 ### Integration tests against a real WooCommerce
 
-The tests mock WooCommerce, so API behaviour is only checked by hand: what a PUT to a variation's id answers, or how filters and `_fields` combine. Fusion's CI runs WordPress Playground with WooCommerce behind Caddy (`wp_woo_blueprint.json`, `wp_woo_caddy`, `.github/workflows/ci.yml`, `tasks/test_integration_helpers.py`).
+The tests mock WooCommerce, so API behaviour is only checked by hand: what a batch update of a variation or an order answers, or how filters and `_fields` combine. Fusion's CI runs WordPress Playground with WooCommerce behind Caddy (`wp_woo_blueprint.json`, `wp_woo_caddy`, `.github/workflows/ci.yml`, `tasks/test_integration_helpers.py`).
 
 ### Setup and usage documentation
 

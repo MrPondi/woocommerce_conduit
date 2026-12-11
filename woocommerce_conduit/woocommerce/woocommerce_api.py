@@ -466,53 +466,33 @@ class WooCommerceDocument(Document):
 
 		`Document.save` loads the current WooCommerce record into `_doc_before_save` (and `check_if_latest`
 		rejects the save if it was modified in WooCommerce since this copy was loaded), so only the
-		difference against that is sent.
+		difference against that is sent, as a batch of one (write_batch), the one way this app writes to
+		WooCommerce.
 		"""
-		if changes := self.get_changed_values():
-			self.write(changes)
+		if not (changes := self.get_changed_values()) or not (body := self.before_db_update(changes)):
+			return
 
-	def write(self, changes: dict) -> dict:
-		"""
-		Write changed Frappe fields to WooCommerce, shaped by the subclass's before_db_update, without the
-		reload a save does. For the pushes, which compare with the record they just loaded (get_changes):
-		WooCommerce dates every save as a change, even one that changes nothing.
-
-		Returns:
-			The request body that was sent, empty when before_db_update left nothing to write
-		"""
-		changes = self.before_db_update(changes)
-		if not changes:
-			return {}
-
-		wc_server_domain, record_id = get_domain_and_id_from_woocommerce_record_name(str(self.name))
-		try:
-			self.current_wc_api = next(
-				api for api in self.wc_api_list if wc_server_domain in api.woocommerce_server_url
+		server, record_id = get_domain_and_id_from_woocommerce_record_name(str(self.name))
+		endpoint = self.get_batch_endpoint()
+		answer = self.write_batch(server, endpoint, [{"id": cint(record_id), **body}]).get(cstr(record_id))
+		if not answer or "error" in answer:
+			log_and_raise_error(
+				error_text=f"WooCommerce didn't take the update of {self.name} ({endpoint}): "
+				f"{(answer or {}).get('error') or 'no answer'}"
 			)
-		except StopIteration:
-			log_and_raise_error(error_text=f"No WooCommerce server found for domain {wc_server_domain}")
-
-		endpoint = self.get_update_endpoint(record_id)
-		try:
-			response = self.current_wc_api.put(endpoint, changes, params={"_fields": "id,date_modified"})
-		except Exception as err:
-			log_and_raise_error(exception=err, error_text=f"db_update failed ({endpoint})")
-		if response.status_code != 200:
-			log_and_raise_error(error_text=f"db_update failed ({endpoint})", response=response)
 
 		# Keep the new modified date, so the sync hash written after this save matches WooCommerce
-		date_modified = response.json().get("date_modified")
-		if date_modified:
+		if date_modified := answer.get("date_modified"):
 			self.woocommerce_date_modified = date_modified
 			self.modified = date_modified
-		return changes
 
 	@classmethod
 	def write_batch(cls, server: str, endpoint: str, updates: list[dict]) -> dict[str, dict]:
 		"""
 		Send updates of records of one server to a batch endpoint (get_batch_endpoint) in one request, at
-		most WC_BATCH_LIMIT of them, each with the `id` of its record and shaped by before_db_update. For the
-		batch pushes, which only send what differs, as write() does.
+		most WC_BATCH_LIMIT of them, each with the `id` of its record and shaped by before_db_update. Every
+		write goes this way: the pushes (push_to_products), which only send what differs from the record
+		they just loaded, as WooCommerce dates every save as a change, and a save (db_update).
 
 		Returns:
 			WooCommerce's answer for each id, as text: the record as it is now, or {"id", "error"} for one it
@@ -586,9 +566,6 @@ class WooCommerceDocument(Document):
 		Convert the changed Frappe fields into the WooCommerce request body
 		"""
 		return {self.field_setter_map.get(key, key): value for key, value in changes.items()}
-
-	def get_update_endpoint(self, record_id: int) -> str:
-		return f"{self.resource}/{record_id}"
 
 	def get_batch_endpoint(self) -> str:
 		return f"{self.resource}/batch"

@@ -8,6 +8,7 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit.tasks import stock_update
+from woocommerce_conduit.tasks.product_push import PushResult
 from woocommerce_conduit.tasks.stock_update import (
 	PENDING_ITEMS_FLAG,
 	apply_stock_value_hooks,
@@ -126,8 +127,10 @@ class TestStockValueHooks(IntegrationTestCase):
 
 
 class TestStockPush(IntegrationTestCase):
-	def push(self, item, server, hooks=(), product=None, sales_units=None):
-		product = product or MagicMock()
+	def push(self, item, server, hooks=(), sales_units=None, result=None):
+		"""
+		Push one Item's stock, and return what it returned and the mock of push_to_products
+		"""
 		with (
 			patch.object(stock_update, "get_sales_units", return_value=sales_units or {}),
 			patch("frappe.get_doc", return_value=item),
@@ -135,12 +138,19 @@ class TestStockPush(IntegrationTestCase):
 			patch("frappe.get_cached_doc", return_value=server),
 			patch("frappe.get_hooks", return_value=list(hooks)),
 			patch.object(stock_update, "get_warehouses_with_descendants", return_value={"Stores"}),
-			patch.object(stock_update, "load_wc_product", return_value=product) as load_wc_product,
+			patch.object(
+				stock_update, "push_to_products", return_value=result or PushResult(written=1)
+			) as push_to_products,
 			patch.object(stock_update, "record_sync_time") as record_sync_time,
 		):
-			result = update_stock_levels_on_woocommerce_site("MUG-1")
+			returned = update_stock_levels_on_woocommerce_site("MUG-1")
 		self.record_sync_time = record_sync_time
-		return result, load_wc_product, product
+		return returned, push_to_products
+
+	@staticmethod
+	def pushed_values(push_to_products) -> dict:
+		push_to_products.assert_called_once()
+		return push_to_products.call_args.args[1]
 
 	@staticmethod
 	def make_item(**values):
@@ -157,39 +167,44 @@ class TestStockPush(IntegrationTestCase):
 			}
 		)
 
-	def test_the_stock_is_written_to_the_linked_product(self):
-		result, load_wc_product, product = self.push(self.make_item(), make_server())
+	def test_the_stock_is_pushed_to_the_linked_product_as_a_batch_is(self):
+		returned, push_to_products = self.push(self.make_item(), make_server())
 
-		self.assertTrue(result)
-		load_wc_product.assert_called_once_with("one.example.com~12")
-		product.get_changes.assert_called_once_with({"manage_stock": 1, "stock_quantity": 7})
-		product.write.assert_called_once_with(product.get_changes.return_value)
+		self.assertTrue(returned)
+		push_to_products.assert_called_once_with(
+			"one.example.com",
+			{"12": {"manage_stock": 1, "stock_quantity": 7}},
+			"WooCommerce Error: Stock Sync",
+		)
 		self.record_sync_time.assert_called_once_with("one.example.com")
 
 	def test_the_stock_goes_in_the_sales_uom_when_the_server_syncs_in_it(self):
 		unit = _dict(uom="Box", stock_uom="Nos", factor=4)
 
-		_result, _load, product = self.push(
+		_returned, push_to_products = self.push(
 			self.make_item(), make_server(sync_in_sales_uom=1), sales_units={"MUG-1": unit}
 		)
 
 		# 7.6 in the warehouse are 1.9 boxes
-		product.get_changes.assert_called_once_with({"manage_stock": 1, "stock_quantity": 1})
+		self.assertEqual(
+			self.pushed_values(push_to_products), {"12": {"manage_stock": 1, "stock_quantity": 1}}
+		)
 
-	def test_a_product_that_has_the_stock_already_is_not_written(self):
-		product = MagicMock()
-		product.get_changes.return_value = {}
+	def test_the_sync_time_is_only_noted_when_something_was_written(self):
+		self.push(self.make_item(), make_server(), result=PushResult(written=0))
 
-		self.push(self.make_item(), make_server(), product=product)
-
-		product.write.assert_not_called()
 		self.record_sync_time.assert_not_called()
 
-	def test_a_template_is_skipped(self):
-		result, load_wc_product, _product = self.push(self.make_item(has_variants=1), make_server())
+	def test_a_product_that_failed_is_said(self):
+		# push_to_products logged why
+		with self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"):
+			self.push(self.make_item(), make_server(), result=PushResult(failed=["one.example.com~12"]))
 
-		self.assertFalse(result)
-		load_wc_product.assert_not_called()
+	def test_a_template_is_skipped(self):
+		returned, push_to_products = self.push(self.make_item(has_variants=1), make_server())
+
+		self.assertFalse(returned)
+		push_to_products.assert_not_called()
 		self.record_sync_time.assert_not_called()
 
 	def test_a_connection_left_out_of_the_sync_is_skipped(self):
@@ -199,35 +214,38 @@ class TestStockPush(IntegrationTestCase):
 			]
 		)
 
-		_result, load_wc_product, _product = self.push(item, make_server())
+		_returned, push_to_products = self.push(item, make_server())
 
-		load_wc_product.assert_not_called()
+		push_to_products.assert_not_called()
 
 	def test_a_server_without_stock_sync_is_skipped(self):
-		_result, load_wc_product, _product = self.push(
+		_returned, push_to_products = self.push(
 			self.make_item(), make_server(enable_stock_level_synchronisation=0)
 		)
 
-		load_wc_product.assert_not_called()
+		push_to_products.assert_not_called()
 
 	def test_a_disabled_item_is_only_pushed_when_the_server_asks(self):
-		_result, load_wc_product, _product = self.push(self.make_item(disabled=1), make_server())
-		load_wc_product.assert_not_called()
+		_returned, push_to_products = self.push(self.make_item(disabled=1), make_server())
+		push_to_products.assert_not_called()
 
-		_result, _load, product = self.push(
+		_returned, push_to_products = self.push(
 			self.make_item(disabled=1), make_server(push_zero_stock_for_disabled_items=1)
 		)
-		product.get_changes.assert_called_once_with({"manage_stock": 1, "stock_quantity": 0})
+		self.assertEqual(
+			self.pushed_values(push_to_products), {"12": {"manage_stock": 1, "stock_quantity": 0}}
+		)
 
 	def test_the_values_adjusted_by_a_hook_are_pushed(self):
-		_result, _load, product = self.push(
+		_returned, push_to_products = self.push(
 			self.make_item(disabled=1),
 			make_server(push_zero_stock_for_disabled_items=1),
 			hooks=["woocommerce_conduit.tasks.test_stock_update.add_backorders"],
 		)
 
-		product.get_changes.assert_called_once_with(
-			{"manage_stock": 1, "stock_quantity": 0, "backorders": "notify"}
+		self.assertEqual(
+			self.pushed_values(push_to_products),
+			{"12": {"manage_stock": 1, "stock_quantity": 0, "backorders": "notify"}},
 		)
 
 
@@ -362,7 +380,9 @@ class TestDailyStockPush(IntegrationTestCase):
 			patch("frappe.get_cached_doc", side_effect=lambda doctype, name: servers[name]),
 			patch("frappe.get_hooks", return_value=[]),
 			patch.object(stock_update, "get_warehouses_with_descendants", return_value={"Stores"}),
-			patch.object(stock_update, "push_to_products", return_value=written) as push_to_products,
+			patch.object(
+				stock_update, "push_to_products", return_value=PushResult(written=written)
+			) as push_to_products,
 			patch.object(stock_update, "record_sync_time") as record_sync_time,
 			patch.object(frappe, "log_error") as log_error,
 		):

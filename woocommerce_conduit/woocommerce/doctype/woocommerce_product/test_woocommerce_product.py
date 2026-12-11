@@ -225,13 +225,27 @@ class TestListRequests(IntegrationTestCase):
 
 
 class FakeWritableWooCommerceAPI(FakeWooCommerceAPI):
-	def __init__(self, server: str):
-		super().__init__(server, [])
-		self.puts = []
+	"""
+	A shop that takes every update of a batch, or refuses those of the ids in `refused`
+	"""
 
-	def put(self, endpoint, data, **kwargs):
-		self.puts.append((endpoint, data))
-		return MagicMock(status_code=200, json=lambda: {"id": 1, "date_modified": "2025-02-01T10:00:00"})
+	def __init__(self, server: str, refused=()):
+		super().__init__(server, [])
+		self.refused = set(refused)
+		# Each update as (the endpoint of its record, what was sent for it)
+		self.writes = []
+
+	def post(self, endpoint, data, **kwargs):
+		answers = []
+		for update in data["update"]:
+			update = dict(update)
+			record_id = update.pop("id")
+			self.writes.append((f"{endpoint.removesuffix('batch')}{record_id}", update))
+			if record_id in self.refused:
+				answers.append({"id": record_id, "error": {"code": "woocommerce_rest_invalid_id"}})
+			else:
+				answers.append({"id": record_id, "date_modified": "2025-02-01T10:00:00"})
+		return MagicMock(status_code=200, json=lambda: {"update": answers})
 
 
 class TestProductWrites(IntegrationTestCase):
@@ -257,8 +271,8 @@ class TestProductWrites(IntegrationTestCase):
 			**values,
 		}
 
-	def save(self, before: dict, **changes):
-		api = FakeWritableWooCommerceAPI("one.example.com")
+	def save(self, before: dict, refused=(), **changes):
+		api = FakeWritableWooCommerceAPI("one.example.com", refused=refused)
 		with patch.object(WooCommerceProduct, "_init_api", return_value=[api]):
 			product: WooCommerceProduct = frappe.get_doc(self.record(**before))  # type: ignore
 			product._doc_before_save = frappe.get_doc(self.record(**before))
@@ -269,7 +283,7 @@ class TestProductWrites(IntegrationTestCase):
 	def test_only_changed_prices_and_stock_are_sent(self):
 		product, api = self.save({}, regular_price=12.5, stock_quantity="4")
 
-		self.assertEqual(api.puts, [("products/1", {"regular_price": "12.5", "stock_quantity": 4})])
+		self.assertEqual(api.writes, [("products/1", {"regular_price": "12.5", "stock_quantity": 4})])
 		self.assertEqual(product.woocommerce_date_modified, "2025-02-01T10:00:00")
 
 	def test_the_shops_own_fields_are_never_sent(self):
@@ -283,27 +297,37 @@ class TestProductWrites(IntegrationTestCase):
 			price=99,
 		)
 
-		self.assertEqual(api.puts, [])
+		self.assertEqual(api.writes, [])
 
 	def test_nothing_is_sent_when_only_the_representation_differs(self):
 		_product, api = self.save({}, regular_price=10.0, sale_price=0)
 
-		self.assertEqual(api.puts, [])
+		self.assertEqual(api.writes, [])
 
 	def test_a_sale_price_of_zero_clears_the_sale(self):
 		_product, api = self.save({"sale_price": "8"}, sale_price=0)
 
-		self.assertEqual(api.puts[0][1], {"sale_price": ""})
+		self.assertEqual(api.writes[0][1], {"sale_price": ""})
 
 	def test_variations_are_written_through_their_parent(self):
 		_product, api = self.save({"type": "variation", "parent_id": 7}, regular_price=11)
 
-		self.assertEqual(api.puts[0][0], "products/7/variations/1")
+		self.assertEqual(api.writes[0][0], "products/7/variations/1")
+
+	def test_an_update_the_shop_refuses_fails_the_save(self):
+		with (
+			patch.object(frappe, "log_error") as log_error,
+			self.assertRaises(frappe.ValidationError),
+		):
+			self.save({}, refused={1}, regular_price=12.5)
+
+		log_error.assert_called_once()
+		self.assertIn("woocommerce_rest_invalid_id", str(log_error.call_args))
 
 	def test_a_variable_products_price_is_not_sent(self):
 		_product, api = self.save({"type": "variable"}, regular_price=20, stock_quantity=3)
 
-		self.assertEqual(api.puts[0][1], {"stock_quantity": 3})
+		self.assertEqual(api.writes[0][1], {"stock_quantity": 3})
 
 	def test_long_names_and_unknown_statuses_do_not_block_a_price_update(self):
 		product, _api = self.save({})

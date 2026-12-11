@@ -9,12 +9,14 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit import hooks
-from woocommerce_conduit.tasks import sync_item_prices
+from woocommerce_conduit.tasks import product_push, sync_item_prices
+from woocommerce_conduit.tasks.product_push import PushResult
 from woocommerce_conduit.tasks.sync_item_prices import (
 	SynchroniseItemPrice,
 	pick_sale,
 	run_item_price_sync,
 	run_item_price_sync_in_background,
+	sync_item_price_to_woocommerce,
 	update_item_price_for_woocommerce_item_from_hook,
 )
 from woocommerce_conduit.woocommerce.doctype.woocommerce_product.woocommerce_product import (
@@ -81,24 +83,27 @@ class TestPricePush(IntegrationTestCase):
 		sync.sale_price_map = {"12": sale} if sale else {}
 
 		with (
-			patch("frappe.get_doc", return_value=product),
-			patch.object(product, "load_from_db"),
-			patch.object(product, "write", side_effect=lambda changes: changes) as write,
+			patch.object(product_push, "load_products", return_value={"12": product}),
+			patch.object(
+				product_push,
+				"send_updates",
+				side_effect=lambda server, endpoint, updates, title: PushResult(written=len(updates)),
+			) as send_updates,
 			patch.object(sync_item_prices, "record_sync_time") as record_sync_time,
 		):
 			sync.sync_items_with_woocommerce_products()
-		return write, record_sync_time
+		return [update for call in send_updates.call_args_list for update in call.args[2]], record_sync_time
 
 	def test_a_changed_price_is_written(self):
-		write, record_sync_time = self.push(15.0, make_product(regular_price="12.00"))
+		updates, record_sync_time = self.push(15.0, make_product(regular_price="12.00"))
 
-		write.assert_called_once_with({"regular_price": 15.0})
+		self.assertEqual(updates, [{"id": 12, "regular_price": "15.0"}])
 		record_sync_time.assert_called_once_with("one.example.com")
 
 	def test_an_unchanged_price_is_not_written(self):
-		write, record_sync_time = self.push(12.0, make_product(regular_price="12.00"))
+		updates, record_sync_time = self.push(12.0, make_product(regular_price="12.00"))
 
-		write.assert_not_called()
+		self.assertEqual(updates, [])
 		record_sync_time.assert_not_called()
 
 	def test_only_the_changed_part_of_a_sale_is_written(self):
@@ -107,20 +112,20 @@ class TestPricePush(IntegrationTestCase):
 		)
 		sale = _dict(price_list_rate=9.0, valid_from=None, valid_upto="2026-11-30")
 
-		write, _record_sync_time = self.push(
+		updates, _record_sync_time = self.push(
 			12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"
 		)
 
-		write.assert_called_once_with({"date_on_sale_to": "2026-11-30T00:00:00"})
+		self.assertEqual(updates, [{"id": 12, "date_on_sale_to": "2026-11-30T00:00:00"}])
 
 	def test_a_withdrawn_sale_is_cleared(self):
 		product = make_product(regular_price="12.00", sale_price="9.00")
 
-		write, _record_sync_time = self.push(
+		updates, _record_sync_time = self.push(
 			12.0, product, enable_sales_price_list_sync=1, sales_price_list="Sale"
 		)
 
-		write.assert_called_once_with({"sale_price": 0})
+		self.assertEqual(updates, [{"id": 12, "sale_price": ""}])
 
 
 class TestPriceChoice(IntegrationTestCase):
@@ -237,12 +242,25 @@ class TestDailyPricePush(IntegrationTestCase):
 
 		self.assertEqual([len(call.kwargs["item_codes"]) for call in enqueue.call_args_list], [100, 50])
 
-	def test_a_job_goes_in_batches_and_one_item_product_by_product(self):
+	def test_one_item_and_a_job_are_pushed_alike(self):
 		with patch.object(sync_item_prices, "SynchroniseItemPrice") as sync_class:
 			run_item_price_sync(item_codes=["MUG-1", "CUP-1"])
 			run_item_price_sync(item_code="MUG-1")
 
-		self.assertEqual([call.kwargs["in_batches"] for call in sync_class.call_args_list], [True, False])
+		self.assertEqual(
+			[call.kwargs for call in sync_class.call_args_list],
+			[{"item_codes": ["MUG-1", "CUP-1"]}, {"item_codes": ["MUG-1"]}],
+		)
+
+	def test_a_product_the_item_form_could_not_push_to_is_said(self):
+		failed = PushResult(failed=["one.example.com~12"])
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch("frappe.has_permission", return_value=True),
+			patch.object(sync_item_prices, "run_item_price_sync", return_value=failed),
+			self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"),
+		):
+			sync_item_price_to_woocommerce("MUG-1")
 
 	def push(self, written: int):
 		server = _dict(
@@ -251,14 +269,16 @@ class TestDailyPricePush(IntegrationTestCase):
 			enable_sales_price_list_sync=0,
 			price_list_delay_per_item=0.5,
 		)
-		sync = SynchroniseItemPrice(servers=[server], in_batches=True)
+		sync = SynchroniseItemPrice(servers=[server])
 		sync.wc_server = server
 		sync.item_price_list = [
 			_dict(woocommerce_server="one.example.com", woocommerce_id="12", price_list_rate=15.0),
 			_dict(woocommerce_server="one.example.com", woocommerce_id="13", price_list_rate=20.0),
 		]
 		with (
-			patch.object(sync_item_prices, "push_to_products", return_value=written) as push_to_products,
+			patch.object(
+				sync_item_prices, "push_to_products", return_value=PushResult(written=written)
+			) as push_to_products,
 			patch.object(sync_item_prices, "record_sync_time") as record_sync_time,
 		):
 			sync.sync_items_with_woocommerce_products()

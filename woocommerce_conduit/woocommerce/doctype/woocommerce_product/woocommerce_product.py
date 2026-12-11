@@ -127,13 +127,8 @@ class WooCommerceProduct(WooCommerceDocument):
 				record[fieldname] = json.dumps(json.loads(record[fieldname]), indent=2, ensure_ascii=False)
 		return record
 
-	def get_update_endpoint(self, record_id: int) -> str:
-		# Variations are only writable through their parent
-		if self.parent_id:
-			return f"{self.resource}/{self.parent_id}/variations/{record_id}"
-		return super().get_update_endpoint(record_id)
-
 	def get_batch_endpoint(self) -> str:
+		# Variations are only writable through their parent
 		if self.parent_id:
 			return f"{self.resource}/{self.parent_id}/variations/batch"
 		return super().get_batch_endpoint()

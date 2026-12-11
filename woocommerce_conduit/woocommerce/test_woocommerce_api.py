@@ -327,6 +327,22 @@ class TestBatches(IntegrationTestCase):
 		self.assertEqual(variation.get_batch_endpoint(), "products/7/variations/batch")
 		self.assertEqual(product.get_batch_endpoint(), "products/batch")
 
+	def test_a_saved_order_writes_its_status_in_a_batch_of_one(self):
+		api = self.make_api()
+		answer = {"id": 5, "status": "completed", "date_modified": "2025-02-01T10:00:00"}
+		api.post.return_value = MagicMock(status_code=200, json=lambda: {"update": [answer]})
+		record = {"doctype": "WooCommerce Order", "name": "one.example.com~5", "status": "processing"}
+		with patch.object(WooCommerceOrder, "_init_api", return_value=[api]):
+			order = frappe.get_doc(record)
+			order._doc_before_save = frappe.get_doc(record)
+			order.update({"status": "completed", "customer_note": "Leave it at the door"})
+			order.db_update()
+
+		api.post.assert_called_once_with(
+			"orders/batch", {"update": [{"id": 5, "status": "completed"}]}, idempotent=True
+		)
+		self.assertEqual(order.woocommerce_date_modified, "2025-02-01T10:00:00")
+
 
 class TestApiClients(IntegrationTestCase):
 	def test_clients_are_built_once_per_request(self):

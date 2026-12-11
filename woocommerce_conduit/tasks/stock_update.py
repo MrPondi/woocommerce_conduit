@@ -4,16 +4,12 @@ from collections import defaultdict
 import frappe
 from erpnext.stock.doctype.warehouse.warehouse import get_child_warehouses
 from frappe import _
-from frappe.utils import create_batch, flt
+from frappe.utils import create_batch, escape_html, flt
 
-from woocommerce_conduit.tasks.product_push import push_to_products
+from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
 from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units, record_sync_time
-from woocommerce_conduit.tasks.sync_items import load_wc_product
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
-)
-from woocommerce_conduit.woocommerce.woocommerce_api import (
-	generate_woocommerce_record_name_from_domain_and_id,
 )
 
 # The Items one job of the daily push takes: as many as one WooCommerce batch request takes
@@ -23,6 +19,7 @@ ITEMS_PER_JOB = 100
 MAX_ITEMS_PUSHED_ALONE = 10
 # The Items whose stock the current transaction changed, kept in frappe.flags until it is committed
 PENDING_ITEMS_FLAG = "woocommerce_stock_items"
+STOCK_ERROR_TITLE = "WooCommerce Error: Stock Sync"
 
 
 def stock_sync_is_enabled() -> bool:
@@ -168,7 +165,7 @@ def enqueue_batch_pushes(item_codes: list[str], queue: str):
 def update_stock_levels_of_items(item_codes: list[str]):
 	"""
 	Background job of the daily push, and of a transaction that moves many Items: push the stock of these
-	Items, their products read and written in batches (push_to_products). An Item or product that fails is
+	Items, their products read and written in batches (push_stock). An Item or product that fails is
 	logged, and the others go on.
 	"""
 	pushes = defaultdict(dict)
@@ -179,13 +176,8 @@ def update_stock_levels_of_items(item_codes: list[str]):
 				for server, woocommerce_id, stock_values in get_stock_pushes(item):
 					pushes[server][woocommerce_id] = stock_values
 		except Exception:
-			frappe.log_error(
-				"WooCommerce Error: Stock Sync", f"{frappe.get_traceback()}\n\nItem: {item_code}"
-			)
-
-	for server, values in pushes.items():
-		if push_to_products(server, values, "WooCommerce Error: Stock Sync"):
-			record_sync_time(server)
+			frappe.log_error(STOCK_ERROR_TITLE, f"{frappe.get_traceback()}\n\nItem: {item_code}")
+	push_stock(pushes)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -201,35 +193,42 @@ def sync_item_stock_to_woocommerce(item_code: str):
 
 def update_stock_levels_on_woocommerce_site(item_code: str) -> bool:
 	"""
-	Push an Item's stock to the WooCommerce Product of each shop it is linked to that has stock sync on.
-	Only what differs from the product is written, as WooCommerce dates every save as a change.
+	Push an Item's stock to the WooCommerce Product of each shop it is linked to that has stock sync on, the
+	way a batch of Items is pushed (push_stock).
 
 	Returns:
 		bool: whether the Item has stock to sync at all
+
+	Raises:
+		frappe.ValidationError: If a product couldn't be read or written, which is logged
 	"""
 	item = frappe.get_doc("Item", item_code)
 	if not has_stock_to_sync(item):
 		return False
 
-	errors = []
+	pushes = defaultdict(dict)
 	for server, woocommerce_id, stock_values in get_stock_pushes(item):
-		wc_product_name = generate_woocommerce_record_name_from_domain_and_id(server, woocommerce_id)
-		try:
-			# Variations come back with their parent_id, so the write goes through the parent's endpoint
-			wc_product = load_wc_product(wc_product_name)
-			changes = wc_product.get_changes(stock_values)
-			if changes and wc_product.write(changes):
-				record_sync_time(server)
-		except Exception as err:
-			frappe.log_error(
-				"WooCommerce Error: Stock Sync",
-				f"{frappe.get_traceback()}\n\nProduct: {wc_product_name}\nStock: {stock_values}",
+		pushes[server][woocommerce_id] = stock_values
+	if failed := push_stock(pushes).failed:
+		frappe.throw(
+			_("The stock of {0} could not be pushed to {1}. The Error Log says why.").format(
+				escape_html(item_code), ", ".join(failed)
 			)
-			errors.append(err)
-
-	if errors:
-		raise errors[0]
+		)
 	return True
+
+
+def push_stock(pushes: dict[str, dict[str, dict]]) -> PushResult:
+	"""
+	Write stock values to the products of each server (push_to_products), by server and product id
+	"""
+	result = PushResult()
+	for server, values in pushes.items():
+		pushed = push_to_products(server, values, STOCK_ERROR_TITLE)
+		if pushed.written:
+			record_sync_time(server)
+		result.add(pushed)
+	return result
 
 
 def has_stock_to_sync(item) -> bool:

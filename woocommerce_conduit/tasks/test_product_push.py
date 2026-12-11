@@ -114,9 +114,9 @@ class TestPushToProducts(IntegrationTestCase):
 			patch.object(product_push, "load_wc_product", side_effect=load_wc_product) as load,
 			patch.object(frappe, "log_error") as log_error,
 		):
-			written = push_to_products(SERVER, values, ERROR_TITLE, delay_per_product=delay)
+			self.result = push_to_products(SERVER, values, ERROR_TITLE, delay_per_product=delay)
 		self.load_wc_product, self.log_error = load, log_error
-		return written
+		return self.result.written
 
 	def logged(self) -> list[str]:
 		"""
@@ -175,6 +175,7 @@ class TestPushToProducts(IntegrationTestCase):
 		# The other one has been deleted
 		self.assertEqual(len(self.logged()), 1)
 		self.assertIn("one.example.com~82", self.logged()[0])
+		self.assertEqual(self.result.failed, ["one.example.com~82"])
 
 	def test_a_product_woocommerce_refuses_is_logged_and_the_others_are_written(self):
 		shop = Shop([product(12), product(13)], refused={13})
@@ -185,6 +186,7 @@ class TestPushToProducts(IntegrationTestCase):
 		self.assertEqual(len(self.logged()), 1)
 		self.assertIn("one.example.com~13", self.logged()[0])
 		self.assertIn("woocommerce_rest_invalid_id", self.logged()[0])
+		self.assertEqual(self.result.failed, ["one.example.com~13"])
 
 	def test_a_failed_request_is_logged_and_the_next_one_still_goes(self):
 		shop = Shop(
@@ -202,6 +204,7 @@ class TestPushToProducts(IntegrationTestCase):
 		)
 		self.assertEqual(len(self.logged()), 1)
 		self.assertIn("one.example.com~71", self.logged()[0])
+		self.assertEqual(self.result.failed, ["one.example.com~71"])
 
 	def test_products_the_shop_wont_list_are_logged_once_and_not_asked_for_again(self):
 		shop = Shop([product(12), product(13)], failing={"products"})
@@ -214,6 +217,7 @@ class TestPushToProducts(IntegrationTestCase):
 		self.load_wc_product.assert_not_called()
 		self.assertEqual(len(self.logged()), 1)
 		self.assertIn("one.example.com~12, one.example.com~13", self.logged()[0])
+		self.assertEqual(self.result.failed, ["one.example.com~12", "one.example.com~13"])
 
 	def test_a_hundred_products_are_read_and_written_a_request(self):
 		shop = Shop([product(product_id) for product_id in range(1, 251)])
@@ -232,6 +236,7 @@ class TestPushToProducts(IntegrationTestCase):
 
 		self.assertEqual(written, 0)
 		self.assertEqual(shop.sent("POST"), [])
+		self.assertEqual(self.result.failed, [])
 
 	def test_variations_can_be_read_on_their_own_with_the_fields_asked_for(self):
 		# As the Item sync reads a variation: its record at its parent's endpoint isn't the same
