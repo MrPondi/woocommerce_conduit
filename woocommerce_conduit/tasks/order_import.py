@@ -24,7 +24,7 @@ from frappe.utils.user import get_users_with_role
 from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
-from woocommerce_conduit.tasks.order_lines import get_json_lines
+from woocommerce_conduit.tasks.order_lines import get_json_lines, get_line_name
 from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder, is_order_sync_paused
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order_import.woocommerce_order_import import (
@@ -56,6 +56,8 @@ ORDER_IMPORT_TIMEOUT = 2 * 60 * 60
 MAX_ORDERS_TO_IMPORT = 100_000
 # Sales Orders are looked up for this many order ids at a time
 LOOKUP_BATCH_SIZE = 1000
+# Rolled back to when an order is skipped for a line without a product, undoing the Items of its other lines
+ITEMS_SAVEPOINT = "woocommerce_import_items"
 # The longest reference a Payment Entry takes
 REFERENCE_NO_LENGTH = 140
 # The order numbers a notification of orders waiting for an import names, the rest are counted
@@ -562,6 +564,19 @@ class OrderImport(SynchroniseSalesOrder):
 						method.mode_of_payment, self.order_import.company
 					)
 				)
+
+		# A line that would get the placeholder Item has no product in the shop: one made without a product (a
+		# reservation the shop's own code took, say), or of a product the shop has deleted since. Such an order
+		# is left out with nothing made for it, the Items of its other lines included.
+		frappe.db.savepoint(ITEMS_SAVEPOINT)
+		self.create_missing_items()
+		if lines := self.get_lines_without_item():
+			frappe.db.rollback(save_point=ITEMS_SAVEPOINT)
+			return self.skip(
+				_("No product in the shop, or no enabled Item, for its lines: {0}").format(
+					", ".join(cstr(get_line_name(line)) for line in lines)
+				)
+			)
 
 		self.create_sales_order(frozenset())
 		if not self.sales_order:

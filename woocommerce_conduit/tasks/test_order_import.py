@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Karol Parzonka and Contributors
 # See license.txt
 
+import json
 from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
@@ -9,7 +10,7 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from rq.timeouts import JobTimeoutException
 
-from woocommerce_conduit.tasks import order_import
+from woocommerce_conduit.tasks import order_import, order_lines
 from woocommerce_conduit.tasks.order_import import (
 	ImportResult,
 	OrderImport,
@@ -523,6 +524,48 @@ class TestImportingAnOrder(IntegrationTestCase):
 						"It has no payment method, and the Payment Method Map has no Mode of Payment for such"
 						" orders",
 					)
+
+	def test_an_order_with_a_line_without_a_product_is_skipped_with_nothing_made(self):
+		reservation = {"id": 1, "name": "LUBA 4 AWD 3000F (rezerwacja)", "product_id": 0, "variation_id": 0}
+		deleted = {"id": 2, "name": "Blade set", "product_id": 5, "variation_id": 0}
+		linked = {"id": 3, "name": "Mower", "product_id": 6, "variation_id": 0}
+		cases = {
+			"made without a product": ([reservation], "LUBA 4 AWD 3000F (rezerwacja)"),
+			"its product deleted from the shop": ([linked, deleted], "Blade set"),
+		}
+		for case, (lines, named) in cases.items():
+			importer = make_importer(wc_order=make_order(line_items=json.dumps(lines)))
+			with (
+				self.subTest(case),
+				patch.object(
+					order_lines,
+					"find_item_code",
+					side_effect=lambda server, product_id: ("MOWER" if product_id == "6" else None),
+				),
+				patch.object(order_import, "get_mode_of_payment_account", return_value=ACCOUNT),
+				patch.object(
+					order_lines, "run_item_sync", side_effect=frappe.DoesNotExistError
+				) as run_item_sync,
+				patch.object(frappe.db, "rollback") as rollback,
+				patch.object(OrderImport, "create_sales_order") as create_sales_order,
+			):
+				importer.import_wc_order()
+
+				self.assertEqual(importer.result.result, RESULT_SKIPPED)
+				self.assertIn(named, importer.result.message)
+				create_sales_order.assert_not_called()
+				# The Items made for its other lines are undone
+				rollback.assert_called_once_with(save_point=order_import.ITEMS_SAVEPOINT)
+				# Only the product the shop may still have is asked for
+				self.assertEqual(run_item_sync.call_count, 1 if case.startswith("its product") else 0)
+
+	def test_an_order_whose_lines_all_have_items_is_imported(self):
+		lines = [{"id": 1, "name": "Mower", "product_id": 6, "variation_id": 0}]
+		importer = make_importer(wc_order=make_order(line_items=json.dumps(lines)))
+		with patch.object(order_lines, "find_item_code", return_value="MOWER"):
+			self.run_steps(importer)
+
+		self.assertEqual(importer.result.result, RESULT_PAID)
 
 	def test_an_order_without_a_payment_method_is_booked_by_the_row_without_one(self):
 		# Made in wp-admin with N/A, which WooCommerce leaves empty, and the doctype may give as None

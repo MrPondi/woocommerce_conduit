@@ -75,6 +75,15 @@ def totals_differ(grand_total, wc_total, lines: list[dict]) -> bool:
 	return abs(flt(grand_total) - flt(wc_total)) > tolerance
 
 
+def get_line_item_code(woocommerce_server: str, line: dict) -> str | None:
+	"""
+	The enabled Item linked to the line's product. None for a line with no product (deleted in WooCommerce, or
+	made without one) or whose product has no enabled Item, which gets the placeholder Item.
+	"""
+	product_id = get_product_id(line)
+	return find_item_code(woocommerce_server, product_id) if product_id != "0" else None
+
+
 def get_line_name(line: dict) -> str | None:
 	"""
 	The name of the line's product as plain text. WordPress keeps the name HTML-escaped when the user who
@@ -316,6 +325,16 @@ class SalesOrderLinesMixin:
 			except frappe.DoesNotExistError:
 				continue
 
+	def get_lines_without_item(self) -> list[dict]:
+		"""
+		The lines that would get the placeholder Item, once create_missing_items has pulled the products the
+		shop still has
+		"""
+		server = self.woocommerce_order.woocommerce_server
+		return [
+			line for line in get_line_items(self.woocommerce_order) if not get_line_item_code(server, line)
+		]
+
 	def add_missing_prices(self) -> None:
 		"""
 		Give the Items of the lines their price before the Sales Order is made. ERPNext would otherwise take
@@ -361,8 +380,7 @@ class SalesOrderLinesMixin:
 		field_map = wc_server.get("order_item_field_map") or []
 		rows, issues = [], []
 		for line in get_line_items(self.woocommerce_order):
-			product_id = get_product_id(line)
-			item_code = find_item_code(wc_server.name, product_id) if product_id != "0" else None
+			item_code = get_line_item_code(wc_server.name, line)
 			item_name = frappe.get_cached_value("Item", item_code, "item_name") if item_code else None
 			if not item_code:
 				item_code = get_placeholder_item(wc_server)
