@@ -238,11 +238,13 @@ class TestPushToProducts(IntegrationTestCase):
 		self.assertEqual(shop.sent("POST"), [])
 		self.assertEqual(self.result.failed, [])
 
-	def test_variations_can_be_read_on_their_own_with_the_fields_asked_for(self):
-		# As the Item sync reads a variation: its record at its parent's endpoint isn't the same
-		variation = product(71, "variation", parent_id=7, weight="2.5")
+	def load(self, fields: list[str]) -> tuple[Shop, dict, MagicMock]:
+		"""
+		Read a product and a variation of the shop with these fields, and return the shop, what was read and
+		the mock of load_wc_product, which reads a variation as the Item sync does
+		"""
+		variation = product(71, "variation", parent_id=7, weight="2.5", categories=[])
 		shop = Shop([product(12, weight="1.5")], variations={7: [variation]})
-
 		with (
 			patch.object(WooCommerceProduct, "_init_api", return_value=[shop]),
 			patch.object(product_push, "get_variation_parents", return_value={"71": "7"}),
@@ -254,17 +256,30 @@ class TestPushToProducts(IntegrationTestCase):
 				),
 			) as load_wc_product,
 		):
-			products = product_push.load_products(
-				SERVER, ["12", "71"], ERROR_TITLE, fields=["weight"], variations_alone=True
-			)
+			products = product_push.load_products(SERVER, ["12", "71"], ERROR_TITLE, fields=fields)
+		return shop, products, load_wc_product
 
-		self.assertEqual(shop.sent("GET"), [("products", "12")])
-		self.assertIn("weight", shop.requests[0][2]["_fields"].split(","))
-		self.assertNotIn("stock_quantity", shop.requests[0][2]["_fields"].split(","))
-		load_wc_product.assert_called_once_with("one.example.com~71")
+	def test_variations_are_read_through_their_parent_with_the_fields_it_gives_alike(self):
+		shop, products, load_wc_product = self.load(["weight"])
+
+		self.assertEqual(shop.sent("GET"), [("products", "12"), ("products/7/variations", "71")])
+		fields = shop.requests[1][2]["_fields"].split(",")
+		self.assertIn("weight", fields)
+		self.assertNotIn("stock_quantity", fields)
+		load_wc_product.assert_not_called()
 		self.assertEqual(
 			{key: product.weight for key, product in products.items()}, {"12": "1.5", "71": "2.5"}
 		)
+
+	def test_variations_are_read_on_their_own_for_a_field_their_parent_does_not_give_alike(self):
+		# The parent's endpoint names a variation by its options, and leaves out its categories, for example
+		for fields in (["weight", "woocommerce_name"], ["categories"], ["*"]):
+			with self.subTest(fields=fields):
+				shop, products, load_wc_product = self.load(fields)
+
+				self.assertEqual(shop.sent("GET"), [("products", "12")])
+				load_wc_product.assert_called_once_with("one.example.com~71")
+				self.assertEqual(set(products), {"12", "71"})
 
 	def test_the_delay_is_for_each_product_written(self):
 		shop = Shop([product(12), product(13), product(14)], refused={14})

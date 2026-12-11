@@ -218,7 +218,6 @@ def make_review(woocommerce_server: str, row_names: list[str]) -> dict:
 			[links[item_code] for item_code in chunk],
 			ERROR_TITLE,
 			fields,
-			variations_alone=True,
 		)
 		for item_code in chunk:
 			if not (product := products.get(links[item_code])):

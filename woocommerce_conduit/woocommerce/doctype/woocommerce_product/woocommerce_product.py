@@ -102,6 +102,27 @@ class WooCommerceProduct(WooCommerceDocument):
 		"stock_status",
 		"backorders",
 	)
+	# The fields a variation's record at its parent's endpoint (products/{parent}/variations) doesn't have as
+	# products/{id}, which the Item sync reads, gives them: its name is only its options there ("3000F, Bez
+	# modułu") where products/{id} gives its title ("LUBA 4 AWD", without the options when one has several
+	# words or there are three attributes), and the others aren't sent. Every other field is the same.
+	fields_not_in_variation_list = frozenset(
+		(
+			"woocommerce_name",
+			"slug",
+			"short_description",
+			"categories",
+			"tags",
+			"brands",
+			"related_ids",
+			"upsell_ids",
+			"cross_sell_ids",
+			"shipping_required",
+			"shipping_taxable",
+			"sold_individually",
+			"total_sales",
+		)
+	)
 
 	@classmethod
 	def pre_init_document(cls, record: dict, woocommerce_server_url: str):
@@ -126,6 +147,13 @@ class WooCommerceProduct(WooCommerceDocument):
 			if isinstance(record.get(fieldname), str):
 				record[fieldname] = json.dumps(json.loads(record[fieldname]), indent=2, ensure_ascii=False)
 		return record
+
+	@classmethod
+	def variation_list_has(cls, fields: list[str]) -> bool:
+		"""
+		Whether a variation's record at its parent's endpoint has these fields as products/{id} gives them
+		"""
+		return "*" not in fields and not cls.fields_not_in_variation_list.intersection(fields)
 
 	def get_batch_endpoint(self) -> str:
 		# Variations are only writable through their parent

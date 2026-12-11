@@ -125,8 +125,8 @@ class TestReview(IntegrationTestCase):
 		code), with `variants` the enabled variants of their templates
 		"""
 
-		def load_products(server, woocommerce_ids, error_title, fields, variations_alone=False):
-			self.read = _dict(ids=woocommerce_ids, fields=fields, variations_alone=variations_alone)
+		def load_products(server, woocommerce_ids, error_title, fields):
+			self.read = _dict(ids=woocommerce_ids, fields=fields)
 			return {links[code]: product for code, product in products.items()}
 
 		frappe.flags.pop(LOGGED_PROBLEMS_FLAG, None)
@@ -171,8 +171,8 @@ class TestReview(IntegrationTestCase):
 		)
 		self.assertEqual(entry["woocommerce_id"], "2")
 		self.assertFalse(entry["edited_since"])
-		# Only the fields the rows' paths start at, and a variation on its own, as the sync reads it
-		self.assertEqual((self.read.fields, self.read.variations_alone), (["weight"], True))
+		# Only the fields the rows' paths start at
+		self.assertEqual(self.read.fields, ["weight"])
 		self.assertEqual(review["checked"], 2)
 		self.assertEqual(self.progress.call_args.args, (SERVER, 2, 2))
 

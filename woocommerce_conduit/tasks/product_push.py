@@ -66,25 +66,23 @@ def push_to_products(
 
 
 def load_products(
-	server: str,
-	woocommerce_ids: list[str],
-	error_title: str,
-	fields: list[str] | None = None,
-	variations_alone: bool = False,
+	server: str, woocommerce_ids: list[str], error_title: str, fields: list[str] | None = None
 ) -> dict[str, WooCommerceProduct]:
 	"""
 	These products of the server, by id, read 100 a request with only `fields`, by default those a push
 	writes. A variation is read with the others of its parent, which ERPNext knows from its Item's template,
-	or with `variations_alone` on its own, at `products/{id}`, as the Item sync reads it: its record at its
-	parent's endpoint isn't the same. A product that its list leaves out is read on its own too: a variation
-	whose Item isn't a variant (linked by its SKU) or whose template isn't linked to the shop, or a product
-	that was trashed or deleted. One that can't be read is logged and left out.
+	unless a field asked for isn't the same there (WooCommerceProduct.variation_list_has, its name say): then
+	on its own, at `products/{id}`, as the Item sync reads it. A product that its list leaves out is read on
+	its own too: a variation whose Item isn't a variant (linked by its SKU) or whose template isn't linked to
+	the shop, or a product that was trashed or deleted. One that can't be read is logged and left out.
 	"""
+	fields = list(fields or WooCommerceProduct.writable_fields)
+	through_parent = WooCommerceProduct.variation_list_has(fields)
 	parents = get_variation_parents(server, woocommerce_ids)
 	groups = defaultdict(list)
 	for woocommerce_id in woocommerce_ids:
 		parent_id = parents.get(woocommerce_id)
-		if not (parent_id and variations_alone):
+		if through_parent or not parent_id:
 			groups[parent_id].append(woocommerce_id)
 
 	products, unread = {}, set()
@@ -94,7 +92,7 @@ def load_products(
 				WooCommerceProduct.load_records(
 					server,
 					ids,
-					list(fields or WooCommerceProduct.writable_fields),
+					fields,
 					endpoint=f"products/{parent_id}/variations" if parent_id else None,
 				)
 			)
