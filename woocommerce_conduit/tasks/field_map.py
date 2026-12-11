@@ -40,14 +40,10 @@ REFUSED_ITEM_FIELDS = (
 # The standard Sales Order Item fields the Order Line Fields map may write, besides the custom ones. The others
 # change what the line costs, how it is taxed or how it is delivered, which the sync and ERPNext work out.
 ORDER_ITEM_MAP_FIELDS = ("item_name", "description", "additional_notes")
-# The custom fields of Sales Order Item that the sync sets itself
-SYNC_ORDER_ITEM_FIELDS = tuple(df["fieldname"] for df in get_custom_fields()["Sales Order Item"])
 
 # The standard Customer fields the Customer Field Map may write, besides the custom ones. The others say who the
 # Customer is, which the sync decides when it makes one, or how it is billed.
 CUSTOMER_MAP_FIELDS = ("tax_id",)
-# The custom fields of Customer that the sync sets itself
-SYNC_CUSTOMER_FIELDS = tuple(df["fieldname"] for df in get_custom_fields()["Customer"])
 
 # Kept in frappe.flags, so a request or job logs each problem of a map once rather than once per record
 LOGGED_PROBLEMS_FLAG = "woocommerce_logged_map_problems"
@@ -115,13 +111,21 @@ def get_custom_value_fields(doctype: str) -> set[str]:
 	}
 
 
+def get_sync_fields(doctype: str) -> set[str]:
+	"""
+	The custom fields of a doctype that the sync sets itself. Read when asked, as get_custom_fields reads the
+	doctypes' meta.
+	"""
+	return {df["fieldname"] for df in get_custom_fields()[doctype]}
+
+
 def get_order_item_map_fields() -> set[str]:
 	"""
 	The Sales Order Item fields the Order Line Fields map may write: the custom ones but the sync's own, and
 	the line's name, description and notes
 	"""
 	custom_fields = get_custom_value_fields("Sales Order Item")
-	return (custom_fields - set(SYNC_ORDER_ITEM_FIELDS)) | set(ORDER_ITEM_MAP_FIELDS)
+	return (custom_fields - get_sync_fields("Sales Order Item")) | set(ORDER_ITEM_MAP_FIELDS)
 
 
 def get_customer_map_fields() -> set[str]:
@@ -129,7 +133,7 @@ def get_customer_map_fields() -> set[str]:
 	The Customer fields the Customer Field Map may write: the custom ones but the sync's own, and the tax ID
 	"""
 	custom_fields = get_custom_value_fields("Customer")
-	return (custom_fields - set(SYNC_CUSTOMER_FIELDS)) | set(CUSTOMER_MAP_FIELDS)
+	return (custom_fields - get_sync_fields("Customer")) | set(CUSTOMER_MAP_FIELDS)
 
 
 def get_product_fields() -> set[str]:

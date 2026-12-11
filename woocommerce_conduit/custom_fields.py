@@ -1,3 +1,5 @@
+import frappe
+
 # The module of the fields, so uninstalling the app removes them
 MODULE = "WooCommerce"
 
@@ -13,6 +15,19 @@ HAS_SHOPS = "eval:(doc.woocommerce_servers || []).length"
 def _(text: str) -> str:
 	"""Marks a label for translation. It is stored as it is, and Frappe translates it where it shows it."""
 	return text
+
+
+def get_customer_form_top() -> dict:
+	"""
+	Where the Customer's WooCommerce sections go: above ERPNext's first section, at the top of the tab it is on.
+	From ERPNext 16.63 that is the Details tab, after an Overview tab that opens the form: at the top of the
+	form they would be a tab of their own, and after the Overview tab below its dashboard, as Frappe moves a
+	Section Break to the end of the section of the field it is inserted after (Meta.sort_fields). Before, the
+	first section opened the form, and a field without insert_after goes to the top of it.
+	"""
+	if frappe.get_meta("Customer").has_field("details_tab"):
+		return {"insert_after": "details_tab"}
+	return {}
 
 
 def get_custom_fields() -> dict[str, list[dict]]:
@@ -38,15 +53,15 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 		],
-		# At the top of the form, above ERPNext's fields: the Customers that may be the same buyer, then the shops
-		# the Customer buys in
+		# Above ERPNext's first section: the Customers that may be the same buyer, then the shops the Customer buys
+		# in
 		"Customer": [
 			# The possible duplicates, in a section of their own so they take the whole width, shown only when
-			# there are some. A field without insert_after goes to the top of the form (Meta.sort_fields). It is
-			# the only one: a second would go there too, in an order of its own.
+			# there are some. The others follow it, so only this one goes where get_customer_form_top says.
 			{
 				"fieldname": "woocommerce_duplicates_section",
 				"fieldtype": "Section Break",
+				**get_customer_form_top(),
 				"depends_on": HAS_POSSIBLE_DUPLICATES,
 				"print_hide": 1,
 				"module": MODULE,
