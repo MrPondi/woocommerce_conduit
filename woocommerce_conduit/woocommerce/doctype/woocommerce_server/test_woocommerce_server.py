@@ -93,6 +93,25 @@ class TestWooCommerceServer(IntegrationTestCase):
 		self.assertEqual(kwargs["consumer_key"], "ck_typed")
 		self.assertEqual(kwargs["consumer_secret"], "cs_typed")
 
+	def test_a_failed_credential_check_says_who_refused(self):
+		server = new_server()
+		cases = (
+			(401, "application/json", {"message": "nope"}, "credentials are not valid"),
+			(403, "text/html", None, "firewall"),
+			(403, "application/json", {"message": "<b>no</b>"}, "&lt;b&gt;no&lt;/b&gt;"),
+		)
+		for status, content_type, body, expected in cases:
+			res = MagicMock(status_code=status, headers={"Content-Type": content_type})
+			res.json.return_value = body
+			api = MagicMock()
+			api.get.return_value = res
+			with (
+				self.subTest(status=status, content_type=content_type),
+				patch.object(type(server), "get_api", return_value=api),
+				self.assertRaisesRegex(frappe.ValidationError, expected),
+			):
+				server.test_api_credentials()
+
 	def test_masked_password_is_read_back(self):
 		server = new_server(api_consumer_key="********")
 		with patch.object(type(server), "get_password", return_value="ck_stored") as get_password:

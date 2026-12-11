@@ -270,8 +270,28 @@ class WooCommerceServer(Document):
 	def test_api_credentials(self):
 		res = self.get_api().get("system_status", params={"_fields": "environment"})
 
-		if res.status_code != 200:
+		if res.status_code == 200:
+			return
+		if res.status_code == 401:
 			frappe.throw(_("WooCommerce API credentials are not valid"))
+		# A firewall in front of the shop (Cloudflare and the like) answers with a page of its own, while
+		# WooCommerce always answers in JSON
+		if "json" not in res.headers.get("Content-Type", ""):
+			frappe.throw(
+				_(
+					"The shop answered with HTTP {0} before WooCommerce could check the credentials. A firewall"
+					" in front of it may be blocking this server: allow requests to /wp-json/wc/ from it."
+				).format(res.status_code)
+			)
+		try:
+			message = cstr(res.json().get("message"))
+		except (ValueError, AttributeError):
+			message = ""
+		frappe.throw(
+			_("WooCommerce refused the credentials with HTTP {0}: {1}").format(
+				res.status_code, frappe.utils.escape_html(message)
+			)
+		)
 
 	def validate_woocommerce_url(self):
 		url = normalise_server_url(self.woocommerce_server_url)

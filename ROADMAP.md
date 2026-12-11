@@ -62,9 +62,9 @@ WooCommerce disables a webhook after 5 deliveries in a row fail, say while ERPNe
 
 Start at: `WooCommerceServer.onload`, `endpoint.ORDER_EVENTS`, `order_import.notify_orders_to_import`.
 
-### A credentials check that says what failed
+### A shop that is down, in the credentials check
 
-Saving an enabled server with new keys asks the shop for its `system_status`, and any answer but a 200 reads as "WooCommerce API credentials are not valid": a shop that is down (a 5xx, once the retries are spent), a firewall or security plugin that blocks the request (403), or a REST API that is switched off (404). Only a 401 says the keys are wrong. For anything else, say what the shop answered.
+Saving an enabled server with new keys asks the shop for its `system_status`. A 401 says the keys are wrong, an answer that isn't JSON is taken for a firewall in front of the shop, and any other says what WooCommerce answered. A shop that is down (a 5xx once the retries are spent) usually answers with its web server's HTML page, so it reads as a firewall, and a JSON 5xx or a REST API that is switched off (a 404) reads as WooCommerce refusing the credentials. Tell a 5xx apart as the shop being unavailable, and a 404 as its REST API being off.
 
 Start at: `WooCommerceServer.test_api_credentials`.
 
