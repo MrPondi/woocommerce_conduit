@@ -54,7 +54,19 @@ The price push leaves out an Item with no price in the server's Price List today
 
 Start at: `SynchroniseItemPrice.get_erpnext_item_prices` (the connections without a rate), `run_item_price_sync_in_background`, `order_import.notify_orders_to_import`.
 
+### Product reads without page-builder meta
+
+A product's `meta_data` holds what every plugin keeps on it, and a page builder keeps whole revisions there. kosiarkiluba.pl's BeBuilder (`mfn-builder-revision-autosave`, `mfn-page-items` and others) puts 5 to 7 MB on each of its 25 robot mowers: `products/8753` is 6.8 MB, the last page of the catalogue 109 MB. The sync reads every field (`load_wc_product`, and `read_products` with `["*"]`, 100 a request), so each order of a mower, and Import Products, downloads and parses those megabytes. WooCommerce takes `include_meta` and `exclude_meta` (comma-separated keys) on its product and order endpoints: with `include_meta=_yoast_wpseo_title` the same product is 22 KB. Ask only for the meta keys the Item Field Map's paths name, and for none when no path starts at `meta_data` (a row with a transform gets the record, so it would need them all, or a list of keys on the row). A variation's record is 4 KB.
+
+Start at: `WooCommerceDocument.load_from_db` and `load_records` (`params`), `sync_items.load_wc_product` and `read_products`, `get_first_field_names` in `tasks/field_map.py`.
+
 ## Configuration
+
+### Webhooks the shop has turned off
+
+WooCommerce disables a webhook after 5 deliveries in a row fail, say while ERPNext is down for an upgrade, and says so nowhere but wp-admin. The orders then come only with the hourly sync, which nobody notices. The `webhooks` endpoint, which read-only keys can read, gives each webhook's `topic`, `status` and `delivery_url`. A daily check could tell the System Managers, as `notify_orders_to_import` does, when one of the four order webhooks to this site is missing or not `active`, and the server form could show them. kosiarkiluba.pl has none yet.
+
+Start at: `WooCommerceServer.onload`, `endpoint.ORDER_EVENTS`, `order_import.notify_orders_to_import`.
 
 ### A credentials check that says what failed
 
