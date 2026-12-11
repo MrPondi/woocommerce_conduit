@@ -102,8 +102,9 @@ def link_product_to_item(woocommerce_server: str, product_id: str, item_code: st
 		)
 
 	frappe.get_doc("Item", item_code).check_permission("write")
+	# Without its meta: a link keeps the Item's fields, so the Item Field Map doesn't run
 	product = load_wc_product(
-		generate_woocommerce_record_name_from_domain_and_id(woocommerce_server, product_id)
+		generate_woocommerce_record_name_from_domain_and_id(woocommerce_server, product_id), meta_keys=()
 	)
 	SynchroniseItem(woocommerce_product=product).link_item(
 		item_code, frappe.get_cached_doc("WooCommerce Server", woocommerce_server)

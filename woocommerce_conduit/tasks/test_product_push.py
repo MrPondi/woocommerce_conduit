@@ -99,7 +99,7 @@ class TestPushToProducts(IntegrationTestCase):
 		and the products in `on_their_own` are the ones that load_wc_product finds.
 		"""
 
-		def load_wc_product(name):
+		def load_wc_product(name, meta_keys=None):
 			product_id = int(name.split("~")[1])
 			record = next((record for record in on_their_own if record["id"] == product_id), None)
 			if not record:
@@ -169,6 +169,8 @@ class TestPushToProducts(IntegrationTestCase):
 			[call.args[0] for call in self.load_wc_product.call_args_list],
 			["one.example.com~81", "one.example.com~82"],
 		)
+		# A push reads no meta
+		self.assertEqual([call.kwargs["meta_keys"] for call in self.load_wc_product.call_args_list], [(), ()])
 		self.assertEqual(
 			shop.sent("POST"), [("products/8/variations/batch", [{"id": 81, "stock_quantity": 2}])]
 		)
@@ -238,7 +240,7 @@ class TestPushToProducts(IntegrationTestCase):
 		self.assertEqual(shop.sent("POST"), [])
 		self.assertEqual(self.result.failed, [])
 
-	def load(self, fields: list[str]) -> tuple[Shop, dict, MagicMock]:
+	def load(self, fields: list[str], **kwargs) -> tuple[Shop, dict, MagicMock]:
 		"""
 		Read a product and a variation of the shop with these fields, and return the shop, what was read and
 		the mock of load_wc_product, which reads a variation as the Item sync does
@@ -251,12 +253,12 @@ class TestPushToProducts(IntegrationTestCase):
 			patch.object(
 				product_push,
 				"load_wc_product",
-				side_effect=lambda name: frappe.get_doc(
+				side_effect=lambda name, meta_keys=None: frappe.get_doc(
 					WooCommerceProduct.pre_init_document(dict(variation), shop.woocommerce_server_url)
 				),
 			) as load_wc_product,
 		):
-			products = product_push.load_products(SERVER, ["12", "71"], ERROR_TITLE, fields=fields)
+			products = product_push.load_products(SERVER, ["12", "71"], ERROR_TITLE, fields=fields, **kwargs)
 		return shop, products, load_wc_product
 
 	def test_variations_are_read_through_their_parent_with_the_fields_it_gives_alike(self):
@@ -278,8 +280,18 @@ class TestPushToProducts(IntegrationTestCase):
 				shop, products, load_wc_product = self.load(fields)
 
 				self.assertEqual(shop.sent("GET"), [("products", "12")])
-				load_wc_product.assert_called_once_with("one.example.com~71")
+				load_wc_product.assert_called_once_with("one.example.com~71", meta_keys=())
 				self.assertEqual(set(products), {"12", "71"})
+
+	def test_products_are_read_with_only_the_meta_asked_for(self):
+		shop, _products, _load = self.load(["meta_data"], meta_keys=["_gtin"])
+
+		self.assertEqual(
+			[params["include_meta[0]"] for _method, _endpoint, params in shop.requests], ["_gtin"] * 2
+		)
+		# Read on its own, a variation gets the same keys
+		_shop, _products, load_wc_product = self.load(["*"], meta_keys=["_gtin"])
+		load_wc_product.assert_called_once_with("one.example.com~71", meta_keys=["_gtin"])
 
 	def test_the_delay_is_for_each_product_written(self):
 		shop = Shop([product(12), product(13), product(14)], refused={14})

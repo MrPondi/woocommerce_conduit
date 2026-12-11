@@ -240,6 +240,65 @@ class TestLoading(IntegrationTestCase):
 		self.log_error.assert_called_once()
 
 
+class TestMetaParams(IntegrationTestCase):
+	ALL = WooCommerceProduct.get_wc_fields()
+
+	def test_meta_keys_ask_for_only_that_meta(self):
+		params = WooCommerceProduct.get_wc_params(meta_keys=["_gtin", "_brand", "_gtin"])
+
+		# As a PHP array, as products/{id} doesn't split a comma-separated list
+		self.assertEqual(
+			params, {"_fields": self.ALL, "include_meta[0]": "_brand", "include_meta[1]": "_gtin"}
+		)
+		self.assertIn("meta_data", self.ALL.split(","))
+
+	def test_without_meta_keys_all_meta_is_asked_for_and_with_none_no_meta(self):
+		self.assertEqual(WooCommerceProduct.get_wc_params(), {"_fields": self.ALL})
+		without = WooCommerceProduct.get_wc_params(meta_keys=())
+		self.assertEqual(without, {"_fields": self.ALL.replace(",meta_data", "")})
+		self.assertNotIn("meta_data", without["_fields"].split(","))
+
+	def test_meta_keys_change_nothing_when_the_meta_is_not_asked_for(self):
+		self.assertEqual(
+			WooCommerceProduct.get_wc_params(["stock_quantity"], meta_keys=["_gtin"]),
+			WooCommerceProduct.get_wc_params(["stock_quantity"]),
+		)
+
+	def make_api(self, record):
+		api = MagicMock(
+			woocommerce_server="one.example.com", woocommerce_server_url="https://one.example.com"
+		)
+		api.get.return_value = MagicMock(status_code=200, headers={}, json=lambda: record)
+		return api
+
+	def test_a_record_is_loaded_with_only_the_meta_asked_for(self):
+		api = self.make_api({"id": 12, **DATES, "meta_data": [{"key": "_gtin", "value": "590"}]})
+		with patch.object(WooCommerceProduct, "_init_api", return_value=[api]):
+			product = frappe.get_doc({"doctype": "WooCommerce Product", "name": "one.example.com~12"})
+			product.load_from_db(meta_keys=["_gtin"])
+			everything = frappe.get_doc("WooCommerce Product", "one.example.com~12")
+
+		(with_keys, with_all) = api.get.call_args_list
+		self.assertEqual(with_keys.args[0], "products/12")
+		self.assertEqual(with_keys.kwargs["params"], {"_fields": self.ALL, "include_meta[0]": "_gtin"})
+		self.assertEqual(json.loads(product.meta_data), [{"key": "_gtin", "value": "590"}])
+		# The form reads all of it
+		self.assertEqual(with_all.kwargs["params"], {"_fields": self.ALL})
+		self.assertTrue(everything.meta_data)
+
+	def test_records_are_read_with_only_the_meta_asked_for(self):
+		api = self.make_api([{"id": 12, **DATES}])
+		with patch.object(WooCommerceProduct, "_init_api", return_value=[api]):
+			WooCommerceProduct.load_records("one.example.com", ["12"], ["*"], meta_keys=["_gtin"])
+			WooCommerceProduct.load_records("one.example.com", ["12"], ["*"], meta_keys=[])
+
+		(with_keys, without) = [call.kwargs["params"] for call in api.get.call_args_list]
+		self.assertEqual((with_keys["include"], with_keys["include_meta[0]"]), ("12", "_gtin"))
+		self.assertIn("meta_data", with_keys["_fields"].split(","))
+		self.assertNotIn("include_meta[0]", without)
+		self.assertNotIn("meta_data", without["_fields"].split(","))
+
+
 class TestChanges(IntegrationTestCase):
 	def test_values_are_compared_by_value(self):
 		with patch.object(WooCommerceProduct, "_init_api", return_value=[]):

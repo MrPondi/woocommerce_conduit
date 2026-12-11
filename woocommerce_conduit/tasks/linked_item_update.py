@@ -22,6 +22,7 @@ from frappe.utils.background_jobs import is_job_enqueued
 from woocommerce_conduit.tasks.field_map import (
 	LOGGED_PROBLEMS_FLAG,
 	get_first_field_names,
+	get_meta_keys,
 	get_target_fieldname,
 )
 from woocommerce_conduit.tasks.product_push import load_products
@@ -207,7 +208,7 @@ def make_review(woocommerce_server: str, row_names: list[str]) -> dict:
 	)
 	links, elsewhere = get_primary_links(woocommerce_server)
 	items = get_item_values(list(links), targets)
-	fields = get_fields_to_read(rows)
+	fields, meta_keys = get_fields_to_read(rows), get_meta_keys(rows)
 
 	entries, unread = {}, 0
 	item_codes = [item_code for item_code in links if item_code in items]
@@ -218,6 +219,7 @@ def make_review(woocommerce_server: str, row_names: list[str]) -> dict:
 			[links[item_code] for item_code in chunk],
 			ERROR_TITLE,
 			fields,
+			meta_keys,
 		)
 		for item_code in chunk:
 			if not (product := products.get(links[item_code])):
@@ -300,7 +302,7 @@ def get_item_values(item_codes: list[str], targets: list[str]) -> dict[str, frap
 def get_fields_to_read(rows) -> list[str]:
 	"""
 	The fields of the products the rows' paths start at, or all of them when a row has a transform, which gets
-	the whole record
+	the whole record. Of `meta_data`, only the keys the paths read are asked for (get_meta_keys).
 	"""
 	if any(row.get("transform") for row in rows):
 		return ["*"]

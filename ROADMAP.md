@@ -34,6 +34,12 @@ The sync's own documents write no Item Prices (`without_item_price_writes`), but
 
 Start at: `WooCommerceServer.onload`, `woocommerce_server.js` (`refresh`), ERPNext's `insert_item_price`.
 
+### Order reads without unneeded meta
+
+The product syncs ask only for the meta their Item Field Map reads (`get_wc_params`, `get_meta_keys`), but an order is still read with all of its own: about 5 of an order's 9 KB on kosiarkiluba.pl (`_p24_order_id`, tracking hashes and the like), for each order the sync or an Order Import pulls. The order sync needs the keys of the Customer Field Map (whose regex `^(a|b|c)$` `get_path_meta_keys` reads already), the Order Line Fields map (which runs on `line_items`, so needs none) and the UTM attribution (`ATTRIBUTION_META_KEYS`); the `orders` list takes `include_meta` (`orders/{id}` is untried, but `get_wc_params` sends the array form a record's own endpoint needs). Small, unless a plugin starts keeping a lot on orders. The WooCommerce Order form and other apps that read an order's meta would keep reading all of it.
+
+Start at: `sync_sales_orders.load_wc_order`, `order_customer.get_order_data`, `get_utm_values`.
+
 ## Items
 
 ### Update Item from WooCommerce shows what changes
@@ -47,12 +53,6 @@ Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.up
 The price push leaves out an Item with no price in the server's Price List today (deleted, past its Valid Upto, or never set), so the shop keeps selling it at the last price ERPNext sent. That stays: WooCommerce can't sell a product with an empty regular price, so a price deleted by mistake would take it off sale at once. An Item with no price at all in the list takes the shop's again when it is next ordered (`add_missing_prices`), but one whose price is past its Valid Upto keeps it, and an Item nobody orders stays without. Nobody is told. Decided: the daily push sends the System Managers one bell notice per shop naming the linked Items it left out, as `notify_orders_to_import` does for the orders waiting for an import. Work them out once in `run_item_price_sync_in_background`, not in each batch job, with the same conditions as `get_connections` (a disabled Item only with `sync_prices_for_disabled_items`).
 
 Start at: `SynchroniseItemPrice.get_erpnext_item_prices` (the connections without a rate), `run_item_price_sync_in_background`, `order_import.notify_orders_to_import`.
-
-### Product reads without page-builder meta
-
-A product's `meta_data` holds what every plugin keeps on it, and a page builder keeps whole revisions there. kosiarkiluba.pl's BeBuilder (`mfn-builder-revision-autosave`, `mfn-page-items` and others) puts 5 to 7 MB on each of its 25 robot mowers: `products/8753` is 6.8 MB, the last page of the catalogue 109 MB. The sync reads every field (`load_wc_product`, and `read_products` with `["*"]`, 100 a request), so each order of a mower, and Import Products, downloads and parses those megabytes. WooCommerce takes `include_meta` and `exclude_meta` (comma-separated keys) on its product and order endpoints: with `include_meta=_yoast_wpseo_title` the same product is 22 KB. Ask only for the meta keys the Item Field Map's paths name, and for none when no path starts at `meta_data` (a row with a transform gets the record, so it would need them all, or a list of keys on the row). A variation's record is 4 KB.
-
-Start at: `WooCommerceDocument.load_from_db` and `load_records` (`params`), `sync_items.load_wc_product` and `read_products`, `get_first_field_names` in `tasks/field_map.py`.
 
 ## Configuration
 

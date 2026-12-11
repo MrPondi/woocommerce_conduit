@@ -7,6 +7,7 @@ A row can have the value changed first by a transform, a method another app regi
 """
 
 import json
+import re
 from collections.abc import Container
 from functools import lru_cache
 
@@ -16,10 +17,12 @@ from frappe.model import no_value_fields, numeric_fieldtypes
 from frappe.utils import cint, cstr, escape_html
 from frappe.utils.html_utils import sanitize_html
 from jsonpath_ng.ext import parse
-from jsonpath_ng.jsonpath import Child, Fields, Root
+from jsonpath_ng.ext.filter import Expression, Filter
+from jsonpath_ng.jsonpath import Child, Fields, Root, Slice, This
 
 from woocommerce_conduit.custom_fields import get_custom_fields
 from woocommerce_conduit.tasks.sync import unescape_text
+from woocommerce_conduit.woocommerce.woocommerce_api import META_FIELD
 
 # Fields whose value is HTML
 HTML_FIELDTYPES = ("Text Editor", "HTML Editor")
@@ -50,6 +53,11 @@ LOGGED_PROBLEMS_FLAG = "woocommerce_logged_map_problems"
 
 # Other apps register their transforms under this hook, as {"Name": "dotted.path.to.method"}
 TRANSFORMS_HOOK = "woocommerce_field_transforms"
+
+# A regular expression that matches only a list of keys: `^_gtin$`, `^(_billing_nip|_vat_number)$`
+ANCHORED_KEYS = re.compile(r"\^(?:\((?:\?:)?(?P<keys>[^()]*)\)|(?P<key>[^()|]*))\$")
+# A key in such a list: characters that match themselves, or escaped ones that aren't letters or digits
+LITERAL_KEY = re.compile(r"(?:[^\\.^$*+?{}\[\]|()]|\\[^A-Za-z0-9])+")
 
 
 @lru_cache(maxsize=256)
@@ -89,6 +97,91 @@ def get_first_field_names(path: str) -> tuple[str, ...] | None:
 	first = node.right if isinstance(node, Child) else node
 	if isinstance(first, Fields) and "*" not in first.fields:
 		return first.fields
+	return None
+
+
+def get_meta_keys(rows) -> list[str] | None:
+	"""
+	The keys of a record's `meta_data` that these rows of a field map read (get_path_meta_keys), so a sync
+	asks WooCommerce for those only: none when no path starts at `meta_data`, None when a row may read any. A
+	row with a transform may, as the transform gets the whole record.
+	"""
+	keys = set()
+	for row in rows or []:
+		if row.get("transform"):
+			return None
+		try:
+			path_keys = get_path_meta_keys(cstr(row.woocommerce_field_name))
+		except Exception:
+			# A path that doesn't parse finds nothing, which the sync logs
+			continue
+		if path_keys is None:
+			return None
+		keys.update(path_keys)
+	return sorted(keys)
+
+
+def get_path_meta_keys(path: str) -> frozenset[str] | None:
+	"""
+	The keys of `meta_data` a JSONPath reads: none when it doesn't start at `meta_data`, those a filter on the
+	key right after it names, or None when it may read any. A filter names keys with `==` (or `=`), as in
+	`$.meta_data[?key=='_gtin'].value`, or with a regular expression that matches only a list of them, as in
+	`$.meta_data[?key=~'^(_billing_nip|_vat_number)$' & value!=''].value`. The other conditions of the filter
+	only leave rows out.
+	"""
+	nodes = flatten_path(parse_path(path))
+	if nodes and isinstance(nodes[0], Root):
+		nodes = nodes[1:]
+	if not nodes or not isinstance(nodes[0], Fields):
+		return None
+	if META_FIELD not in nodes[0].fields:
+		return frozenset() if "*" not in nodes[0].fields else None
+	if len(nodes[0].fields) > 1:
+		return None
+	rest = nodes[1:]
+	# `[*]` before the filter changes nothing
+	if (
+		rest
+		and isinstance(rest[0], Slice)
+		and (rest[0].start, rest[0].end, rest[0].step) == (None, None, None)
+	):
+		rest = rest[1:]
+	if not rest or not isinstance(rest[0], Filter):
+		return None
+
+	keys = None
+	for expression in rest[0].expressions:
+		if (expression_keys := get_filter_keys(expression)) is not None:
+			keys = expression_keys if keys is None else keys & expression_keys
+	return keys
+
+
+def flatten_path(node) -> list:
+	"""
+	The steps of a parsed JSONPath, in order: [Root(), Fields('meta_data'), Filter(...), Fields('value')]
+	"""
+	if isinstance(node, Child):
+		return [*flatten_path(node.left), *flatten_path(node.right)]
+	return [node]
+
+
+def get_filter_keys(expression) -> frozenset[str] | None:
+	"""
+	The keys a condition of a filter lets through, or None when it doesn't name them
+	"""
+	if not isinstance(expression, Expression) or not isinstance(expression.value, str):
+		return None
+	target = expression.target
+	if isinstance(target, Child) and isinstance(target.left, This):
+		target = target.right
+	if not isinstance(target, Fields) or target.fields != ("key",):
+		return None
+	if expression.op in ("==", "="):
+		return frozenset((expression.value,))
+	if expression.op == "=~" and (match := ANCHORED_KEYS.fullmatch(expression.value)):
+		keys = match.group("keys").split("|") if match.group("keys") is not None else [match.group("key")]
+		if all(LITERAL_KEY.fullmatch(key) for key in keys):
+			return frozenset(re.sub(r"\\(.)", r"\1", key) for key in keys)
 	return None
 
 

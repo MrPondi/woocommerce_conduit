@@ -84,7 +84,8 @@ class TestLinkingProducts(IntegrationTestCase):
 			item_parity.link_product_to_item(SERVER, "51", "MOWER-1")
 
 		item.check_permission.assert_called_once_with("write")
-		load_wc_product.assert_called_once_with(f"{SERVER}~51")
+		# Without its meta, as a link keeps the Item's fields
+		load_wc_product.assert_called_once_with(f"{SERVER}~51", meta_keys=())
 		# The sync's own link, which takes the product's prices for the price lists the Item has none in
 		sync, item_code, link_server = link_item.call_args.args
 		self.assertEqual((sync.woocommerce_product, item_code, link_server), (product, "MOWER-1", server))

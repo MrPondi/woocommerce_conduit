@@ -724,6 +724,41 @@ def name(product_id):
 	return f"{IMPORT_SERVER}~{product_id}"
 
 
+class TestProductRead(IntegrationTestCase):
+	def test_the_sync_reads_only_the_meta_its_item_field_map_reads(self):
+		server = _dict(
+			item_field_map=[
+				_dict(woocommerce_field_name="$.meta_data[?key=='_gtin'].value", transform=None),
+				_dict(woocommerce_field_name="$.weight", transform=None),
+			]
+		)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=server) as get_cached_doc,
+			patch.object(sync_items, "load_wc_product") as load_wc_product,
+		):
+			sync_items.load_product_to_sync(f"{IMPORT_SERVER}~12")
+
+		get_cached_doc.assert_called_once_with("WooCommerce Server", IMPORT_SERVER)
+		load_wc_product.assert_called_once_with(f"{IMPORT_SERVER}~12", ["_gtin"])
+
+	def test_a_product_is_read_with_only_the_meta_asked_for(self):
+		api = MagicMock(woocommerce_server=IMPORT_SERVER, woocommerce_server_url=f"https://{IMPORT_SERVER}")
+		api.get.return_value = MagicMock(
+			status_code=200,
+			json=lambda: {
+				"id": 12,
+				"date_created": "2026-01-01T10:00:00",
+				"date_modified": "2026-01-02T10:00:00",
+			},
+		)
+		with patch.object(WooCommerceProduct, "_init_api", return_value=[api]):
+			sync_items.load_wc_product(f"{IMPORT_SERVER}~12", meta_keys=())
+
+		params = api.get.call_args.kwargs["params"]
+		self.assertNotIn("meta_data", params["_fields"].split(","))
+		self.assertFalse([key for key in params if key.startswith("include_meta")])
+
+
 class TestProductImport(IntegrationTestCase):
 	def products_to_import(self, products, variations, linked):
 		def get_list_of_records(list_args):
@@ -770,7 +805,7 @@ class TestProductImport(IntegrationTestCase):
 		but the `unlisted` ones, or fails when the shop isn't `readable`.
 		"""
 
-		def load_records(server, ids, fields, endpoint=None):
+		def load_records(server, ids, fields, endpoint=None, meta_keys=None):
 			if not readable:
 				raise ConnectionError("down")
 			return {str(i): _dict(name=name(i)) for i in ids if name(i) not in unlisted}
@@ -781,6 +816,7 @@ class TestProductImport(IntegrationTestCase):
 
 		with (
 			patch.object(sync_items, "get_products_to_import", return_value=products),
+			patch.object(sync_items, "get_product_meta_keys", return_value=["_gtin"]),
 			patch.object(WooCommerceProduct, "load_records", side_effect=load_records) as read,
 			patch.object(sync_items, "run_item_sync", side_effect=sync) as run_item_sync,
 			# A real commit or rollback would end the test case's own transaction
@@ -816,8 +852,9 @@ class TestProductImport(IntegrationTestCase):
 
 		self.assertEqual([len(call.args[1]) for call in calls.read.call_args_list], [100, 1])
 		self.assertEqual(calls.read.call_args_list[0].args[1][:3], [1, 2, 3])
-		# Every field, as the sync reads a product on its own
+		# Every field, as the sync reads a product on its own, and only the meta its Item Field Map reads
 		self.assertEqual(calls.read.call_args_list[0].args[2], ["*"])
+		self.assertEqual(calls.read.call_args_list[0].kwargs["meta_keys"], ["_gtin"])
 		# A variation's record at its parent's endpoint differs from the one the sync reads
 		self.assertEqual(calls.read_alone, [name(1001), name(5)])
 		self.assertEqual(len(calls.synced), 102)

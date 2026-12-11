@@ -1,5 +1,6 @@
 import time
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 import frappe
@@ -66,15 +67,21 @@ def push_to_products(
 
 
 def load_products(
-	server: str, woocommerce_ids: list[str], error_title: str, fields: list[str] | None = None
+	server: str,
+	woocommerce_ids: list[str],
+	error_title: str,
+	fields: list[str] | None = None,
+	meta_keys: Collection[str] | None = (),
 ) -> dict[str, WooCommerceProduct]:
 	"""
 	These products of the server, by id, read 100 a request with only `fields`, by default those a push
-	writes. A variation is read with the others of its parent, which ERPNext knows from its Item's template,
-	unless a field asked for isn't the same there (WooCommerceProduct.variation_list_has, its name say): then
-	on its own, at `products/{id}`, as the Item sync reads it. A product that its list leaves out is read on
-	its own too: a variation whose Item isn't a variant (linked by its SKU) or whose template isn't linked to
-	the shop, or a product that was trashed or deleted. One that can't be read is logged and left out.
+	writes, and of their meta (when `fields` has it) only `meta_keys`, by default none (see
+	WooCommerceDocument.get_wc_params). A variation is read with the others of its parent, which ERPNext
+	knows from its Item's template, unless a field asked for isn't the same there
+	(WooCommerceProduct.variation_list_has, its name say): then on its own, at `products/{id}`, as the Item
+	sync reads it. A product that its list leaves out is read on its own too: a variation whose Item isn't a
+	variant (linked by its SKU) or whose template isn't linked to the shop, or a product that was trashed or
+	deleted. One that can't be read is logged and left out.
 	"""
 	fields = list(fields or WooCommerceProduct.writable_fields)
 	through_parent = WooCommerceProduct.variation_list_has(fields)
@@ -94,6 +101,7 @@ def load_products(
 					ids,
 					fields,
 					endpoint=f"products/{parent_id}/variations" if parent_id else None,
+					meta_keys=meta_keys,
 				)
 			)
 		except Exception:
@@ -106,7 +114,7 @@ def load_products(
 			continue
 		name = generate_woocommerce_record_name_from_domain_and_id(server, woocommerce_id)
 		try:
-			products[woocommerce_id] = load_wc_product(name)
+			products[woocommerce_id] = load_wc_product(name, meta_keys=meta_keys)
 		except Exception:
 			frappe.log_error(error_title, f"{frappe.get_traceback()}\n\nProduct: {name}")
 	return products

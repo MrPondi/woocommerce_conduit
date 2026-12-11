@@ -1,4 +1,5 @@
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -11,7 +12,7 @@ from frappe.utils import cint, convert_utc_to_system_timezone, cstr, flt, get_da
 from frappe.utils.html_utils import clean_html, sanitize_html
 
 from woocommerce_conduit.exceptions import SyncDisabledError
-from woocommerce_conduit.tasks.field_map import get_mapped_values
+from woocommerce_conduit.tasks.field_map import get_mapped_values, get_meta_keys
 from woocommerce_conduit.tasks.sync import unescape_text
 from woocommerce_conduit.tasks.taxes import PARENT_TAX_CLASS
 from woocommerce_conduit.woocommerce.doctype.item_woocommerce_server.item_woocommerce_server import (
@@ -304,14 +305,17 @@ def get_next_products(products: list[tuple[str, str | None]], start: int) -> lis
 
 def read_products(woocommerce_server: str, names: list[str]) -> dict[str, WooCommerceProduct]:
 	"""
-	These products of a server with every field, by name, read WC_PAGE_LIMIT a request (load_records). Only
+	These products of a server with every field, and the meta the Item sync reads (get_product_meta_keys), by
+	name, read WC_PAGE_LIMIT a request (load_records). Only
 	products: a variation's record at its parent's endpoint isn't the one `products/{id}` gives, which the sync
 	reads (it has no `type`, for one). A product the shop no longer lists is left out, and all of them when
 	the shop can't be read, which is logged. The import reads those on their own.
 	"""
 	ids = [get_domain_and_id_from_woocommerce_record_name(name)[1] for name in names]
 	try:
-		products = WooCommerceProduct.load_records(woocommerce_server, ids, ["*"])
+		products = WooCommerceProduct.load_records(
+			woocommerce_server, ids, ["*"], meta_keys=get_product_meta_keys(woocommerce_server)
+		)
 	except Exception:
 		frappe.log_error(
 			"WooCommerce Product Import Error", f"{frappe.get_traceback()}\n\nProducts: {', '.join(names)}"
@@ -351,15 +355,36 @@ def sync_item_from_woocommerce(item_code: str):
 	run_item_sync(item_code=item_code, force_update=True)
 
 
-def load_wc_product(woocommerce_product_name: str) -> WooCommerceProduct:
+def load_wc_product(
+	woocommerce_product_name: str, meta_keys: Collection[str] | None = None
+) -> WooCommerceProduct:
 	"""
-	Load a WooCommerce Product with all its fields
+	Load a WooCommerce Product with all its fields, and of its meta only `meta_keys` when given: a page builder
+	keeps megabytes there (see WooCommerceDocument.get_wc_params). The Item sync reads the keys of
+	get_product_meta_keys.
 	"""
 	wc_product: WooCommerceProduct = frappe.get_doc(
 		{"doctype": "WooCommerce Product", "name": woocommerce_product_name}
 	)  # type: ignore
-	wc_product.load_from_db()
+	wc_product.load_from_db(meta_keys=meta_keys)
 	return wc_product
+
+
+def load_product_to_sync(woocommerce_product_name: str) -> WooCommerceProduct:
+	"""
+	A WooCommerce Product as the Item sync reads it: every field, and the meta its server's Item Field Map
+	reads
+	"""
+	server = get_domain_and_id_from_woocommerce_record_name(woocommerce_product_name)[0]
+	return load_wc_product(woocommerce_product_name, get_product_meta_keys(server))
+
+
+def get_product_meta_keys(woocommerce_server: str) -> list[str] | None:
+	"""
+	The meta keys of a product that the server's Item Field Map reads (get_meta_keys): none when it reads
+	none, None for all of them
+	"""
+	return get_meta_keys(frappe.get_cached_doc("WooCommerce Server", woocommerce_server).item_field_map)
 
 
 def has_item_price(item_code: str, price_list: str) -> bool:
@@ -455,7 +480,7 @@ def run_item_sync(
 	if woocommerce_product_name or woocommerce_product:
 		wc_product = woocommerce_product
 		if not wc_product:
-			wc_product = load_wc_product(woocommerce_product_name)  # type: ignore
+			wc_product = load_product_to_sync(woocommerce_product_name)  # type: ignore
 
 		sync = SynchroniseItem(woocommerce_product=wc_product, force_update=force_update)
 		sync.run()
@@ -576,7 +601,7 @@ class SynchroniseItem:
 				raise SyncDisabledError(wc_server)
 
 			# The WooCommerce Server is named after its domain, as the WooCommerce Product names are
-			self.woocommerce_product = load_wc_product(
+			self.woocommerce_product = load_product_to_sync(
 				generate_woocommerce_record_name_from_domain_and_id(
 					wc_server.name, self.item.item_woocommerce_server.woocommerce_id
 				)

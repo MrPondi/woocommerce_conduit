@@ -10,7 +10,9 @@ from woocommerce_conduit.tasks.field_map import (
 	fit_value,
 	get_first_field_names,
 	get_mapped_values,
+	get_meta_keys,
 	get_order_item_map_fields,
+	get_path_meta_keys,
 	get_transforms,
 	parse_path,
 	validate_map_row,
@@ -58,6 +60,61 @@ class TestPaths(IntegrationTestCase):
 
 	def test_a_path_is_parsed_once(self):
 		self.assertIs(parse_path("$.sku"), parse_path("$.sku"))
+
+
+class TestMetaKeys(IntegrationTestCase):
+	def test_a_filter_on_the_key_names_the_meta_a_path_reads(self):
+		for path, keys in (
+			("$.meta_data[?key=='_gtin'].value", {"_gtin"}),
+			("$.meta_data[?(@.key=='_gtin')].value", {"_gtin"}),
+			("meta_data[?key='_gtin'].value", {"_gtin"}),
+			("$.meta_data[*][?key=='_gtin'].value", {"_gtin"}),
+			# The other conditions only leave rows out
+			("$.meta_data[?key=='_gtin' & value!=''].value", {"_gtin"}),
+			("$.meta_data[?key=='a' & key=='b'].value", set()),
+			# A regular expression that matches only a list of keys
+			(
+				"$.meta_data[?key=~'^(_billing_nip|_wc_billing/pg/nip)$' & value!=''].value",
+				{"_billing_nip", "_wc_billing/pg/nip"},
+			),
+			("$.meta_data[?key=~'^(?:_a|_b)$'].value", {"_a", "_b"}),
+			("$.meta_data[?key=~'^_gtin$'].value", {"_gtin"}),
+			# Paths that start elsewhere read no meta
+			("$.sku", set()),
+			("$.categories[0].name", set()),
+		):
+			with self.subTest(path=path):
+				self.assertEqual(get_path_meta_keys(path), frozenset(keys))
+
+	def test_a_path_that_may_read_any_meta_names_no_keys(self):
+		for path in (
+			"$.meta_data",
+			"$.meta_data[0].value",
+			"$.meta_data[?value=='x'].key",
+			"$.meta_data[?key!='_gtin'].value",
+			# Unanchored, it matches any key with _gtin in it
+			"$.meta_data[?key=~'_gtin'].value",
+			# A pattern, not a list of keys
+			"$.meta_data[?key=~'^_billing_.*$'].value",
+			"$.meta_data[?key=~'^a.b$'].value",
+			"$.*",
+		):
+			with self.subTest(path=path):
+				self.assertIsNone(get_path_meta_keys(path))
+
+	def test_the_keys_of_a_map_are_those_of_all_its_rows(self):
+		def row(path, transform=None):
+			return _dict(woocommerce_field_name=path, transform=transform)
+
+		gtin, brand = row("$.meta_data[?key=='_gtin'].value"), row("$.meta_data[?key=='_brand'].value")
+		self.assertEqual(get_meta_keys([row("$.sku"), gtin, brand, gtin]), ["_brand", "_gtin"])
+		self.assertEqual(get_meta_keys([row("$.sku")]), [])
+		self.assertEqual(get_meta_keys([]), [])
+		self.assertIsNone(get_meta_keys([gtin, row("$.meta_data[0].value")]))
+		# A transform gets the whole record
+		self.assertIsNone(get_meta_keys([gtin, row("$.sku", transform="Decimal comma")]))
+		# A path that doesn't parse finds nothing
+		self.assertEqual(get_meta_keys([gtin, row("$.[")]), ["_gtin"])
 
 
 class TestFittingValues(IntegrationTestCase):

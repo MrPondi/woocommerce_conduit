@@ -2,6 +2,7 @@ import json
 import random
 import re
 import traceback
+from collections.abc import Collection
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from itertools import count
@@ -38,6 +39,9 @@ MAX_RETRIES = 3
 # shop, but in a web request a person waits for the page.
 RETRY_TIME_LIMIT = 120
 RETRY_TIME_LIMIT_IN_REQUEST = 10
+# The field a record keeps what plugins store on it in, as [{"id", "key", "value"}]. A page builder can keep
+# megabytes of revisions there, so the syncs ask only for the keys they read (see get_wc_params).
+META_FIELD = "meta_data"
 
 
 class WooCommerceAPI(API):
@@ -371,9 +375,10 @@ class WooCommerceDocument(Document):
 		"""
 		self.wc_api_list = self._init_api()
 
-	def load_from_db(self) -> Self:
+	def load_from_db(self, meta_keys: Collection[str] | None = None) -> Self:
 		"""
-		Returns a single WooCommerce Record (Form view)
+		Returns a single WooCommerce Record with every field of the DocType (Form view), and of its meta only
+		`meta_keys` when given (see get_wc_params)
 
 		Raises:
 			SyncDisabledError: If synchronization is disabled
@@ -384,7 +389,7 @@ class WooCommerceDocument(Document):
 		wc_server_domain, record_id = get_domain_and_id_from_woocommerce_record_name(str(self.name))
 
 		# Request the fields of the DocType
-		params = {"_fields": self.get_wc_fields()}
+		params = self.get_wc_params(meta_keys=meta_keys)
 
 		# Select the relevant WooCommerce server
 		try:
@@ -434,13 +439,19 @@ class WooCommerceDocument(Document):
 
 	@classmethod
 	def load_records(
-		cls, server: str, ids, fields: list[str], endpoint: str | None = None
+		cls,
+		server: str,
+		ids,
+		fields: list[str],
+		endpoint: str | None = None,
+		meta_keys: Collection[str] | None = None,
 	) -> dict[str, Self]:
 		"""
 		The records of one server with these ids, WC_PAGE_LIMIT a request (`include`), with only these
-		fields, by id as text. For the batch pushes, so without what after_load_from_db adds for the form. A
-		record WooCommerce doesn't list is missing: one that was trashed or deleted, or a variation asked
-		for at the resource rather than at its parent's `endpoint`.
+		fields, and of their meta only `meta_keys` when given (see get_wc_params), by id as text. For the
+		batch pushes, so without what after_load_from_db adds for the form. A record WooCommerce doesn't list
+		is missing: one that was trashed or deleted, or a variation asked for at the resource rather than at
+		its parent's `endpoint`.
 
 		Raises:
 			Exception: If the shop can't be read
@@ -452,6 +463,7 @@ class WooCommerceDocument(Document):
 				"filters": [[cls.doctype, "woocommerce_id", "in", list(chunk)]],
 				"servers": [server],
 				"endpoint": endpoint,
+				"meta_keys": meta_keys,
 				"page_length": len(chunk),
 				"strict": True,
 			}
@@ -605,6 +617,34 @@ class WooCommerceDocument(Document):
 		return ",".join(dict.fromkeys(wc_fields))
 
 	@classmethod
+	def get_wc_params(
+		cls,
+		frappe_fields: list[str] | str | None = None,
+		extra: list[str] | None = None,
+		meta_keys: Collection[str] | None = None,
+	) -> dict:
+		"""
+		The `_fields` parameter of get_wc_fields, and which meta to ask for when `meta_data` is among them:
+		all of it when `meta_keys` is None, none when it is empty (`meta_data` is left out of `_fields`), else
+		only those keys (`include_meta`). The keys go as a PHP array, `include_meta[0]`, `include_meta[1]`, ...:
+		a record's own endpoint (products/{id}) doesn't register the parameter, so WordPress doesn't split a
+		comma-separated list there and takes it for one key. Each is a plain parameter, which the client can
+		sign on a shop without https, where it would garble a list. A WooCommerce that doesn't know `include_meta` ignores it and sends all, and so does
+		the variations endpoint of a product (products/{id}/variations), which is no harm, as a variation's
+		record is small. `_fields=meta_data.key` doesn't help: WordPress then sends no meta at all.
+		"""
+		fields = cls.get_wc_fields(frappe_fields, extra).split(",")
+		if isinstance(meta_keys, str):
+			meta_keys = [meta_keys]
+		params = {}
+		if meta_keys is not None and META_FIELD in fields:
+			if not meta_keys:
+				fields.remove(META_FIELD)
+			else:
+				params = {f"include_meta[{index}]": key for index, key in enumerate(sorted(set(meta_keys)))}
+		return {"_fields": ",".join(fields), **params}
+
+	@classmethod
 	def get_servers_to_read(cls, args) -> set[str] | None:
 		"""
 		The servers that `servers` and the filters of a list or count leave, or None for all of them
@@ -637,6 +677,7 @@ class WooCommerceDocument(Document):
 			servers: only read these WooCommerce Servers
 			endpoint: another endpoint than the resource, for example the variations of a product
 			extra_wc_fields: WooCommerce fields to request on top of those of the requested Frappe fields
+			meta_keys: only these keys of `meta_data`, when it is requested (see get_wc_params)
 			strict: raise when a server fails, instead of logging it and going on without it
 		"""
 		if not isinstance(args, dict):
@@ -672,7 +713,7 @@ class WooCommerceDocument(Document):
 		fields = args.get("fields")
 		if fields and order_by:
 			fields = [*as_values(fields), *(fieldname for fieldname, _desc in order_by + wc_order)]
-		params = {"_fields": cls.get_wc_fields(fields, args.get("extra_wc_fields"))}
+		params = cls.get_wc_params(fields, args.get("extra_wc_fields"), args.get("meta_keys"))
 
 		if order_by:
 			field, descending = wc_order[0]

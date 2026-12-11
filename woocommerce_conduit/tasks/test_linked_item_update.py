@@ -125,8 +125,8 @@ class TestReview(IntegrationTestCase):
 		code), with `variants` the enabled variants of their templates
 		"""
 
-		def load_products(server, woocommerce_ids, error_title, fields):
-			self.read = _dict(ids=woocommerce_ids, fields=fields)
+		def load_products(server, woocommerce_ids, error_title, fields, meta_keys):
+			self.read = _dict(ids=woocommerce_ids, fields=fields, meta_keys=meta_keys)
 			return {links[code]: product for code, product in products.items()}
 
 		frappe.flags.pop(LOGGED_PROBLEMS_FLAG, None)
@@ -173,6 +173,7 @@ class TestReview(IntegrationTestCase):
 		self.assertFalse(entry["edited_since"])
 		# Only the fields the rows' paths start at
 		self.assertEqual(self.read.fields, ["weight"])
+		self.assertEqual(self.read.meta_keys, [])
 		self.assertEqual(review["checked"], 2)
 		self.assertEqual(self.progress.call_args.args, (SERVER, 2, 2))
 
@@ -194,6 +195,30 @@ class TestReview(IntegrationTestCase):
 		review = self.review(items, {"MOWER-1": make_product(1, weight="2")}, links={"MOWER-1": "1"})
 
 		self.assertTrue(review["items"][0]["edited_since"])
+
+	def test_only_the_meta_the_rows_read_is_asked_for(self):
+		gtin = _dict(
+			name="row-gtin",
+			erpnext_field_name="item_name | Item Name",
+			woocommerce_field_name="$.meta_data[?key=='_gtin'].value",
+			transform=None,
+			idx=3,
+		)
+		product = make_product(1, weight="2", meta_data='[{"key": "_gtin", "value": "590"}]')
+
+		self.review(
+			{"MOWER-1": item("MOWER-1")}, {"MOWER-1": product}, {"MOWER-1": "1"}, rows=(WEIGHT_ROW, gtin)
+		)
+
+		self.assertEqual((self.read.fields, self.read.meta_keys), (["meta_data", "weight"], ["_gtin"]))
+		# A transform gets the whole record
+		self.review(
+			{"MOWER-1": item("MOWER-1")},
+			{"MOWER-1": product},
+			{"MOWER-1": "1"},
+			rows=(WEIGHT_ROW, _dict(gtin, transform="Decimal comma")),
+		)
+		self.assertEqual((self.read.fields, self.read.meta_keys), (["*"], None))
 
 	def test_a_row_with_a_transform_reads_the_whole_product(self):
 		gtin = _dict(woocommerce_field_name="$.meta_data[?key=='_gtin'].value")

@@ -2001,7 +2001,9 @@ class TestMissingPrices(IntegrationTestCase):
 			patch.object(order_lines, "find_item_code", side_effect=lambda _server, pid: item_codes.get(pid)),
 			patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code in priced),
 			patch.object(
-				order_lines, "load_wc_product", side_effect=load or (lambda name: _dict(name=name))
+				order_lines,
+				"load_wc_product",
+				side_effect=load or (lambda name, meta_keys=None: _dict(name=name)),
 			) as load_wc_product,
 			patch.object(order_lines, "add_product_prices") as add_product_prices,
 			patch.object(frappe, "log_error") as log_error,
@@ -2018,6 +2020,8 @@ class TestMissingPrices(IntegrationTestCase):
 		self.assertEqual(
 			[call.args[0] for call in load_wc_product.call_args_list], [f"{SERVER}~10", f"{SERVER}~21"]
 		)
+		# Without their meta, which the prices don't need
+		self.assertEqual([call.kwargs["meta_keys"] for call in load_wc_product.call_args_list], [(), ()])
 		self.assertEqual(
 			[call.args for call in add_product_prices.call_args_list],
 			[
@@ -2045,7 +2049,7 @@ class TestMissingPrices(IntegrationTestCase):
 		load_wc_product.assert_not_called()
 
 	def test_a_product_the_shop_no_longer_has_leaves_its_item_without_a_price(self):
-		def load(name):
+		def load(name, meta_keys=None):
 			if name == f"{SERVER}~10":
 				raise frappe.DoesNotExistError
 			return _dict(name=name)
@@ -2058,7 +2062,7 @@ class TestMissingPrices(IntegrationTestCase):
 		log_error.assert_not_called()
 
 	def test_a_read_that_fails_is_logged_and_the_order_goes_on(self):
-		def load(name):
+		def load(name, meta_keys=None):
 			if name == f"{SERVER}~10":
 				raise ConnectionError
 			return _dict(name=name)
@@ -2072,7 +2076,7 @@ class TestMissingPrices(IntegrationTestCase):
 		self.assertEqual([call.args[0] for call in add_product_prices.call_args_list], ["CUP"])
 
 	def test_an_import_that_runs_out_of_time_stops(self):
-		def load(_name):
+		def load(_name, meta_keys=None):
 			raise JobTimeoutException
 
 		with self.assertRaises(JobTimeoutException):

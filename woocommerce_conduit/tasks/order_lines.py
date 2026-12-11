@@ -357,7 +357,8 @@ class SalesOrderLinesMixin:
 			savepoint = "woocommerce_item_price"
 			frappe.db.savepoint(savepoint)
 			try:
-				add_product_prices(item_code, load_wc_product(product_name), wc_server)
+				# Without its meta, which the prices don't need
+				add_product_prices(item_code, load_wc_product(product_name, meta_keys=()), wc_server)
 			except JobTimeoutException:
 				# An import's job stops when it runs out of time
 				raise
