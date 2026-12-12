@@ -7,12 +7,16 @@ from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _dict
 from frappe.utils import flt, now
 from frappe.utils.background_jobs import get_job_status
+from frappe.utils.user import get_users_with_role
 from rq.job import JobStatus
 
 # An HTML entity, as WordPress writes them: always with its semicolon
 HTML_ENTITY = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
 # The Stock Settings with which ERPNext writes the rate of a line into the Price List of its document
 ITEM_PRICE_WRITES = ("auto_insert_price_list_rate_if_missing", "update_existing_price_list_rate")
+# The type of the syncs' notifications: shown in the desk's bell and sent by no email (Frappe's
+# notification_skip_email_types), also to its own actor
+NOTIFICATION_TYPE = "Alert"
 
 
 @contextmanager
@@ -99,3 +103,13 @@ def enqueue_after_commit_unless_queued(method: str, job_id: str, **kwargs):
 	the commit, so it reads what this transaction wrote.
 	"""
 	frappe.db.after_commit.add(lambda: enqueue_unless_queued(method, job_id, **kwargs))
+
+
+def get_notified_users() -> list[str]:
+	"""
+	The emails of the enabled System Managers, who are told of what waits for a person, Administrator among
+	them: on a site one person set up it is the only one. Frappe finds the users of a notification by their
+	email.
+	"""
+	users = ["Administrator", *get_users_with_role("System Manager")]
+	return frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="email")

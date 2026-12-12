@@ -1,8 +1,10 @@
 # Copyright (c) 2026, Karol Parzonka and Contributors
 # See license.txt
 
+import json
 from datetime import date
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 import frappe
 from frappe import _dict
@@ -13,9 +15,11 @@ from woocommerce_conduit.tasks import product_push, sync_item_prices
 from woocommerce_conduit.tasks.product_push import PushResult
 from woocommerce_conduit.tasks.sync_item_prices import (
 	SynchroniseItemPrice,
+	notify_items_without_price,
 	pick_sale,
 	run_item_price_sync,
 	run_item_price_sync_in_background,
+	send_items_without_price_notification,
 	sync_item_price_to_woocommerce,
 	update_item_price_for_woocommerce_item_from_hook,
 )
@@ -219,6 +223,32 @@ class TestPriceChoice(IntegrationTestCase):
 			{"MUG-1": 120.0, "CUP-1": 3.0},
 		)
 
+	def test_the_items_without_a_price_are_noted_but_templates(self):
+		server = _dict(
+			name="one.example.com", enabled=1, enable_price_list_sync=1, price_list="Standard Selling"
+		)
+		sync = SynchroniseItemPrice(servers=[server])
+		sync.wc_server = server
+		connections = [
+			_dict(item_code="MUG-1", woocommerce_id="12", has_variants=0),
+			_dict(item_code="CUP-1", woocommerce_id="13", has_variants=0),
+			# Linked to two products, named once
+			_dict(item_code="CUP-1", woocommerce_id="14", has_variants=0),
+			# A variable product takes its prices from its variations
+			_dict(item_code="SHIRT", woocommerce_id="15", has_variants=1),
+		]
+		with (
+			patch.object(sync, "get_connections", return_value=connections),
+			patch.object(
+				sync_item_prices,
+				"get_item_prices_for_stock_uom",
+				return_value={"MUG-1": _dict(price_list_rate=15.0)},
+			),
+		):
+			sync.get_erpnext_item_prices()
+
+		self.assertEqual(sync.items_without_price, ["CUP-1"])
+
 	def test_a_sale_of_the_stock_uom_goes_times_the_sales_uom(self):
 		sync = SynchroniseItemPrice(servers=[_dict(name="one.example.com")])
 		sync.sales_units = {"MUG-1": _dict(uom="Box", stock_uom="Nos", factor=12)}
@@ -251,12 +281,34 @@ class TestDailyPricePush(IntegrationTestCase):
 		item_codes = [f"ITEM-{i:03}" for i in range(150)]
 		with (
 			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch.object(sync_item_prices, "get_price_sync_servers", return_value=[]),
 			patch("frappe.get_all", return_value=item_codes),
 			patch("frappe.enqueue") as enqueue,
 		):
 			run_item_price_sync_in_background()
 
 		self.assertEqual([len(call.kwargs["item_codes"]) for call in enqueue.call_args_list], [100, 50])
+
+	def test_the_items_without_a_price_are_told_of_once_per_shop_before_the_jobs(self):
+		servers = [_dict(name="one.example.com"), _dict(name="two.example.com")]
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch.object(sync_item_prices, "get_price_sync_servers", return_value=servers),
+			patch.object(
+				sync_item_prices,
+				"notify_items_without_price",
+				side_effect=[ValueError("broken"), None],
+			) as notify,
+			patch("frappe.get_all", return_value=["MUG-1"]),
+			patch("frappe.enqueue") as enqueue,
+			patch("frappe.log_error") as log_error,
+		):
+			run_item_price_sync_in_background()
+
+		# A shop whose notice fails is logged, and neither the other shop nor the push is held up
+		self.assertEqual([call.args for call in notify.call_args_list], [(servers[0],), (servers[1],)])
+		log_error.assert_called_once()
+		enqueue.assert_called_once()
 
 	def test_one_item_and_a_job_are_pushed_alike(self):
 		with patch.object(sync_item_prices, "SynchroniseItemPrice") as sync_class:
@@ -315,6 +367,63 @@ class TestDailyPricePush(IntegrationTestCase):
 		_push_to_products, record_sync_time = self.push(written=0)
 
 		record_sync_time.assert_not_called()
+
+
+class TestItemsWithoutPrice(IntegrationTestCase):
+	server = _dict(name="one.example.com", enabled=1, enable_price_list_sync=1, price_list="Standard Selling")
+
+	def notify(self, items_without_price: list[str]):
+		def get_erpnext_item_prices(sync):
+			sync.items_without_price = items_without_price
+
+		with (
+			patch.object(SynchroniseItemPrice, "get_erpnext_item_prices", get_erpnext_item_prices),
+			patch.object(sync_item_prices, "send_items_without_price_notification") as send,
+		):
+			notify_items_without_price(self.server)
+		return send
+
+	def test_the_items_left_out_of_the_push_are_told_of(self):
+		send = self.notify(["CUP-1"])
+
+		send.assert_called_once_with(self.server, ["CUP-1"])
+
+	def test_nothing_is_said_when_every_item_has_a_price(self):
+		self.notify([]).assert_not_called()
+
+	def send(self, item_codes: list[str]) -> dict:
+		with (
+			patch.object(sync_item_prices, "get_notified_users", return_value=["admin@example.com"]),
+			patch.object(sync_item_prices, "enqueue_create_notification") as enqueue,
+		):
+			send_items_without_price_notification(self.server, item_codes)
+
+		users, notification = enqueue.call_args.args
+		self.assertEqual(users, ["admin@example.com"])
+		return notification
+
+	def test_the_notification_leads_to_the_items_and_sends_no_email(self):
+		notification = self.send([f"ITEM-{i}" for i in range(1, 23)])
+
+		self.assertEqual(notification["type"], "Alert")
+		self.assertEqual(
+			(notification["document_type"], notification["document_name"]),
+			("WooCommerce Server", "one.example.com"),
+		)
+		self.assertIn("Standard Selling", notification["subject"])
+		# The first 20 are named, the rest counted
+		self.assertIn("ITEM-1, ITEM-2", notification["subject"])
+		self.assertIn("ITEM-20 and 2 more", notification["subject"])
+		self.assertEqual(
+			notification["link"],
+			"/app/item?name="
+			+ quote(json.dumps(["in", [f"ITEM-{i}" for i in range(1, 23)]], separators=(",", ":"))),
+		)
+
+	def test_beyond_a_hundred_items_the_link_lists_the_shops_items(self):
+		notification = self.send([f"ITEM-{i}" for i in range(101)])
+
+		self.assertEqual(notification["link"], "/app/item?woocommerce_server=one.example.com")
 
 
 class TestSchedule(IntegrationTestCase):
