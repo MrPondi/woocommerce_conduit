@@ -1,0 +1,165 @@
+{
+ "app": "woocommerce_conduit",
+ "charts": [],
+ "content": "[{\"id\": \"wcsyncissu\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"WooCommerce Sync Issues\", \"col\": 4}}, {\"id\": \"wcspacer01\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"wcshortsrv\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"WooCommerce Server\", \"col\": 3}}, {\"id\": \"wcshortimp\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"WooCommerce Order Import\", \"col\": 3}}, {\"id\": \"wcshortlog\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Integration Requests\", \"col\": 3}}, {\"id\": \"wcshortset\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"WooCommerce Settings\", \"col\": 3}}, {\"id\": \"wcspacer02\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"wccardshop\", \"type\": \"card\", \"data\": {\"card_name\": \"Shop\", \"col\": 4}}, {\"id\": \"wccardcust\", \"type\": \"card\", \"data\": {\"card_name\": \"Customers\", \"col\": 4}}, {\"id\": \"wccardsetu\", \"type\": \"card\", \"data\": {\"card_name\": \"Setup\", \"col\": 4}}]",
+ "creation": "2026-12-12 05:58:44.626471",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "hide_custom": 0,
+ "icon": "shopping-cart",
+ "idx": 0,
+ "indicator_color": "green",
+ "is_hidden": 0,
+ "label": "WooCommerce",
+ "link_type": "DocType",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Shop",
+   "link_count": 3,
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Order",
+   "link_count": 0,
+   "link_to": "WooCommerce Order",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Product",
+   "link_count": 0,
+   "link_to": "WooCommerce Product",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Order Import",
+   "link_count": 0,
+   "link_to": "WooCommerce Order Import",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Customers",
+   "link_count": 2,
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "WooCommerce Duplicate Customers",
+   "link_count": 0,
+   "link_to": "WooCommerce Duplicate Customers",
+   "link_type": "Report",
+   "onboard": 0,
+   "report_ref_doctype": "Customer",
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Customer Decision",
+   "link_count": 0,
+   "link_to": "WooCommerce Customer Decision",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Setup",
+   "link_count": 2,
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Server",
+   "link_count": 0,
+   "link_to": "WooCommerce Server",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "WooCommerce Settings",
+   "link_count": 0,
+   "link_to": "WooCommerce Settings",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-12 05:58:44.626471",
+ "modified_by": "Administrator",
+ "module": "WooCommerce",
+ "name": "WooCommerce",
+ "number_cards": [
+  {
+   "label": "WooCommerce Sync Issues",
+   "number_card_name": "WooCommerce Sync Issues"
+  }
+ ],
+ "owner": "Administrator",
+ "public": 1,
+ "quick_lists": [],
+ "roles": [],
+ "sequence_id": 0.0,
+ "shortcuts": [
+  {
+   "color": "Grey",
+   "doc_view": "",
+   "label": "WooCommerce Server",
+   "link_to": "WooCommerce Server",
+   "type": "DocType"
+  },
+  {
+   "color": "Grey",
+   "doc_view": "",
+   "label": "WooCommerce Order Import",
+   "link_to": "WooCommerce Order Import",
+   "type": "DocType"
+  },
+  {
+   "color": "Grey",
+   "doc_view": "",
+   "label": "Integration Requests",
+   "link_to": "Integration Request",
+   "stats_filter": "[[\"Integration Request\", \"integration_request_service\", \"=\", \"WooCommerce\"]]",
+   "type": "DocType"
+  },
+  {
+   "color": "Grey",
+   "doc_view": "",
+   "label": "WooCommerce Settings",
+   "link_to": "WooCommerce Settings",
+   "type": "DocType"
+  }
+ ],
+ "standard": 1,
+ "title": "WooCommerce",
+ "type": "Workspace"
+}
