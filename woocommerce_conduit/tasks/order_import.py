@@ -20,11 +20,11 @@ from frappe import _
 from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder.functions import Count
 from frappe.utils import add_days, cstr, escape_html, flt, get_datetime, getdate, strip_html
-from frappe.utils.user import get_users_with_role
 from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
 from woocommerce_conduit.tasks.order_lines import get_json_lines, get_line_name
+from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
 from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder, is_order_sync_paused
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order_import.woocommerce_order_import import (
@@ -62,8 +62,6 @@ ITEMS_SAVEPOINT = "woocommerce_import_items"
 REFERENCE_NO_LENGTH = 140
 # The order numbers a notification of orders waiting for an import names, the rest are counted
 MAX_ORDERS_NAMED = 20
-# Shown in the desk's bell and sent by no email (Frappe's notification_skip_email_types), also to its own actor
-NOTIFICATION_TYPE = "Alert"
 
 STATUS_IN_PROGRESS = "In Progress"
 STATUS_SUCCESS = "Success"
@@ -447,15 +445,6 @@ def send_orders_to_import_notification(woocommerce_server: str, numbers: list[st
 			),
 		},
 	)
-
-
-def get_notified_users() -> list[str]:
-	"""
-	The emails of the enabled System Managers, who may import orders, Administrator among them: on a site one
-	person set up it is the only one. Frappe finds the users of a notification by their email.
-	"""
-	users = ["Administrator", *get_users_with_role("System Manager")]
-	return frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="email")
 
 
 def get_date_filters(created_from, created_to) -> list[list]:

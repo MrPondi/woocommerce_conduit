@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt
+from frappe.utils import cstr, flt, now
 
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
@@ -18,6 +18,33 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 if TYPE_CHECKING:
 	from woocommerce_conduit.tasks.sync_sales_orders import SyncedOrder
 	from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
+
+
+@frappe.whitelist(methods=["POST"])
+def mark_sync_issue_checked(sales_order: str) -> dict:
+	"""
+	Mark the WooCommerce sync issue flagged on a Sales Order as dealt with, from its form, keeping who did it
+	and when. The flag stays, to read, but the counts of flagged Sales Orders leave it out until the sync
+	flags something new (flag_sync_issue), which clears the mark.
+	"""
+	doc = frappe.get_doc("Sales Order", sales_order)
+	doc.check_permission("write")
+	if not doc.woocommerce_sync_issue:
+		frappe.throw(_("Sales Order {0} has no WooCommerce sync issue").format(sales_order))
+
+	if not doc.woocommerce_sync_issue_checked_on:
+		# Modified, so a form opened before can't save the flag back unmarked
+		doc.db_set(
+			{
+				"woocommerce_sync_issue_checked_by": frappe.session.user,
+				"woocommerce_sync_issue_checked_on": now(),
+			}
+		)
+		doc.add_comment("Info", _("Marked the WooCommerce sync issue as dealt with"))
+	return {
+		"woocommerce_sync_issue_checked_by": doc.woocommerce_sync_issue_checked_by,
+		"woocommerce_sync_issue_checked_on": doc.woocommerce_sync_issue_checked_on,
+	}
 
 
 def get_order_invoices(sales_order: str) -> list:
@@ -182,12 +209,21 @@ class SalesOrderStatusMixin:
 		return bool(row and row.get_actions() & ENDING_ACTIONS)
 
 	def flag_sync_issue(self, message: str) -> None:
-		# Added to the issues flagged before, so a later step doesn't hide one a person still has to look at
+		"""
+		Add an issue to those flagged before, so a later step doesn't hide one a person still has to look at.
+		A new one clears the mark of a person who dealt with the flag (mark_sync_issue_checked), as they haven't
+		seen it; one flagged already keeps it.
+		"""
 		flagged = cstr(self.sales_order.woocommerce_sync_issue)
 		if message in flagged:
 			return
 		self.sales_order.db_set(
-			"woocommerce_sync_issue", f"{flagged}; {message}" if flagged else message, update_modified=False
+			{
+				"woocommerce_sync_issue": f"{flagged}; {message}" if flagged else message,
+				"woocommerce_sync_issue_checked_by": None,
+				"woocommerce_sync_issue_checked_on": None,
+			},
+			update_modified=False,
 		)
 
 	def run_flagged(self, step, message: str) -> None:

@@ -1,0 +1,149 @@
+# The live tests (woocommerce_conduit/tests/live) in a stack of their own: a WooCommerce shop set up like
+# kosiarkiluba.pl, and a bench of the pinned Frappe and ERPNext with a site of its own, which test the app's
+# checkout against the shop. GitHub Actions runs it with run.sh (.github/workflows/live.yml), see README.md.
+
+name: conduit-live-tests
+
+x-wordpress-env: &wordpress-env
+  WORDPRESS_DB_HOST: shop-db
+  WORDPRESS_DB_NAME: wordpress
+  WORDPRESS_DB_USER: wordpress
+  WORDPRESS_DB_PASSWORD: wordpress
+  # nginx terminates TLS and talks FastCGI to php-fpm, which it tells the request is https
+  WORDPRESS_CONFIG_EXTRA: |
+    define('WP_HOME', 'https://woo.test');
+    define('WP_SITEURL', 'https://woo.test');
+    define('WP_ENVIRONMENT_TYPE', 'local');
+    define('DISABLE_WP_CRON', true);
+    define('WP_MEMORY_LIMIT', '512M');
+
+services:
+  # Makes the shop's CA and certificate, and the folders the others write to as their own users
+  init:
+    image: frappe/bench:v5.31.1
+    user: root
+    command: ["bash", "/live_tests/init.sh"]
+    volumes:
+      - ./init.sh:/live_tests/init.sh:ro
+      - shared:/shared
+      - bench:/home/frappe/benches
+
+  # The shop: WordPress under php-fpm behind nginx, on MariaDB, at kosiarkiluba.pl's versions
+  shop-db:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress
+    volumes:
+      - shop-db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  wordpress:
+    image: wordpress:7.2-php8.5-fpm
+    environment: *wordpress-env
+    volumes:
+      - wordpress:/var/www/html
+      - ./shop/mu-plugins:/var/www/html/wp-content/mu-plugins:ro
+    depends_on:
+      shop-db:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.30-alpine
+    volumes:
+      - wordpress:/var/www/html:ro
+      - ./shop/mu-plugins:/var/www/html/wp-content/mu-plugins:ro
+      - ./shop/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - shared:/shared:ro
+    networks:
+      default:
+        aliases:
+          - woo.test
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      wordpress:
+        condition: service_started
+
+  # Installs and seeds the shop, and writes its URL and API key to /shared/shop/shop.env
+  shop-setup:
+    image: wordpress:cli-php8.5
+    # The fpm image's www-data, which owns the files
+    user: "33:33"
+    command: ["sh", "/shop/setup.sh"]
+    environment:
+      <<: *wordpress-env
+      HOME: /tmp
+      WP_CLI_PHP_ARGS: -d memory_limit=1G
+      WOOCOMMERCE_VERSION: ${WOOCOMMERCE_VERSION:-11.3.2}
+    volumes:
+      - wordpress:/var/www/html
+      - ./shop/mu-plugins:/var/www/html/wp-content/mu-plugins:ro
+      - ./shop:/shop:ro
+      - shared:/shared
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      wordpress:
+        condition: service_started
+
+  # The bench: Frappe and ERPNext at the versions ci.yml tests against, on a MariaDB and Redis of its own
+  frappe-db:
+    image: mariadb:11.8
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+    volumes:
+      - frappe-db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  redis-cache:
+    image: redis:8-alpine
+
+  redis-queue:
+    image: redis:8-alpine
+
+  # Builds the bench with the app's checkout, makes the site, and runs the live tests against the shop
+  tests:
+    image: frappe/bench:v5.31.1
+    command: ["bash", "/live_tests/bench.sh"]
+    environment:
+      FRAPPE_VERSION: ${FRAPPE_VERSION:-}
+      ERPNEXT_VERSION: ${ERPNEXT_VERSION:-}
+    volumes:
+      - ./bench.sh:/live_tests/bench.sh:ro
+      - ..:/src:ro
+      - shared:/shared:ro
+      - bench:/home/frappe/benches
+    depends_on:
+      frappe-db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+      nginx:
+        condition: service_started
+      shop-setup:
+        condition: service_completed_successfully
+
+volumes:
+  shared:
+  shop-db:
+  wordpress:
+  frappe-db:
+  bench:

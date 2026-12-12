@@ -1,0 +1,23 @@
+{
+ "color": "#ECAD4B",
+ "creation": "2026-12-12 05:58:44.344161",
+ "docstatus": 0,
+ "doctype": "Number Card",
+ "document_type": "Sales Order",
+ "filters_json": "[[\"Sales Order\", \"woocommerce_sync_issue\", \"is\", \"set\"], [\"Sales Order\", \"docstatus\", \"!=\", 2], [\"Sales Order\", \"woocommerce_sync_issue_checked_on\", \"is\", \"not set\"]]",
+ "function": "Count",
+ "idx": 0,
+ "is_public": 1,
+ "is_standard": 1,
+ "label": "WooCommerce Sync Issues",
+ "modified": "2026-12-12 06:20:00.000000",
+ "modified_by": "Administrator",
+ "module": "WooCommerce",
+ "name": "WooCommerce Sync Issues",
+ "owner": "Administrator",
+ "report_function": "Sum",
+ "show_full_number": 0,
+ "show_percentage_stats": 0,
+ "stats_time_interval": "Daily",
+ "type": "Document Type"
+}

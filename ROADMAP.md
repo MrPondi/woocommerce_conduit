@@ -1,111 +1,66 @@
 # Roadmap
 
-What is still to be built in woocommerce_conduit, by area. Each entry says why it matters and where to start. When you find something to do later, add it here (see CLAUDE.md), and remove the entry in the commit that does it.
+What is still to be built in woocommerce_conduit, by area. Each entry says why it matters and where to start. Priorities follow the one shop it runs for, kosiarkiluba.pl (a 3-person company, Poland only, whose staff move their work to ERPNext): an entry marked low priority matters little there. When you find something to do later, add it here (see CLAUDE.md), and remove the entry in the commit that does it.
 
 woocommerce_fusion ([dvdl16/woocommerce_fusion](https://github.com/dvdl16/woocommerce_fusion)) has a working version of several of these. Port the idea, not the code, as the sync classes differ.
-
-## Orders and accounting
-
-### Refunds from ERPNext
-
-Once a shop is synced, a refund is made in ERPNext, as a Credit Note against the order's Sales Invoice, and sent to the shop. No refund should then be made in WooCommerce. Nothing sends one yet.
-
-- Push: when a return Sales Invoice that bills a synced Sales Order is submitted, POST it to `orders/{id}/refunds`. Run it as a job after commit, under the order's lock, like the status push. Send the `amount`, and the lines found through each item's `so_detail` and the Sales Order Item's `woocommerce_line_item_id`. Send `api_restock: false`: ERPNext owns stock, and its own push sets the shop's stock once the goods are back.
-- Money: send `api_refund: false`, so the shop only records the refund and no gateway pays anything out. Nothing books payments on its own, so paying the customer back, through the gateway's panel or by transfer, and the Payment Entry that pays out the Credit Note are left to a person.
-- Once only: a retried job must never refund twice. Put the Credit Note's name in the refund's `reason`, and look for it among the order's refunds before sending.
-- Coming back: a full refund sets the order to `refunded`, and the pull closes the Sales Order (the `refunded` row of the Order Status Map). A partial one leaves the status as it was. A refund that names no Credit Note was made in the shop, so flag it (`woocommerce_sync_issue`) rather than book it.
-
-Refunds the shop made before ERPNext saw the order are only found when its Sales Order is made. A fully refunded order is skipped, as the `refunded` row doesn't tick Submit. A partly refunded one keeps its status, and WooCommerce's `total` doesn't subtract refunds, so the totals check doesn't notice:
-
-- The Order Import makes no invoice for an order with refunds, and flags it. Its invoice and payment, then a Credit Note for each refund (details at `orders/{id}/refunds`) and the money paid back, would import it whole.
-- The sync makes the Sales Order of a partly refunded active order at the full amount. Flag it, so whoever invoices it sees the refund.
-
-Start at: ERPNext's `make_sales_return` (Sales Invoice), `order_status.enqueue_status_push_from_hook` and `SynchroniseSalesOrder.push_status_to_woocommerce` for the shape of a push, `OrderImport.make_invoice` and `make_payment_entry`, and `SynchroniseSalesOrder.create_sales_order`.
-
-### Shipping Rules for some countries
-
-ERPNext refuses a Shipping Rule whose Valid for Countries leaves out the order's shipping country (`ShippingRule.validate_countries`), so a Sales Order with such a rule isn't made and the order's sync fails. Give the Sales Order the rule only where it applies, and charge the shipping as WooCommerce did otherwise, flagging the order.
-
-Start at: `SynchroniseSalesOrder.create_sales_order`, `WooCommerceServer.get_shipping_rule`.
-
-### Price writes from documents made by hand
-
-The sync's own documents write no Item Prices (`without_item_price_writes`), but the invoices, deliveries and returns people make from a synced Sales Order follow Stock Settings, and carry the shop's Price List. With "Update existing Price List Rate" ticked (it isn't here), each of their lines writes what the customer paid over the Item's price in that list, after a sale or coupon too, and the daily push sends it to the shop as the regular price. "Auto insert Item Price if missing" only gives an Item without a price one, which the order sync now takes from the shop first. The server form could warn while Update existing Price List Rate is ticked and the server pushes prices, or a Stock Settings hook when someone ticks it.
-
-Start at: `WooCommerceServer.onload`, `woocommerce_server.js` (`refresh`), ERPNext's `insert_item_price`.
-
-### Order reads without unneeded meta
-
-The product syncs ask only for the meta their Item Field Map reads (`get_wc_params`, `get_meta_keys`), but an order is still read with all of its own: about 5 of an order's 9 KB on kosiarkiluba.pl (`_p24_order_id`, tracking hashes and the like), for each order the sync or an Order Import pulls. The order sync needs the keys of the Customer Field Map (whose regex `^(a|b|c)$` `get_path_meta_keys` reads already), the Order Line Fields map (which runs on `line_items`, so needs none) and the UTM attribution (`ATTRIBUTION_META_KEYS`); the `orders` list takes `include_meta` (`orders/{id}` is untried, but `get_wc_params` sends the array form a record's own endpoint needs). Small, unless a plugin starts keeping a lot on orders. The WooCommerce Order form and other apps that read an order's meta would keep reading all of it.
-
-Start at: `sync_sales_orders.load_wc_order`, `order_customer.get_order_data`, `get_utm_values`.
 
 ## Items
 
 ### Update Item from WooCommerce shows what changes
 
+**Low priority for kosiarkiluba.pl:** The shop has one variable product, and its Item Field Map is empty.
+
 The Item form's Update Item from WooCommerce button, and Sync on the WooCommerce Product form, overwrite the Item's name, image, tax template and mapped fields with its primary product's after a confirm that doesn't say what changes, and on a template ERPNext then copies the Item Variant Settings fields to all its variants. Update Linked Items shows each value before it is written, and keeps a template in step with its variants. The buttons could open that review for their one Item.
 
 Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.update_item`, `tasks/linked_item_update.py`.
 
-### A notice of Items without a price
-
-The price push leaves out an Item with no price in the server's Price List today (deleted, past its Valid Upto, or never set), so the shop keeps selling it at the last price ERPNext sent. That stays: WooCommerce can't sell a product with an empty regular price, so a price deleted by mistake would take it off sale at once. An Item with no price at all in the list takes the shop's again when it is next ordered (`add_missing_prices`), but one whose price is past its Valid Upto keeps it, and an Item nobody orders stays without. Nobody is told. Decided: the daily push sends the System Managers one bell notice per shop naming the linked Items it left out, as `notify_orders_to_import` does for the orders waiting for an import. Work them out once in `run_item_price_sync_in_background`, not in each batch job, with the same conditions as `get_connections` (a disabled Item only with `sync_prices_for_disabled_items`).
-
-Start at: `SynchroniseItemPrice.get_erpnext_item_prices` (the connections without a rate), `run_item_price_sync_in_background`, `order_import.notify_orders_to_import`.
-
 ## Configuration
 
-### Webhooks the shop has turned off
-
-WooCommerce disables a webhook after 5 deliveries in a row fail, say while ERPNext is down for an upgrade, and says so nowhere but wp-admin. The orders then come only with the hourly sync, which nobody notices. The `webhooks` endpoint, which read-only keys can read, gives each webhook's `topic`, `status` and `delivery_url`. A daily check could tell the System Managers, as `notify_orders_to_import` does, when one of the four order webhooks to this site is missing or not `active`, and the server form could show them. kosiarkiluba.pl has none yet.
-
-Start at: `WooCommerceServer.onload`, `endpoint.ORDER_EVENTS`, `order_import.notify_orders_to_import`.
-
-### A shop that is down, in the credentials check
-
-Saving an enabled server with new keys asks the shop for its `system_status`. A 401 says the keys are wrong, an answer that isn't JSON is taken for a firewall in front of the shop, and any other says what WooCommerce answered. A shop that is down (a 5xx once the retries are spent) usually answers with its web server's HTML page, so it reads as a firewall, and a JSON 5xx or a REST API that is switched off (a 404) reads as WooCommerce refusing the credentials. Tell a 5xx apart as the shop being unavailable, and a 404 as its REST API being off.
-
-Start at: `WooCommerceServer.test_api_credentials`.
-
-### Keep the shop's Price List usable
-
-Synced Sales Orders carry the server's Price List (`get_sales_order_price_list`). ERPNext checks a document's Price List at every validate, so once a person disables that list, unticks Selling on it, or gives it countries that leave out a buyer's, the open Sales Orders that carry it can't be invoiced, delivered, amended or changed with Update Items (the sync's own lines update is flagged instead). ERPNext's Price List only refuses to untick Selling on a list that Selling Settings, a Customer, a Customer Group or a POS Profile has as its default, and nothing stops disabling a list or giving it countries. A Price List hook could refuse those for a list a WooCommerce Server names, or say which open Sales Orders carry it.
-
-Start at: ERPNext's `PriceList.validate_side_not_used_as_default` and `AccountsController.validate_price_list`, `hooks.py` (`doc_events`).
-
 ### Roles beyond System Manager
+
+**Low priority for kosiarkiluba.pl:** A 3-person company, whose people are System Managers.
 
 Every doctype of the app is for System Manager only. A Sales User doesn't get the Sales Order's WooCommerce Order button, which checks read access, an Item Manager can't open the product from the Item's WooCommerce tab, and neither can pick a WooCommerce Server in a filter. Fusion gives read and write on WooCommerce Order to Sales User and Sales Manager, on WooCommerce Product to Item Manager and the Stock roles, and select on WooCommerce Server to all of them. Mind that writing a WooCommerce Order pushes its status to the shop. Mind also that the list views pass the request's arguments to `get_list_of_records` as they come, so whoever can read a list can set `endpoint`, `extra_wc_fields` and `servers`, and read any endpoint of the shop, its customers say, with the server's keys. Drop those from the desk's arguments before the lists go to other roles.
 
 Start at: the `permissions` of `woocommerce_order.json`, `woocommerce_product.json` and `woocommerce_server.json`.
 
-## Desk
+## Maintenance
 
-### A WooCommerce workspace
+### Virtual doctypes load without Frappe's deprecated constructor
 
-The app opens on the WooCommerce Server list. Fusion has a workspace with its servers, orders, products and logs. Conduit's could have the servers and settings, the WooCommerce Orders and Products, the Integration Requests of the WooCommerce service, and a count of the Sales Orders with a `woocommerce_sync_issue`, which wait for a person.
+`WooCommerceDocument.load_from_db` fills the document with `super(Document, self).__init__(record)`, which Frappe 16.54 deprecates for removal in v17 (`V17FrappeDeprecationWarning`, shown by every test that loads a WooCommerce Product or Order). Frappe's replacement is `self.init_from_dict(record)`. Switch when the pinned Frappe has it on every bench the app runs on.
 
-Start at: Fusion's `workspace/woocommerce/woocommerce.json`, `app_home` and `add_to_apps_screen` in `hooks.py`.
-
-### A flag a person has dealt with
-
-`Sales Order.woocommerce_sync_issue` is read-only, so a flag stays once a person has checked it. A Customer-name flag raised by a typo in the order's name, where the buyer is the Customer's own person, is then invoiced as it is, and still reads as something to check. The workspace's count of flagged Sales Orders would count it for good. A way to mark a flag as dealt with, keeping who did it and when, would leave it out.
-
-Start at: `woocommerce_sync_issue` in `custom_fields.py`, `SalesOrderStatusMixin.flag_sync_issue`, `public/js/sales_order.js`.
-
-### The shop's admin from the forms
-
-Fusion's Sales Order has Open in WooCommerce, which opens the order in wp-admin, and Sync this Order. Conduit's Sales Order gets to the sync through its WooCommerce Order, and no form opens the shop's admin. With HPOS an order's admin page is `admin.php?page=wc-orders&action=edit&id=…` rather than `post.php?post=…&action=edit`.
-
-Start at: `public/js/sales_order.js`, `woocommerce_order.js`, `woocommerce_product.js`.
+Start at: `load_from_db` in `woocommerce/woocommerce_api.py`, `_DocumentBase` in `frappe/model/document.py`.
 
 ## Testing and documentation
 
 ### Integration tests against a real WooCommerce
 
-The tests mock WooCommerce, so API behaviour is only checked by hand: what a batch update of a variation or an order answers, or how filters and `_fields` combine. Fusion's CI runs WordPress Playground with WooCommerce behind Caddy (`wp_woo_blueprint.json`, `wp_woo_caddy`, `.github/workflows/ci.yml`, `tasks/test_integration_helpers.py`).
+The tests mock WooCommerce, so the API behaviour the code relies on was only checked by hand, and nothing notices when a WooCommerce update changes it: that a batch answers 200 with an `error` per refused record, that `_fields` drops a batch's records, `include_meta` on lists and `products/{id}` but not on the variations list, `_fields=meta_data.key` sending no meta, the fields a variation lacks in its parent's list (`fields_not_in_variation_list`), `date_on_sale_to` kept as sent, every save moving `date_modified`, the 404 codes of `is_invalid_id`, names coming HTML-escaped, prices with a dot though the shop's separator is a comma.
+
+The stack is done: `live_tests/` (see its README) runs a shop like kosiarkiluba.pl and a bench of the pinned Frappe and ERPNext in Docker on GitHub Actions only, where Fusion runs WordPress Playground on SQLite. `woocommerce_conduit/tests/live/shop.py` has the base class (skipped without `WOOCOMMERCE_TEST_URL`, as Frappe's `--test-service` takes only its own services, and refusing a shop not named "Conduit Test Shop"), and `.github/workflows/live.yml` runs it at night when develop changed, weekly, and on demand. What is left:
+
+- **Factories:** variable products, orders (with the attribution meta the block checkout writes, and a reservation's line without a product as `rezerwacja-luba4` makes), customers and coupons, made with a plain `woocommerce.API`, not the code under test, named with the run's id and force-deleted after (`make`). Tests call the jobs (`run_sales_order_sync`, `push_to_products`, `import_products`) rather than the hooks that enqueue them.
+- **The latest WooCommerce:** a second run of the workflow with `WOOCOMMERCE_VERSION` set to it, which says what the shop's next update breaks.
+- **API contract tests,** one per assumption above, plus `load_records` over 100 ids, `orderby` modified/date/id both ways with `offset` and `x-wp-total`, `get_count` with filters, `Between` on dates in the shop's timezone, and `orders/batch` returning the `date_modified` `db_update` stores.
+- **Syncs end to end:** Import Products (simple, variable, linked by SKU, a field map row reading one meta key), the price push (a sale with dates) and stock push (a variation, and the batch path past `MAX_ITEMS_PUSHED_ALONE`), the hourly order sync through its cursor (coupon, shipping, fee, the custom statuses, trash, delete and restore, a push that finds the order changed), the Customer lookup by account, `fetch_shipping_methods` and `fetch_payment_methods`, and an Order Import of a completed order.
+- **Webhooks,** once kosiarkiluba.pl has them (it has none yet, so orders come through the hourly sync): the test listens on a port the shop reaches (the `tests` container's name on the stack's network), and hands what the four order webhooks deliver to `endpoint.order_created` in-process. The test shop's mu-plugin then delivers synchronously (`woocommerce_webhook_deliver_async`) and to private hosts (`http_request_host_is_external`).
+
+Start at: `woocommerce_conduit/tests/live/`, `woocommerce/test_woocommerce_api.py` for what the mocks assume, Fusion's `tasks/test_integration_helpers.py`.
 
 ### Setup and usage documentation
 
+**Low priority for kosiarkiluba.pl:** The few people who set the shop up don't need a guide.
+
 A guide for users rather than developers: how to connect a shop (API keys, the four order webhooks and their secret), Pause Order Sync while the Items are set up, and the maps. Fusion's `docs/` (vitepress) is a model.
+
+## Not planned
+
+Left out because kosiarkiluba.pl doesn't need them. Bring one back here, with why, if another shop does.
+
+- **Refunds pushed from ERPNext, and refunds made before ERPNext saw an order.** The shop has made no WooCommerce refund since 2025, and the rare one is handled by hand. The Order Import still flags an order with refunds and makes no invoice for it.
+- **Shipping Rules valid for some countries.** The shop ships only to Poland and maps its shipping methods to no Shipping Rule.
+- **Order reads without the meta the sync doesn't need.** An order is about 9 KB, 5 KB of it meta, at 50 to 150 orders a month.
+- **Telling a shop that is down, or whose REST API is off, apart in the credentials check.** It is a one-time setup step.
+- **Open in WooCommerce on the forms** (the order or product in wp-admin). The staff work in ERPNext.
+- **Refusing changes that make the shop's Price List unusable** (disabling it, unticking Selling, limiting its countries). A 3-person company knows which list the shop uses.

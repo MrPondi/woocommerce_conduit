@@ -79,7 +79,17 @@ frappe.ui.form.on("WooCommerce Server", {
 		);
 	},
 
+	enabled(frm) {
+		show_price_update_warning(frm);
+	},
+
+	enable_price_list_sync(frm) {
+		show_price_update_warning(frm);
+	},
+
 	refresh(frm) {
+		show_price_update_warning(frm);
+
 		// The Item fields a WooCommerce field can be mapped to, from Item's meta (custom fields included),
 		// without those the map may not write
 		const refused = frm.doc.__onload?.refused_item_fields || [];
@@ -253,6 +263,22 @@ const STATUS_ACTIONS = [
 	"action_skip",
 ];
 const SOLE_STATUS_ACTIONS = ["action_cancel", "action_close", "action_skip"];
+
+// While Stock Settings' Update existing Price List Rate is ticked (the server's onload says so) and the
+// server pushes prices, ERPNext writes what customers paid over the prices it pushes
+function show_price_update_warning(frm) {
+	const warning = frm.doc.__onload?.price_update_warning;
+	if (warning && frm.doc.enabled && frm.doc.enable_price_list_sync) {
+		frm.set_intro(
+			`${frappe.utils.escape_html(warning)} <a href="/app/stock-settings">${__(
+				"Open Stock Settings"
+			)}</a>`,
+			"orange"
+		);
+	} else {
+		frm.set_intro("");
+	}
+}
 
 frappe.ui.form.on(
 	"WooCommerce Server Order Status",

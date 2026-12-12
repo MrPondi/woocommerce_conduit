@@ -18,6 +18,7 @@ from woocommerce_conduit.tasks.field_map import (
 	get_transforms,
 	validate_map_row,
 )
+from woocommerce_conduit.tasks.sync import get_price_update_warning, item_price_updates_ticked
 from woocommerce_conduit.tasks.taxes import get_vat_rows, normalise_tax_class
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTIONS,
@@ -180,6 +181,9 @@ class WooCommerceServer(Document):
 		self.set_onload("order_item_fields", sorted(get_order_item_map_fields()))
 		self.set_onload("customer_fields", sorted(get_customer_map_fields()))
 		self.set_onload("field_transforms", sorted(get_transforms()))
+		# Whether ERPNext writes what customers paid over the prices the server pushes, which the form warns of
+		# while the server pushes prices
+		self.set_onload("price_update_warning", item_price_updates_ticked() and get_price_update_warning())
 
 	def on_update(self):
 		# The clients built earlier in this request may have the old URL or credentials

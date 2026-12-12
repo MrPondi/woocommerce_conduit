@@ -72,6 +72,8 @@ class SyncedOrder(SalesOrder):
 		woocommerce_status: DF.Data
 		woocommerce_payment_method: DF.Data
 		woocommerce_sync_issue: DF.SmallText
+		woocommerce_sync_issue_checked_by: DF.Link | None
+		woocommerce_sync_issue_checked_on: DF.Datetime | None
 		woocommerce_customer_note: DF.Data
 		items: DF.Table[SyncedOrderItem]  # pyright: ignore[reportIncompatibleVariableOverride]
 

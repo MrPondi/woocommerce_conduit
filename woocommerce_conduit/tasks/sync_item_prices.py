@@ -1,30 +1,46 @@
+import json
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, time
+from urllib.parse import quote
 
 import frappe
 from erpnext.stock.get_item_details import get_item_prices_for_stock_uom, get_price_list_rate_for
 from frappe import _, _dict, qb
+from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder import Criterion
 from frappe.query_builder.functions import IfNull
 from frappe.utils import create_batch, escape_html, get_datetime, getdate, today
 
 from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
-from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, get_sales_units
+from woocommerce_conduit.tasks.sync import (
+	NOTIFICATION_TYPE,
+	enqueue_after_commit_unless_queued,
+	get_notified_users,
+	get_sales_units,
+)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
 )
 
 # The Items one job of the daily push takes: as many as one WooCommerce batch request takes
 ITEMS_PER_JOB = 100
+# The Items a notice of Items without a price names, the rest are counted
+MAX_ITEMS_NAMED = 20
+# The most Items the notice's link lists by name, beyond which it lists the shop's linked Items
+MAX_ITEMS_LINKED = 100
 
 
-def _format_sale_date(date_value) -> str | None:
+def _format_sale_date(date_value, end_of_day: bool = False) -> str | None:
 	"""
 	Convert an ERPNext Date value (string or date object) to the ISO 8601 datetime string the
-	WooCommerce REST API expects, or None to clear the field.
+	WooCommerce REST API expects, or None to clear the field. The REST API stores the moment as sent, and
+	WooCommerce ends a sale at its end date, so a sale's last day (`end_of_day`, ERPNext's Valid Upto, which
+	includes that day) is sent as its last second, as wp-admin saves it.
 	"""
 	if not date_value or not (value := get_datetime(date_value)):
 		return None
+	if end_of_day:
+		value = datetime.combine(value.date(), time(23, 59, 59))
 	return value.strftime("%Y-%m-%dT%H:%M:%S")
 
 
@@ -91,6 +107,13 @@ def run_item_price_sync_in_background():
 	if not price_sync_is_enabled():
 		return
 
+	# Once a day, here rather than in each job, which only sees its own Items
+	for server in get_price_sync_servers():
+		try:
+			notify_items_without_price(server)
+		except Exception:
+			frappe.log_error("WooCommerce Error: Price List Sync", frappe.get_traceback())
+
 	item_codes = sorted(
 		set(
 			frappe.get_all(
@@ -127,7 +150,49 @@ def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | No
 	sync = SynchroniseItemPrice(item_codes=[item_code] if item_code else item_codes)
 	sync.run()
 	return sync.result
-	return True
+
+
+def notify_items_without_price(server: WooCommerceServer) -> None:
+	"""
+	Tell the System Managers of the Items linked to the shop that the price push leaves out, having no price
+	in the server's Price List today (deleted, past its Valid Upto, or never set): the shop goes on selling
+	them at the last price ERPNext sent, and nothing else says so. The push leaves them out rather than
+	clearing the price, as WooCommerce takes a product with no regular price off sale.
+	"""
+	sync = SynchroniseItemPrice(servers=[server])
+	sync.wc_server = server
+	sync.get_erpnext_item_prices()
+	if sync.items_without_price:
+		send_items_without_price_notification(server, sync.items_without_price)
+
+
+def send_items_without_price_notification(server: WooCommerceServer | _dict, item_codes: list[str]) -> None:
+	"""
+	A notification in the desk's bell, without an email, that leads to the Items
+	"""
+	named = ", ".join(escape_html(item_code) for item_code in item_codes[:MAX_ITEMS_NAMED])
+	if len(item_codes) > MAX_ITEMS_NAMED:
+		named += " " + _("and {0} more").format(len(item_codes) - MAX_ITEMS_NAMED)
+	if len(item_codes) <= MAX_ITEMS_LINKED:
+		link = "/app/item?name=" + quote(json.dumps(["in", item_codes], separators=(",", ":")))
+	else:
+		link = f"/app/item?woocommerce_server={quote(server.name)}"
+	enqueue_create_notification(
+		get_notified_users(),
+		{
+			"type": NOTIFICATION_TYPE,
+			"document_type": "WooCommerce Server",
+			"document_name": server.name,
+			"link": link,
+			"subject": _("Items of {0} without a price in {1}, left out of the price push: {2}").format(
+				escape_html(server.name), escape_html(server.price_list), named
+			),
+			"email_content": _(
+				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price valid"
+				" today, or untick Sync Prices and Stock on their WooCommerce connection."
+			),
+		},
+	)
 
 
 class SynchroniseItemPrice:
@@ -154,6 +219,8 @@ class SynchroniseItemPrice:
 		self.sale_price_map = {}
 		# The Items whose prices go in their Sales UOM, see get_sales_units
 		self.sales_units = {}
+		# The Items linked to products of the server that have no price to push, templates left out
+		self.items_without_price = []
 
 	def run(self) -> None:
 		"""
@@ -173,6 +240,7 @@ class SynchroniseItemPrice:
 		"""
 		self.item_price_list = []
 		self.sales_units = {}
+		self.items_without_price = []
 		server = self.wc_server
 		if not (server and server.enabled and server.enable_price_list_sync and server.price_list):
 			return
@@ -206,6 +274,14 @@ class SynchroniseItemPrice:
 			for connection in connections
 			if connection.item_code in rates
 		]
+		# A variable product takes its prices from its variations, so its template needs none
+		self.items_without_price = sorted(
+			{
+				connection.item_code
+				for connection in connections
+				if connection.item_code not in rates and not connection.get("has_variants")
+			}
+		)
 
 	def get_connections(self) -> list:
 		"""
@@ -230,7 +306,9 @@ class SynchroniseItemPrice:
 			qb.from_(iwc)
 			.inner_join(item)
 			.on(item.name == iwc.parent)
-			.select(iwc.parent.as_("item_code"), iwc.woocommerce_server, iwc.woocommerce_id)
+			.select(
+				iwc.parent.as_("item_code"), iwc.woocommerce_server, iwc.woocommerce_id, item.has_variants
+			)
 			.where(Criterion.all(conditions))
 			.run(as_dict=True)
 		)
@@ -324,7 +402,7 @@ class SynchroniseItemPrice:
 			values.update(
 				sale_price=self.get_sale_rate(item_price.item_code, sale) if sale else 0,
 				date_on_sale_from=_format_sale_date(sale.valid_from) if sale else None,
-				date_on_sale_to=_format_sale_date(sale.valid_upto) if sale else None,
+				date_on_sale_to=_format_sale_date(sale.valid_upto, end_of_day=True) if sale else None,
 			)
 		return values
 

@@ -5,7 +5,7 @@ app_description = "Connect your WooCommerce site to Frappe"
 app_email = "me@pondi.dev"
 app_license = "gpl-3.0"
 app_logo_url = "/assets/woocommerce_conduit/images/woocommerce-logo.svg"
-app_home = "/desk/woocommerce-server"
+app_home = "/desk/woocommerce"
 
 required_apps = ["erpnext"]
 
@@ -56,6 +56,10 @@ doc_events = {
 		"on_update": "woocommerce_conduit.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook",
 		# A deleted sale price ends the sale in the shop
 		"on_trash": "woocommerce_conduit.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook",
+	},
+	# A warning when ERPNext starts writing the rates of the shop's orders over the shop's prices
+	"Stock Settings": {
+		"validate": "woocommerce_conduit.tasks.sync.warn_of_price_updates",
 	},
 	# Every stock movement and its reversal, whichever document makes it
 	"Stock Ledger Entry": {

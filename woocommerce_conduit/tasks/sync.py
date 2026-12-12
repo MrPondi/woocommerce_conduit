@@ -4,15 +4,19 @@ from contextlib import contextmanager
 
 import frappe
 from erpnext.stock.get_item_details import get_conversion_factor
-from frappe import _dict
+from frappe import _, _dict
 from frappe.utils import flt
 from frappe.utils.background_jobs import get_job_status
+from frappe.utils.user import get_users_with_role
 from rq.job import JobStatus
 
 # An HTML entity, as WordPress writes them: always with its semicolon
 HTML_ENTITY = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
 # The Stock Settings with which ERPNext writes the rate of a line into the Price List of its document
 ITEM_PRICE_WRITES = ("auto_insert_price_list_rate_if_missing", "update_existing_price_list_rate")
+# The type of the syncs' notifications: shown in the desk's bell and sent by no email (Frappe's
+# notification_skip_email_types), also to its own actor
+NOTIFICATION_TYPE = "Alert"
 
 
 @contextmanager
@@ -37,6 +41,46 @@ def without_item_price_writes():
 		yield
 	finally:
 		settings.update(ticked)
+
+
+def item_price_updates_ticked() -> bool:
+	"""
+	Whether ERPNext writes the rate of a selling line over the Item's price in its document's Price List:
+	Stock Settings' Update existing Price List Rate, which only works with Auto insert Item Price if missing
+	(`insert_item_price`). Read from the database, as the cached copy is unticked while the sync holds an
+	order's lock (`without_item_price_writes`).
+	"""
+	return all(frappe.db.get_single_value("Stock Settings", fieldname) for fieldname in ITEM_PRICE_WRITES)
+
+
+def get_price_update_warning() -> str:
+	"""
+	What Update existing Price List Rate does to a shop's prices, for the WooCommerce Server form and the Stock
+	Settings save
+	"""
+	return _(
+		"Stock Settings' Update existing Price List Rate is ticked. The invoices, deliveries and returns people"
+		" make from a shop's Sales Orders carry the shop's Price List, so each of their lines writes its rate"
+		" over the Item's price there: what the customer paid, after a sale or coupon, or with Update Price"
+		" List based on Price List Rate, the price at the time of the order. The price push then sends it to"
+		" the shop as the regular price. Untick it in Stock Settings, unless every price in the shop's Price"
+		" List should follow the last sale."
+	)
+
+
+def warn_of_price_updates(doc, method=None):
+	"""
+	Stock Settings validate: warn when Update existing Price List Rate starts taking effect while a shop's
+	prices are pushed from its Price List (see get_price_update_warning). ERPNext writes nothing with it
+	unless Auto insert Item Price if missing is ticked too, so ticking either one may start it.
+	"""
+	if not all(doc.get(fieldname) for fieldname in ITEM_PRICE_WRITES):
+		return
+	if not doc.is_new() and not any(doc.has_value_changed(fieldname) for fieldname in ITEM_PRICE_WRITES):
+		return
+	if not frappe.get_all("WooCommerce Server", filters={"enabled": 1, "enable_price_list_sync": 1}, limit=1):
+		return
+	frappe.msgprint(get_price_update_warning(), title=_("WooCommerce prices"), indicator="orange")
 
 
 def unescape_text(value):
@@ -91,3 +135,13 @@ def enqueue_after_commit_unless_queued(method: str, job_id: str, **kwargs):
 	the commit, so it reads what this transaction wrote.
 	"""
 	frappe.db.after_commit.add(lambda: enqueue_unless_queued(method, job_id, **kwargs))
+
+
+def get_notified_users() -> list[str]:
+	"""
+	The emails of the enabled System Managers, who are told of what waits for a person, Administrator among
+	them: on a site one person set up it is the only one. Frappe finds the users of a notification by their
+	email.
+	"""
+	users = ["Administrator", *get_users_with_role("System Manager")]
+	return frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="email")
