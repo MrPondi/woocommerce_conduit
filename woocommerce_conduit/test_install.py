@@ -58,7 +58,8 @@ class TestSettingsDefaults(IntegrationTestCase):
 				written = self.set_defaults(
 					{"wc_last_sync_date_orders": "2026-11-05 10:00:00", "ignore_email_domains": empty}
 				)
-				self.assertEqual(written, self.defaults("ignore_email_domains"))
+				# Nothing is written when no other field has a default
+				self.assertEqual(written or {}, self.defaults("ignore_email_domains"))
 
 	def test_nothing_is_written_when_every_field_is_stored(self):
 		stored = {df.fieldname: df.default or "" for df in frappe.get_meta(SETTINGS).fields}

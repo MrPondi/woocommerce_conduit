@@ -109,6 +109,8 @@ jobs:
         working-directory: /home/runner/frappe-bench
         run: |
           bench --site test_site set-config allow_tests true
+          # ERPNext's setup wizard: the tests that make records need a company, its Fiscal Year and an Address Template
+          bench --site test_site execute woocommerce_conduit.tests.live.site.setup_site
           bench --site test_site run-tests --app woocommerce_conduit
         env:
           TYPE: server
