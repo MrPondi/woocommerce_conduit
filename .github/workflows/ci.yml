@@ -87,6 +87,8 @@ jobs:
       - name: Setup
         run: |
           pip install frappe-bench
+          # The runner's MariaDB client asks for SSL, which the service container doesn't have
+          printf '[client-mariadb]\nskip-ssl\n' > ~/.my.cnf
           bench init --skip-redis-config-generation --skip-assets --python "$(which python)" --frappe-branch "$TEST_AGAINST_FRAPPE_VERSION" ~/frappe-bench
           mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
           mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
