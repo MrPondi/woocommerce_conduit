@@ -57,6 +57,8 @@ class TestCustomFields(IntegrationTestCase):
 			"woocommerce_payment_method": "Card",
 			"woocommerce_customer_note": "Leave it at the door",
 			"woocommerce_sync_issue": "Totals differ",
+			"woocommerce_sync_issue_checked_by": "Administrator",
+			"woocommerce_sync_issue_checked_on": "2026-11-04 11:00:00",
 			"woocommerce_last_sync_hash": "2026-11-04 10:00:00",
 		}
 		sales_order = frappe.new_doc("Sales Order")

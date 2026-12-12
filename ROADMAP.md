@@ -24,14 +24,6 @@ Every doctype of the app is for System Manager only. A Sales User doesn't get th
 
 Start at: the `permissions` of `woocommerce_order.json`, `woocommerce_product.json` and `woocommerce_server.json`.
 
-## Desk
-
-### A flag a person has dealt with
-
-`Sales Order.woocommerce_sync_issue` is read-only, so a flag stays once a person has checked it. A Customer-name flag raised by a typo in the order's name, where the buyer is the Customer's own person, is then invoiced as it is, and still reads as something to check. The workspace's count of flagged Sales Orders would count it for good. A way to mark a flag as dealt with, keeping who did it and when, would leave it out.
-
-Start at: `woocommerce_sync_issue` in `custom_fields.py`, `SalesOrderStatusMixin.flag_sync_issue`, `public/js/sales_order.js`.
-
 ## Testing and documentation
 
 ### Integration tests against a real WooCommerce

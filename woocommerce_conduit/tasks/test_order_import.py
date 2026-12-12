@@ -613,7 +613,7 @@ class TestImportingAnOrder(IntegrationTestCase):
 				stubs.make_invoice.assert_not_called()
 				stubs.make_payment_entry.assert_not_called()
 				# Flagged on the Sales Order, which a person looks at, and closed, so re-opened to invoice it
-				flag = sales_order.db_set.call_args.args[1]
+				flag = sales_order.db_set.call_args.args[0]["woocommerce_sync_issue"]
 				self.assertIn("without an invoice", flag)
 				self.assertIn("Re-open", flag)
 

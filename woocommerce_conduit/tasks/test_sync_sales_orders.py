@@ -35,11 +35,13 @@ from woocommerce_conduit.tasks.order_lines import (
 	woocommerce_charged_tax,
 )
 from woocommerce_conduit.tasks.order_status import (
+	SalesOrderStatusMixin,
 	enqueue_status_push_from_hook,
 	get_order_invoices,
 	get_order_payment_entries,
 	get_status_to_push,
 	get_statuses_to_sync,
+	mark_sync_issue_checked,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	SynchroniseSalesOrder,
@@ -101,6 +103,17 @@ def make_server(rows=None, push=True, **fields):
 
 def make_sync(**kwargs) -> SynchroniseSalesOrder:
 	return SynchroniseSalesOrder(**kwargs)
+
+
+def flagged_issue(sales_order: MagicMock) -> str:
+	"""
+	The issue the last db_set of a mocked Sales Order flagged, which clears the mark of a person who dealt
+	with the flag before
+	"""
+	(values,) = sales_order.db_set.call_args.args
+	assert values["woocommerce_sync_issue_checked_by"] is None
+	assert values["woocommerce_sync_issue_checked_on"] is None
+	return values["woocommerce_sync_issue"]
 
 
 def invoice_row(name="ACC-SINV-1", docstatus=1, **values):
@@ -846,7 +859,7 @@ class TestStatusActions(IntegrationTestCase):
 				sync.sales_order.cancel.assert_not_called()
 				sync.sales_order.update_status.assert_called_once_with("Closed")
 				sync.sales_order.db_set.assert_called_once()
-				self.assertEqual(sync.sales_order.db_set.call_args.args[0], "woocommerce_sync_issue")
+				self.assertTrue(flagged_issue(sync.sales_order))
 
 	def test_a_closed_order_stays_closed(self):
 		# ERPNext won't cancel a closed Sales Order
@@ -855,7 +868,7 @@ class TestStatusActions(IntegrationTestCase):
 
 		sync.sales_order.cancel.assert_not_called()
 		sync.sales_order.update_status.assert_not_called()
-		self.assertEqual(sync.sales_order.db_set.call_args.args[0], "woocommerce_sync_issue")
+		self.assertTrue(flagged_issue(sync.sales_order))
 
 
 class TestPushingStatus(IntegrationTestCase):
@@ -1055,6 +1068,93 @@ class TestDeletedOrders(IntegrationTestCase):
 		self.sync_deleted(sync, push=True).assert_called_once_with({ACTION_CANCEL})
 
 
+class TestCheckedSyncIssue(IntegrationTestCase):
+	"""A flag a person has marked as dealt with, until the sync flags something new"""
+
+	def setUp(self):
+		frappe.db.savepoint("test_checked_sync_issue")
+		self.addCleanup(frappe.db.rollback, save_point="test_checked_sync_issue")
+		self.name = "WC-TEST-FLAGGED-1"
+		frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"name": self.name,
+				"docstatus": 1,
+				"woocommerce_server": SERVER,
+				"woocommerce_id": "12",
+				"woocommerce_sync_issue": "Totals differ",
+			}
+		).db_insert()
+
+	def get_mark(self):
+		return frappe.db.get_value(
+			"Sales Order",
+			self.name,
+			["woocommerce_sync_issue_checked_by", "woocommerce_sync_issue_checked_on"],
+		)
+
+	def flag(self, message):
+		sync = SalesOrderStatusMixin()
+		sync.sales_order = frappe.get_doc("Sales Order", self.name)
+		sync.flag_sync_issue(message)
+
+	def test_a_person_marks_the_flag_as_dealt_with(self):
+		mark = mark_sync_issue_checked(self.name)
+
+		checked_by, checked_on = self.get_mark()
+		self.assertEqual(checked_by, "Administrator")
+		self.assertIsNotNone(checked_on)
+		self.assertEqual(mark["woocommerce_sync_issue_checked_by"], "Administrator")
+		# The flag stays, to read
+		self.assertEqual(
+			frappe.db.get_value("Sales Order", self.name, "woocommerce_sync_issue"), "Totals differ"
+		)
+		self.assertTrue(
+			frappe.db.exists(
+				"Comment",
+				{"reference_doctype": "Sales Order", "reference_name": self.name, "comment_type": "Info"},
+			)
+		)
+
+	def test_marking_it_again_keeps_who_marked_it_first(self):
+		frappe.db.set_value(
+			"Sales Order",
+			self.name,
+			{
+				"woocommerce_sync_issue_checked_by": "Guest",
+				"woocommerce_sync_issue_checked_on": "2026-11-01 10:00:00",
+			},
+		)
+		mark_sync_issue_checked(self.name)
+		self.assertEqual(self.get_mark(), ("Guest", datetime(2026, 11, 1, 10, 0, 0)))
+
+	def test_a_sales_order_without_a_flag_cant_be_marked(self):
+		frappe.db.set_value("Sales Order", self.name, "woocommerce_sync_issue", None)
+		with self.assertRaises(frappe.ValidationError):
+			mark_sync_issue_checked(self.name)
+		self.assertEqual(self.get_mark(), (None, None))
+
+	def test_marking_needs_write_permission(self):
+		with self.set_user("Guest"), self.assertRaises(frappe.PermissionError):
+			mark_sync_issue_checked(self.name)
+		self.assertEqual(self.get_mark(), (None, None))
+
+	def test_a_new_flag_clears_the_mark(self):
+		mark_sync_issue_checked(self.name)
+		self.flag("Customer bears another name")
+
+		self.assertEqual(self.get_mark(), (None, None))
+		self.assertEqual(
+			frappe.db.get_value("Sales Order", self.name, "woocommerce_sync_issue"),
+			"Totals differ; Customer bears another name",
+		)
+
+	def test_an_issue_flagged_already_keeps_the_mark(self):
+		mark_sync_issue_checked(self.name)
+		self.flag("Totals differ")
+		self.assertEqual(self.get_mark()[0], "Administrator")
+
+
 class TestComebacks(IntegrationTestCase):
 	"""Orders that are back in WooCommerce after their status cancelled or closed the Sales Order"""
 
@@ -1138,9 +1238,7 @@ class TestComebacks(IntegrationTestCase):
 
 		self.assertIs(sync.sales_order, self.cancelled)
 		self.log_error.assert_called_once()
-		fieldname, issue = self.cancelled.db_set.call_args.args
-		self.assertEqual(fieldname, "woocommerce_sync_issue")
-		self.assertIn("Item MUG is disabled", issue)
+		self.assertIn("Item MUG is disabled", flagged_issue(self.cancelled))
 		# Flagged without its status being pushed back
 		self.assertTrue(self.cancelled.flags.created_by_sync)
 		self.apply_status_actions.assert_not_called()
@@ -1151,8 +1249,7 @@ class TestComebacks(IntegrationTestCase):
 
 		sync.sales_order.update_status.assert_called_once_with("Draft")
 		self.assertEqual(
-			sync.sales_order.db_set.call_args.args,
-			("woocommerce_sync_issue", "Back in WooCommerce as processing, so it was reopened"),
+			flagged_issue(sync.sales_order), "Back in WooCommerce as processing, so it was reopened"
 		)
 		self.apply_status_actions.assert_called_once_with(SUBMIT, True)
 
@@ -1947,7 +2044,7 @@ class TestLines(IntegrationTestCase):
 			trans_items, _set_value = self.update(sync, [self.wanted(1, "MUG", 3, 9)])
 
 			self.assertIsNone(trans_items)
-			self.assertEqual(sync.sales_order.db_set.call_args.args[0], "woocommerce_sync_issue")
+			self.assertTrue(flagged_issue(sync.sales_order))
 
 	def test_rows_without_a_line_are_flagged(self):
 		# Made before the rows were linked to their line
@@ -1983,7 +2080,7 @@ class TestLines(IntegrationTestCase):
 		add_missing_prices.assert_called_once()
 		self.assertEqual(len(trans_items), 2)
 		self.assertEqual(get_price_issues.call_args.args[2], sync.sales_order.selling_price_list)
-		self.assertIn(note, sync.sales_order.db_set.call_args.args[1])
+		self.assertIn(note, flagged_issue(sync.sales_order))
 
 
 class TestMissingPrices(IntegrationTestCase):

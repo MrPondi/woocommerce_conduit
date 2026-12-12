@@ -56,7 +56,7 @@ class TestSyncIssuesCard(IntegrationTestCase):
 		self.assertFalse(card.dynamic_filters_json)
 		return int(get_result(card.as_dict(), card.filters_json))
 
-	def add_sales_order(self, docstatus: int, sync_issue: str | None):
+	def add_sales_order(self, docstatus: int, sync_issue: str | None, checked_on: str | None = None):
 		# Only the row is needed, so nothing is validated
 		frappe.get_doc(
 			{
@@ -64,10 +64,12 @@ class TestSyncIssuesCard(IntegrationTestCase):
 				"name": frappe.generate_hash(length=12),
 				"docstatus": docstatus,
 				"woocommerce_sync_issue": sync_issue,
+				"woocommerce_sync_issue_checked_by": "Administrator" if checked_on else None,
+				"woocommerce_sync_issue_checked_on": checked_on,
 			}
 		).db_insert()
 
-	def test_it_counts_the_flagged_sales_orders_that_are_not_cancelled(self):
+	def test_it_counts_the_flagged_sales_orders_that_are_not_cancelled_nor_dealt_with(self):
 		frappe.db.savepoint("sync_issues_card")
 		try:
 			before = self.count()
@@ -76,6 +78,8 @@ class TestSyncIssuesCard(IntegrationTestCase):
 			self.add_sales_order(2, "Totals differ from WooCommerce")
 			self.add_sales_order(1, None)
 			self.add_sales_order(1, "")
+			# A person marked it as dealt with (mark_sync_issue_checked)
+			self.add_sales_order(1, "Totals differ from WooCommerce", "2026-12-01 10:00:00")
 			self.assertEqual(self.count(), before + 2)
 		finally:
 			frappe.db.rollback(save_point="sync_issues_card")
