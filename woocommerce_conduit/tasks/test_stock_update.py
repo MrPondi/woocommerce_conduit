@@ -141,10 +141,8 @@ class TestStockPush(IntegrationTestCase):
 			patch.object(
 				stock_update, "push_to_products", return_value=result or PushResult(written=1)
 			) as push_to_products,
-			patch.object(stock_update, "record_sync_time") as record_sync_time,
 		):
 			returned = update_stock_levels_on_woocommerce_site("MUG-1")
-		self.record_sync_time = record_sync_time
 		return returned, push_to_products
 
 	@staticmethod
@@ -176,7 +174,6 @@ class TestStockPush(IntegrationTestCase):
 			{"12": {"manage_stock": 1, "stock_quantity": 7}},
 			"WooCommerce Error: Stock Sync",
 		)
-		self.record_sync_time.assert_called_once_with("one.example.com")
 
 	def test_the_stock_goes_in_the_sales_uom_when_the_server_syncs_in_it(self):
 		unit = _dict(uom="Box", stock_uom="Nos", factor=4)
@@ -190,11 +187,6 @@ class TestStockPush(IntegrationTestCase):
 			self.pushed_values(push_to_products), {"12": {"manage_stock": 1, "stock_quantity": 1}}
 		)
 
-	def test_the_sync_time_is_only_noted_when_something_was_written(self):
-		self.push(self.make_item(), make_server(), result=PushResult(written=0))
-
-		self.record_sync_time.assert_not_called()
-
 	def test_a_product_that_failed_is_said(self):
 		# push_to_products logged why
 		with self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"):
@@ -205,7 +197,6 @@ class TestStockPush(IntegrationTestCase):
 
 		self.assertFalse(returned)
 		push_to_products.assert_not_called()
-		self.record_sync_time.assert_not_called()
 
 	def test_a_connection_left_out_of_the_sync_is_skipped(self):
 		item = self.make_item(
@@ -363,7 +354,7 @@ class TestDailyStockPush(IntegrationTestCase):
 
 		self.assertEqual([len(call.kwargs["item_codes"]) for call in enqueue.call_args_list], [100, 100, 50])
 
-	def push(self, items: dict, servers: dict, written=1):
+	def push(self, items: dict, servers: dict):
 		"""
 		Run a job of the daily push for these Items, and return the calls of push_to_products
 		"""
@@ -381,13 +372,12 @@ class TestDailyStockPush(IntegrationTestCase):
 			patch("frappe.get_hooks", return_value=[]),
 			patch.object(stock_update, "get_warehouses_with_descendants", return_value={"Stores"}),
 			patch.object(
-				stock_update, "push_to_products", return_value=PushResult(written=written)
+				stock_update, "push_to_products", return_value=PushResult(written=1)
 			) as push_to_products,
-			patch.object(stock_update, "record_sync_time") as record_sync_time,
 			patch.object(frappe, "log_error") as log_error,
 		):
 			update_stock_levels_of_items([*items, "GONE-1"])
-		self.record_sync_time, self.log_error = record_sync_time, log_error
+		self.log_error = log_error
 		return push_to_products.call_args_list
 
 	def test_a_job_pushes_the_stock_of_its_items_to_each_server_in_batches(self):
@@ -411,10 +401,6 @@ class TestDailyStockPush(IntegrationTestCase):
 				("two.example.com", {"7": values}, "WooCommerce Error: Stock Sync"),
 			],
 		)
-		self.assertEqual(
-			[call.args[0] for call in self.record_sync_time.call_args_list],
-			["one.example.com", "two.example.com"],
-		)
 		# The Item that was deleted since the job was made
 		self.log_error.assert_called_once()
 		self.assertIn("GONE-1", self.log_error.call_args.args[1])
@@ -423,8 +409,3 @@ class TestDailyStockPush(IntegrationTestCase):
 		servers = {"one.example.com": make_server(enable_stock_level_synchronisation=0)}
 
 		self.assertEqual(self.push({"MUG-1": TestStockPush.make_item()}, servers), [])
-
-	def test_the_sync_time_is_only_noted_when_something_was_written(self):
-		self.push({"MUG-1": TestStockPush.make_item()}, {"one.example.com": make_server()}, written=0)
-
-		self.record_sync_time.assert_not_called()

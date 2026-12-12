@@ -166,26 +166,6 @@ class TestPaging(IntegrationTestCase):
 
 
 class TestVariations(IntegrationTestCase):
-	def test_variations_are_asked_of_their_parents_server_only(self):
-		parent = {
-			"id": 7,
-			"type": "variable",
-			"woocommerce_server": "one.example.com",
-			"woocommerce_name": "Mug",
-		}
-		settings = _dict(fetch_variations=1, max_variations=50, variation_batch_size=20)
-		with (
-			patch.object(frappe, "get_cached_doc", return_value=settings),
-			patch.object(WooCommerceProduct, "get_list_of_records", side_effect=[[parent], []]) as get_list,
-		):
-			WooCommerceProduct.get_list({"filters": [["WooCommerce Product", "status", "=", "publish"]]})
-
-		args = get_list.call_args_list[1].args[0]
-		self.assertEqual(args["servers"], ["one.example.com"])
-		self.assertEqual(args["endpoint"], "products/7/variations")
-		self.assertNotIn("filters", args)
-		self.assertEqual((args["page_length"], args["per_page"]), (50, 20))
-
 	def test_a_variation_has_its_image(self):
 		record = WooCommerceProduct.pre_init_document(
 			{"id": 9, "parent_id": 7, "image": {"src": "https://one.example.com/red.jpg"}, **DATES},

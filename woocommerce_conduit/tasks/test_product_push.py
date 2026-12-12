@@ -93,7 +93,7 @@ class Shop:
 
 
 class TestPushToProducts(IntegrationTestCase):
-	def push(self, shop: Shop, values: dict, parents=None, on_their_own=(), delay=0) -> int:
+	def push(self, shop: Shop, values: dict, parents=None, on_their_own=()) -> int:
 		"""
 		Push the values to the shop's products. ERPNext knows the variations in `parents` by their parent,
 		and the products in `on_their_own` are the ones that load_wc_product finds.
@@ -114,7 +114,7 @@ class TestPushToProducts(IntegrationTestCase):
 			patch.object(product_push, "load_wc_product", side_effect=load_wc_product) as load,
 			patch.object(frappe, "log_error") as log_error,
 		):
-			self.result = push_to_products(SERVER, values, ERROR_TITLE, delay_per_product=delay)
+			self.result = push_to_products(SERVER, values, ERROR_TITLE)
 		self.load_wc_product, self.log_error = load, log_error
 		return self.result.written
 
@@ -292,14 +292,3 @@ class TestPushToProducts(IntegrationTestCase):
 		# Read on its own, a variation gets the same keys
 		_shop, _products, load_wc_product = self.load(["*"], meta_keys=["_gtin"])
 		load_wc_product.assert_called_once_with("one.example.com~71", meta_keys=["_gtin"])
-
-	def test_the_delay_is_for_each_product_written(self):
-		shop = Shop([product(12), product(13), product(14)], refused={14})
-
-		with (
-			patch.object(frappe, "in_test", False),
-			patch.object(product_push.time, "sleep") as sleep,
-		):
-			self.push(shop, {"12": stock(1), "13": stock(2), "14": stock(3)}, delay=0.5)
-
-		sleep.assert_called_once_with(1.0)

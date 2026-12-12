@@ -4,42 +4,11 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
-  "fetch_variations",
-  "variation_batch_size",
-  "max_variations",
   "wc_last_sync_date_orders",
-  "minimum_creation_date",
   "duplicate_customers_section",
   "ignore_email_domains"
  ],
  "fields": [
-  {
-   "default": "0",
-   "fieldname": "fetch_variations",
-   "fieldtype": "Check",
-   "label": "Fetch Variations"
-  },
-  {
-   "default": "20",
-   "depends_on": "eval: doc.fetch_variations",
-   "fieldname": "variation_batch_size",
-   "fieldtype": "Int",
-   "label": "Variation Batch Size"
-  },
-  {
-   "default": "100",
-   "depends_on": "eval: doc.fetch_variations",
-   "fieldname": "max_variations",
-   "fieldtype": "Int",
-   "label": "Max Variations"
-  },
-  {
-   "fieldname": "minimum_creation_date",
-   "fieldtype": "Datetime",
-   "in_list_view": 1,
-   "label": "Minimum Order Creation Date",
-   "reqd": 1
-  },
   {
    "fieldname": "wc_last_sync_date_orders",
    "fieldtype": "Datetime",
@@ -62,7 +31,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-04 14:31:00.000000",
+ "modified": "2026-12-12 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "WooCommerce",
  "name": "WooCommerce Settings",

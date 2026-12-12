@@ -4,14 +4,3 @@
 
 [post_model_sync]
 # Patches added in this section will be executed after doctypes are migrated
-woocommerce_conduit.patches.v1.remove_sales_order_link_fields
-woocommerce_conduit.patches.v1.unescape_woocommerce_names
-woocommerce_conduit.patches.v1.set_item_default_warehouses
-woocommerce_conduit.patches.v1.mark_custom_fields_system_generated
-woocommerce_conduit.patches.v1.tick_order_status_actions
-woocommerce_conduit.patches.v1.set_ignore_email_domains
-woocommerce_conduit.patches.v1.move_payment_method_map
-woocommerce_conduit.patches.v1.untick_submit_on_completed
-woocommerce_conduit.patches.v1.encrypt_webhook_secrets
-woocommerce_conduit.patches.v1.add_phone_country_codes
-woocommerce_conduit.patches.v1.move_customer_shops_to_rows
