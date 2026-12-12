@@ -4,14 +4,6 @@ What is still to be built in woocommerce_conduit, by area. Each entry says why i
 
 woocommerce_fusion ([dvdl16/woocommerce_fusion](https://github.com/dvdl16/woocommerce_fusion)) has a working version of several of these. Port the idea, not the code, as the sync classes differ.
 
-## Orders and accounting
-
-### Price writes from documents made by hand
-
-The sync's own documents write no Item Prices (`without_item_price_writes`), but the invoices, deliveries and returns people make from a synced Sales Order follow Stock Settings, and carry the shop's Price List. With "Update existing Price List Rate" ticked (it isn't here), each of their lines writes what the customer paid over the Item's price in that list, after a sale or coupon too, and the daily push sends it to the shop as the regular price. "Auto insert Item Price if missing" only gives an Item without a price one, which the order sync now takes from the shop first. The server form could warn while Update existing Price List Rate is ticked and the server pushes prices, or a Stock Settings hook when someone ticks it.
-
-Start at: `WooCommerceServer.onload`, `woocommerce_server.js` (`refresh`), ERPNext's `insert_item_price`.
-
 ## Items
 
 ### Update Item from WooCommerce shows what changes

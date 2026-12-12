@@ -82,6 +82,17 @@ class TestWooCommerceServer(IntegrationTestCase):
 		self.assertEqual(normalise_server_url("http://shop.example.com/shop/"), "http://shop.example.com")
 		self.assertIsNone(normalise_server_url(""))
 
+	def test_onload_warns_while_erpnext_updates_prices(self):
+		server = new_server()
+		for ticked in (True, False):
+			with patch.object(woocommerce_server, "item_price_updates_ticked", return_value=ticked):
+				server.onload()
+			warning = server.get_onload().price_update_warning
+			if ticked:
+				self.assertIn("Update existing Price List Rate", warning)
+			else:
+				self.assertFalse(warning)
+
 	def test_api_of_an_unsaved_server_uses_the_typed_values(self):
 		with patch(
 			"woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server.WooCommerceAPI"

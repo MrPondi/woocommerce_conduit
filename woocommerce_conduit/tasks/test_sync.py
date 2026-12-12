@@ -6,11 +6,14 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from rq.job import JobStatus
 
+from woocommerce_conduit import hooks
 from woocommerce_conduit.tasks import sync
 from woocommerce_conduit.tasks.sync import (
 	ITEM_PRICE_WRITES,
 	enqueue_after_commit_unless_queued,
 	enqueue_unless_queued,
+	item_price_updates_ticked,
+	warn_of_price_updates,
 	without_item_price_writes,
 )
 
@@ -88,6 +91,103 @@ class TestItemPriceWrites(IntegrationTestCase):
 
 			get_item_details.insert_item_price(line)
 			get_prices.assert_called_once()
+
+
+class TestPriceUpdateWarning(IntegrationTestCase):
+	def read_settings(self, **values):
+		"""
+		item_price_updates_ticked with the Stock Settings in the database as given, the rest unticked
+		"""
+		with patch.object(
+			frappe.db, "get_single_value", side_effect=lambda doctype, fieldname: values.get(fieldname, 0)
+		):
+			return item_price_updates_ticked()
+
+	def test_updates_need_both_settings(self):
+		self.assertTrue(
+			self.read_settings(auto_insert_price_list_rate_if_missing=1, update_existing_price_list_rate=1)
+		)
+		self.assertFalse(self.read_settings(update_existing_price_list_rate=1))
+		self.assertFalse(self.read_settings(auto_insert_price_list_rate_if_missing=1))
+
+	def test_erpnext_updates_nothing_without_auto_insert(self):
+		# Update existing Price List Rate alone writes nothing, as item_price_updates_ticked assumes
+		settings = tick_item_price_writes(self)
+		settings.auto_insert_price_list_rate_if_missing = 0
+		line = _dict(price_list="Shop", rate=80, currency="PLN", item_code="MUG", stock_uom="Nos")
+		with patch.object(get_item_details, "get_item_prices_to_auto_update") as get_prices:
+			get_item_details.insert_item_price(line)
+		get_prices.assert_not_called()
+
+	def test_read_from_the_database_while_the_sync_unticks_them(self):
+		with (
+			patch.object(frappe.db, "get_single_value", return_value=1),
+			without_item_price_writes(),
+		):
+			self.assertTrue(item_price_updates_ticked())
+
+	def save_settings(self, before: dict, after: dict, servers=("shop.example.com",)):
+		"""
+		Run the Stock Settings hook on a save that changes these values, the shops that push prices given, and
+		return what it said. Nothing is saved.
+		"""
+		doc = frappe.get_doc("Stock Settings")
+		doc.update(before)
+		doc._doc_before_save = frappe.copy_doc(doc)
+		doc.update(after)
+		get_all = frappe.get_all
+		with (
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=lambda doctype, *args, **kwargs: (
+					[_dict(name=name) for name in servers]
+					if doctype == "WooCommerce Server"
+					else get_all(doctype, *args, **kwargs)
+				),
+			) as get_servers,
+			patch.object(frappe, "msgprint") as msgprint,
+		):
+			warn_of_price_updates(doc)
+		self.get_servers = get_servers
+		return msgprint
+
+	def test_ticking_update_warns(self):
+		msgprint = self.save_settings(
+			{"auto_insert_price_list_rate_if_missing": 1, "update_existing_price_list_rate": 0},
+			{"update_existing_price_list_rate": 1},
+		)
+		msgprint.assert_called_once()
+		self.assertEqual(
+			self.get_servers.call_args.kwargs["filters"], {"enabled": 1, "enable_price_list_sync": 1}
+		)
+
+	def test_ticking_auto_insert_under_update_warns(self):
+		# ERPNext's form hides Update existing under Auto insert, so ticking Auto insert brings it back
+		msgprint = self.save_settings(
+			{"auto_insert_price_list_rate_if_missing": 0, "update_existing_price_list_rate": 1},
+			{"auto_insert_price_list_rate_if_missing": 1},
+		)
+		msgprint.assert_called_once()
+
+	def test_no_warning_when_unchanged_unticked_or_no_shop_pushes_prices(self):
+		ticked = {"auto_insert_price_list_rate_if_missing": 1, "update_existing_price_list_rate": 1}
+		# Another setting saved: warned when they were ticked
+		self.save_settings(ticked, {"allow_negative_stock": 1}).assert_not_called()
+		# Unticked
+		self.save_settings(ticked, {"update_existing_price_list_rate": 0}).assert_not_called()
+		# No enabled shop pushes prices
+		self.save_settings(
+			{**ticked, "update_existing_price_list_rate": 0},
+			{"update_existing_price_list_rate": 1},
+			servers=(),
+		).assert_not_called()
+
+	def test_hook_is_registered(self):
+		self.assertEqual(
+			hooks.doc_events["Stock Settings"]["validate"],
+			"woocommerce_conduit.tasks.sync.warn_of_price_updates",
+		)
 
 
 class TestEnqueueUnlessQueued(IntegrationTestCase):

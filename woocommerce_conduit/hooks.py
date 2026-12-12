@@ -60,6 +60,10 @@ doc_events = {
 		# A deleted sale price ends the sale in the shop
 		"on_trash": "woocommerce_conduit.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook",
 	},
+	# A warning when ERPNext starts writing the rates of the shop's orders over the shop's prices
+	"Stock Settings": {
+		"validate": "woocommerce_conduit.tasks.sync.warn_of_price_updates",
+	},
 	# Every stock movement and its reversal, whichever document makes it
 	"Stock Ledger Entry": {
 		"on_submit": "woocommerce_conduit.tasks.stock_update.update_stock_levels_from_ledger",
