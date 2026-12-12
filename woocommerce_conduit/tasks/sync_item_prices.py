@@ -1,5 +1,5 @@
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, time
 
 import frappe
 from erpnext.stock.get_item_details import get_item_prices_for_stock_uom, get_price_list_rate_for
@@ -22,13 +22,17 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_serv
 ITEMS_PER_JOB = 100
 
 
-def _format_sale_date(date_value) -> str | None:
+def _format_sale_date(date_value, end_of_day: bool = False) -> str | None:
 	"""
 	Convert an ERPNext Date value (string or date object) to the ISO 8601 datetime string the
-	WooCommerce REST API expects, or None to clear the field.
+	WooCommerce REST API expects, or None to clear the field. The REST API stores the moment as sent, and
+	WooCommerce ends a sale at its end date, so a sale's last day (`end_of_day`, ERPNext's Valid Upto, which
+	includes that day) is sent as its last second, as wp-admin saves it.
 	"""
 	if not date_value or not (value := get_datetime(date_value)):
 		return None
+	if end_of_day:
+		value = datetime.combine(value.date(), time(23, 59, 59))
 	return value.strftime("%Y-%m-%dT%H:%M:%S")
 
 
@@ -337,7 +341,7 @@ class SynchroniseItemPrice:
 			values.update(
 				sale_price=self.get_sale_rate(item_price.item_code, sale) if sale else 0,
 				date_on_sale_from=_format_sale_date(sale.valid_from) if sale else None,
-				date_on_sale_to=_format_sale_date(sale.valid_upto) if sale else None,
+				date_on_sale_to=_format_sale_date(sale.valid_upto, end_of_day=True) if sale else None,
 			)
 		return values
 

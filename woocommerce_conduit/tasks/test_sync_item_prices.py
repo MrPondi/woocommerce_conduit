@@ -116,7 +116,23 @@ class TestPricePush(IntegrationTestCase):
 			12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"
 		)
 
-		self.assertEqual(updates, [{"id": 12, "date_on_sale_to": "2026-11-30T00:00:00"}])
+		# The sale runs through its Valid Upto day, as WooCommerce ends it at the moment sent
+		self.assertEqual(updates, [{"id": 12, "date_on_sale_to": "2026-11-30T23:59:59"}])
+
+	def test_a_sale_ending_as_wp_admin_saved_it_is_not_written(self):
+		product = make_product(
+			regular_price="12.00",
+			sale_price="9.00",
+			date_on_sale_from="2026-11-02T00:00:00",
+			date_on_sale_to="2026-11-30T23:59:59",
+		)
+		sale = _dict(price_list_rate=9.0, valid_from="2026-11-02", valid_upto="2026-11-30")
+
+		updates, _record_sync_time = self.push(
+			12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"
+		)
+
+		self.assertEqual(updates, [])
 
 	def test_a_withdrawn_sale_is_cleared(self):
 		product = make_product(regular_price="12.00", sale_price="9.00")
