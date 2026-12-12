@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import frappe
 from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _, _dict
-from frappe.utils import flt, now
+from frappe.utils import flt
 from frappe.utils.background_jobs import get_job_status
 from frappe.utils.user import get_users_with_role
 from rq.job import JobStatus
@@ -92,14 +92,6 @@ def unescape_text(value):
 	if not isinstance(value, str) or "&" not in value:
 		return value
 	return HTML_ENTITY.sub(lambda match: html.unescape(match[0]), value)
-
-
-def record_sync_time(server_name: str):
-	"""
-	Note on the WooCommerce Server when prices or stock were last pushed to it. Written with db.set_value, so
-	the server doesn't get a new modified timestamp (and a version) for every push.
-	"""
-	frappe.db.set_value("WooCommerce Server", server_name, "last_sync_time", now(), update_modified=False)
 
 
 def get_sales_units(item_codes) -> dict[str, _dict]:

@@ -45,10 +45,7 @@ doc_events = {
 		"after_rename": "woocommerce_conduit.tasks.customer_duplicates.record_merge",
 	},
 	"Sales Order": {
-		"on_submit": [
-			"woocommerce_conduit.tasks.sync_sales_orders.run_sales_order_sync_from_hook",
-			"woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
-		],
+		"on_submit": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 		"on_cancel": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 		"on_change": "woocommerce_conduit.tasks.order_status.enqueue_status_push_from_hook",
 	},

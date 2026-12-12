@@ -193,69 +193,16 @@ class WooCommerceProduct(WooCommerceDocument):
 	@staticmethod  # nosemgrep: overusing-args
 	def get_list(args) -> list[dict]:
 		"""
-		The products of all enabled servers (list and report views), followed by the variations of the
-		variable ones when WooCommerce Settings asks for them
+		The products of all enabled servers (list and report views)
 		"""
-		products = WooCommerceProduct.get_list_of_records(args)
-		settings = frappe.get_cached_doc("WooCommerce Settings")
-		if not products or not settings.fetch_variations:
-			return products
-
-		max_variations = frappe.utils.cint(settings.max_variations) or 100
-		variations = []
-		for product in products:
-			if product.get("type") != "variable":
-				continue
-
-			variation_args = {
-				"doctype": args.get("doctype"),
-				"fields": args.get("fields"),
-				# The parent's own server: another shop's product with the same id is another product
-				"servers": [product["woocommerce_server"]],
-				"endpoint": f"products/{product['id']}/variations",
-				"metadata": {"parent_woocommerce_name": product.get("woocommerce_name")},
-				# The attributes build the variation name; a variation has one image, not a list
-				"extra_wc_fields": ["attributes", "image"],
-				"page_length": max_variations,
-				"per_page": frappe.utils.cint(settings.variation_batch_size) or 20,
-			}
-
-			try:
-				variations.extend(WooCommerceProduct.get_list_of_records(variation_args))
-			except Exception as e:
-				frappe.log_error(
-					"WooCommerce Variation Error",
-					f"Error fetching variations for product {product['id']}: {e!s}",
-				)
-
-		return products + variations
+		return WooCommerceProduct.get_list_of_records(args)
 
 	@classmethod
 	def during_get_list_of_records(cls, record: dict, args):
-		# In the case of variations
+		# The variations endpoint (products/{parent}/variations) doesn't send the type, so set it here
 		if record.get("parent_id"):
-			# Woocommerce product variantions endpoint results doesn't return the type, so set it manually
 			record["type"] = "variation"
-
-			if variation_name := cls.get_variation_name(record, args):
-				# Override the woocommerce_name field
-				record["woocommerce_name"] = variation_name
-
 		return record
-
-	@staticmethod
-	def get_variation_name(product: dict, args):
-		# If this is a variation, we expect the variation's parent name in the metadata, then we can
-		# build an item name in the format of {parent_name}, {attribute 1}, {attribute n}
-		if (
-			(product["type"] == "variation")
-			and (metadata := args.get("metadata"))
-			and (attributes := product.get("attributes"))
-			and (parent_wc_name := metadata.get("parent_woocommerce_name"))
-		):
-			attr_values = [attr["option"] for attr in json.loads(attributes)]
-			return parent_wc_name + " - " + ", ".join(attr_values)
-		return None
 
 	# Frappe passes the arguments by name, as args (frappe.call), so the name stays
 	@staticmethod  # nosemgrep: overusing-args

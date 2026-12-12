@@ -1,4 +1,3 @@
-import time
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -29,9 +28,7 @@ class PushResult:
 		self.failed += other.failed
 
 
-def push_to_products(
-	server: str, values: dict[str, dict], error_title: str, delay_per_product: float = 0
-) -> PushResult:
+def push_to_products(server: str, values: dict[str, dict], error_title: str) -> PushResult:
 	"""
 	Write values to the WooCommerce Products of one server, as every price and stock push does, one Item's
 	or a hundred's. The products are read 100 a request with only the fields a push writes (load_products),
@@ -42,7 +39,6 @@ def push_to_products(
 	Args:
 		values: the values to push to each product, by its id as Item WooCommerce Server has it
 		error_title: the title of the Error Logs
-		delay_per_product: seconds to wait for each product written, so a full push doesn't flood the shop
 	"""
 	result = PushResult()
 	products = load_products(server, list(values), error_title)
@@ -59,10 +55,7 @@ def push_to_products(
 
 	for endpoint, endpoint_updates in updates.items():
 		for chunk in create_batch(endpoint_updates, WC_BATCH_LIMIT):
-			sent = send_updates(server, endpoint, list(chunk), error_title)
-			result.add(sent)
-			if delay_per_product > 0 and sent.written and not frappe.in_test:
-				time.sleep(delay_per_product * sent.written)
+			result.add(send_updates(server, endpoint, list(chunk), error_title))
 	return result
 
 

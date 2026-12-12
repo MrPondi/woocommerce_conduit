@@ -11,7 +11,6 @@
   "api_consumer_secret",
   "server_defaults_section",
   "creation_user",
-  "last_sync_time",
   "log_all_requests",
   "endpoint_section",
   "secret",
@@ -55,7 +54,6 @@
   "import_products",
   "name_by",
   "column_break_clla",
-  "check_order_items",
   "enable_image_sync",
   "sync_in_sales_uom",
   "section_break_msbs",
@@ -69,7 +67,6 @@
   "sales_price_list",
   "section_break_mdvy",
   "sync_prices_for_disabled_items",
-  "price_list_delay_per_item",
   "stock_tab",
   "enable_stock_level_synchronisation",
   "warehouses",
@@ -118,14 +115,6 @@
    "reqd": 1
   },
   {
-   "description": "When prices or stock were last pushed to this shop",
-   "fieldname": "last_sync_time",
-   "fieldtype": "Datetime",
-   "in_list_view": 1,
-   "label": "Last Sync Time",
-   "read_only": 1
-  },
-  {
    "default": "0",
    "description": "Keep every request to this shop as an Integration Request, not only the failed ones. Meant for debugging, as the log grows quickly.",
    "fieldname": "log_all_requests",
@@ -157,13 +146,6 @@
    "fieldname": "import_products",
    "fieldtype": "Button",
    "label": "Import Products"
-  },
-  {
-   "depends_on": "eval: !doc.__islocal",
-   "description": "List the products of the latest orders that have no Item yet, to link or create them before the order sync is unpaused",
-   "fieldname": "check_order_items",
-   "fieldtype": "Button",
-   "label": "Check Order Items"
   },
   {
    "fieldname": "item_field_map",
@@ -451,14 +433,6 @@
    "label": "Sync Prices for Disabled Items"
   },
   {
-   "default": "0",
-   "depends_on": "eval: doc.enable_price_list_sync",
-   "description": "Seconds to wait for each product whose price was written, so a full sync doesn't flood the shop",
-   "fieldname": "price_list_delay_per_item",
-   "fieldtype": "Float",
-   "label": "Delay per Item (seconds)"
-  },
-  {
    "fieldname": "stock_tab",
    "fieldtype": "Tab Break",
    "label": "Stock"
@@ -540,7 +514,7 @@
    "link_fieldname": "woocommerce_server"
   }
  ],
- "modified": "2026-11-06 15:00:00.000000",
+ "modified": "2026-12-12 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "WooCommerce",
  "name": "WooCommerce Server",

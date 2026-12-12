@@ -17,7 +17,6 @@ from woocommerce_conduit.tasks.sync import (
 	enqueue_after_commit_unless_queued,
 	get_notified_users,
 	get_sales_units,
-	record_sync_time,
 )
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -390,16 +389,7 @@ class SynchroniseItemPrice:
 		if not self.wc_server:
 			return
 		values = {row.woocommerce_id: self.get_price_values(row) for row in self.item_price_list}
-		pushed = push_to_products(
-			self.wc_server.name,
-			values,
-			"WooCommerce Error: Price List Sync",
-			# Spaces out the writes of a full sweep, so the shop isn't flooded
-			delay_per_product=frappe.utils.flt(self.wc_server.price_list_delay_per_item),
-		)
-		if pushed.written:
-			record_sync_time(self.wc_server.name)
-		self.result.add(pushed)
+		self.result.add(push_to_products(self.wc_server.name, values, "WooCommerce Error: Price List Sync"))
 
 	def get_price_values(self, item_price) -> dict:
 		"""

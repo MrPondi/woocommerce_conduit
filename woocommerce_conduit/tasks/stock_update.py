@@ -7,7 +7,7 @@ from frappe import _
 from frappe.utils import create_batch, escape_html, flt
 
 from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
-from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units, record_sync_time
+from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
 )
@@ -224,10 +224,7 @@ def push_stock(pushes: dict[str, dict[str, dict]]) -> PushResult:
 	"""
 	result = PushResult()
 	for server, values in pushes.items():
-		pushed = push_to_products(server, values, STOCK_ERROR_TITLE)
-		if pushed.written:
-			record_sync_time(server)
-		result.add(pushed)
+		result.add(push_to_products(server, values, STOCK_ERROR_TITLE))
 	return result
 
 

@@ -39,11 +39,10 @@ class TestSettingsDefaults(IntegrationTestCase):
 		written = self.set_defaults({})
 
 		self.assertEqual(written, self.defaults())
-		# Those the product list and the Duplicate Customers report read
-		self.assertEqual((written["variation_batch_size"], written["max_variations"]), ("20", "100"))
+		# The one the Duplicate Customers report reads
 		self.assertIn("gmail.com", written["ignore_email_domains"])
 		# A field without a default isn't stored
-		self.assertNotIn("minimum_creation_date", written)
+		self.assertNotIn("wc_last_sync_date_orders", written)
 
 	def test_a_stored_cursor_is_left_alone_and_the_other_fields_get_their_defaults(self):
 		# The hourly order sync stored it before anyone saved the Settings
@@ -59,7 +58,8 @@ class TestSettingsDefaults(IntegrationTestCase):
 				written = self.set_defaults(
 					{"wc_last_sync_date_orders": "2026-11-05 10:00:00", "ignore_email_domains": empty}
 				)
-				self.assertEqual(written, self.defaults("ignore_email_domains"))
+				# Nothing is written when no other field has a default
+				self.assertEqual(written or {}, self.defaults("ignore_email_domains"))
 
 	def test_nothing_is_written_when_every_field_is_stored(self):
 		stored = {df.fieldname: df.default or "" for df in frappe.get_meta(SETTINGS).fields}

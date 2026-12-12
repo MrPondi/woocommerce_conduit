@@ -78,41 +78,23 @@ class SyncedOrder(SalesOrder):
 		items: DF.Table[SyncedOrderItem]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
-def enqueue_sales_order_sync(
-	woocommerce_order_name: str | None = None, sales_order_name: str | None = None
-) -> None:
+def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	"""
 	Sync an order in the background. The job gets names and loads the documents itself. A job that is
 	still waiting in the queue will pick up everything that changed, so a second one is dropped.
 	"""
 	# Picked up again when the sync is unpaused
-	if woocommerce_order_name and is_order_sync_paused(
-		get_domain_and_id_from_woocommerce_record_name(woocommerce_order_name)[0]
-	):
+	if is_order_sync_paused(get_domain_and_id_from_woocommerce_record_name(woocommerce_order_name)[0]):
 		return
 	frappe.enqueue(
 		run_sales_order_sync,
 		queue="long",
 		timeout=300,
-		job_id=f"woocommerce_order_sync::{woocommerce_order_name or sales_order_name}",
+		job_id=f"woocommerce_order_sync::{woocommerce_order_name}",
 		deduplicate=True,
 		enqueue_after_commit=True,
 		woocommerce_order_name=woocommerce_order_name,
-		sales_order_name=sales_order_name,
 	)
-
-
-def run_sales_order_sync_from_hook(doc, method):
-	"""
-	Intended to be triggered by a Document Controller hook from Sales Order
-	"""
-	if not doc.flags.get("created_by_sync", None) and doc.woocommerce_server and doc.woocommerce_id:
-		frappe.msgprint(
-			_("Background sync to WooCommerce triggered for {0} {1}").format(frappe.bold(doc.name), method),
-			indicator="blue",
-			alert=True,
-		)
-		enqueue_sales_order_sync(sales_order_name=doc.name)
 
 
 def sync_woocommerce_orders_modified_since(date_time_from=None):
@@ -165,53 +147,14 @@ def sync_woocommerce_order(woocommerce_order_name: str):
 	return run_sales_order_sync(woocommerce_order_name=woocommerce_order_name)
 
 
-def run_sales_order_sync(
-	sales_order_name: str | None = None,
-	sales_order: SyncedOrder | None = None,
-	woocommerce_order_name: str | None = None,
-	woocommerce_order: WooCommerceOrder | None = None,
-	enqueue=False,
-) -> tuple[SyncedOrder | None, WooCommerceOrder | None]:
+def run_sales_order_sync(woocommerce_order_name: str) -> tuple[SyncedOrder | None, WooCommerceOrder | None]:
 	"""
-	Synchronize an ERPNext Sales Order with its corresponding WooCommerce Order.
-
-	It can be initiated from either the ERPNext side (a Sales Order) or the WooCommerce side (a
-	WooCommerce Order). Either is given by name, or as a document of which only the name is used: the
-	sync loads current copies of both itself.
-
-	Parameters:
-	    sales_order_name: ERPNext Sales Order name to synchronize
-	    sales_order: ERPNext Sales Order document to synchronize
-	    woocommerce_order_name: Name of WooCommerce Order to synchronize
-	    woocommerce_order: WooCommerce Order document to synchronize
-	    enqueue: Whether to process synchronization in background
+	Synchronize a WooCommerce Order with its ERPNext Sales Order. The sync loads current copies of both itself.
 
 	Returns:
-	    tuple: (ERPNext Sales Order, WooCommerce Order) after synchronization, (None, None) when enqueued
-
-	Raises:
-	    ValueError: If no valid input parameters are provided
-	    ValidationError: If the Sales Order is not linked to a WooCommerce Order
+	    tuple: (ERPNext Sales Order, WooCommerce Order) after synchronization
 	"""
-	woocommerce_order_name = woocommerce_order_name or (woocommerce_order.name if woocommerce_order else None)
-	sales_order_name = sales_order_name or (sales_order.name if sales_order else None)
-
-	if not (woocommerce_order_name or sales_order_name):
-		raise ValueError(
-			"At least one of sales_order_name, sales_order, woocommerce_order_name, woocommerce_order is required"
-		)
-
-	if enqueue:
-		enqueue_sales_order_sync(
-			woocommerce_order_name=woocommerce_order_name,
-			sales_order_name=None if woocommerce_order_name else sales_order_name,
-		)
-		return None, None
-
-	sync = SynchroniseSalesOrder(
-		sales_order_name=None if woocommerce_order_name else sales_order_name,
-		woocommerce_order_name=woocommerce_order_name,
-	)
+	sync = SynchroniseSalesOrder(woocommerce_order_name=woocommerce_order_name)
 	sync.run()
 	return sync.sales_order, sync.woocommerce_order
 
@@ -284,7 +227,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	def run_locked(self, sync, while_paused: bool = False):
 		"""
 		Load both orders and sync them. The documents are loaded inside the lock, so the webhook, the hourly
-		sync and the Sales Order hook can't all create the Sales Order of the same WooCommerce Order, or
+		sync and the form can't all create the Sales Order of the same WooCommerce Order, or
 		change it on top of each other. `while_paused` runs it also when the server's order sync is paused, as
 		an Order Import does.
 		"""
@@ -719,14 +662,12 @@ def get_names_of_wc_orders(
 ) -> list[str]:
 	"""
 	The names of the WooCommerce Orders on all enabled servers, or on `servers`, that were modified after
-	`date_time_from` and created after the minimum creation date of the settings, with one of the statuses.
-	Orders whose Sales Order has seen that change already are left out. The completed ones among them that have
-	no Sales Order wait for a WooCommerce Order Import, as the sync makes none for them, and are brought up.
+	`date_time_from`, with one of the statuses. Orders whose Sales Order has seen that change already are left
+	out. The completed ones among them that have no Sales Order wait for a WooCommerce Order Import, as the sync
+	makes none for them, and are brought up.
 
 	Raises when WooCommerce can't be reached, so an unreachable shop isn't taken for one without orders.
 	"""
-	settings: WooCommerceSettings = frappe.get_cached_doc("WooCommerce Settings")  # type: ignore
-
 	filters = []
 	if date_time_from:
 		# WooCommerce takes the date without microseconds
@@ -738,8 +679,6 @@ def get_names_of_wc_orders(
 				get_datetime(date_time_from).strftime("%Y-%m-%dT%H:%M:%S"),
 			]
 		)
-	if settings.minimum_creation_date:
-		filters.append(["WooCommerce Order", "date_created", ">", settings.minimum_creation_date])
 	if status:
 		filters.append(["WooCommerce Order", "status", "in", status])
 

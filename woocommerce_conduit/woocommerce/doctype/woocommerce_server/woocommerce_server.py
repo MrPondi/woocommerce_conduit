@@ -111,7 +111,6 @@ class WooCommerceServer(Document):
 		freight_and_forwarding_account: DF.Link
 		item_field_map: DF.Table[WooCommerceServerItemField]
 		item_group: DF.Link
-		last_sync_time: DF.Datetime | None
 		log_all_requests: DF.Check
 		name_by: DF.Literal["WooCommerce ID", "Product SKU"]
 		name_sales_orders_by_number: DF.Check
@@ -119,7 +118,6 @@ class WooCommerceServer(Document):
 		order_sync_paused_since: DF.Datetime | None
 		pause_order_sync: DF.Check
 		price_list: DF.Link | None
-		price_list_delay_per_item: DF.Float
 		push_zero_stock_for_disabled_items: DF.Check
 		sales_order_prefix: DF.Data | None
 		sales_order_status_map: DF.Table[WooCommerceServerOrderStatus]

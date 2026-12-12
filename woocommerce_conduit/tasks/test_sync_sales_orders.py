@@ -181,7 +181,6 @@ class TestStrictFetching(IntegrationTestCase):
 class TestGetNamesOfOrders(IntegrationTestCase):
 	def test_asks_for_the_modified_orders_with_a_status(self):
 		with (
-			patch.object(frappe, "get_cached_doc", return_value=_dict(minimum_creation_date=None)),
 			patch.object(
 				WooCommerceOrder, "get_list_of_records", return_value=[{"name": "a~1"}, {"name": "b~2"}]
 			) as get_list_of_records,
@@ -196,7 +195,6 @@ class TestGetNamesOfOrders(IntegrationTestCase):
 
 	def test_asks_only_the_servers_given(self):
 		with (
-			patch.object(frappe, "get_cached_doc", return_value=_dict(minimum_creation_date=None)),
 			patch.object(WooCommerceOrder, "get_list_of_records", return_value=[]) as get_list_of_records,
 		):
 			get_names_of_wc_orders(servers=[SERVER])
@@ -206,7 +204,6 @@ class TestGetNamesOfOrders(IntegrationTestCase):
 	def test_the_listed_orders_are_looked_through_for_those_waiting_for_an_import(self):
 		records = [{"name": "a~1", "status": "completed", "number": "1001"}]
 		with (
-			patch.object(frappe, "get_cached_doc", return_value=_dict(minimum_creation_date=None)),
 			patch.object(
 				WooCommerceOrder, "get_list_of_records", return_value=records
 			) as get_list_of_records,
@@ -220,7 +217,6 @@ class TestGetNamesOfOrders(IntegrationTestCase):
 
 	def test_a_notice_that_fails_does_not_hold_up_the_sync(self):
 		with (
-			patch.object(frappe, "get_cached_doc", return_value=_dict(minimum_creation_date=None)),
 			patch.object(WooCommerceOrder, "get_list_of_records", return_value=[{"name": "a~1"}]),
 			patch.object(order_import, "notify_orders_to_import", side_effect=ValueError("broken")),
 			patch.object(frappe, "log_error") as log_error,
@@ -386,7 +382,6 @@ class TestJobs(IntegrationTestCase):
 		self.assertTrue(kwargs["deduplicate"])
 		self.assertTrue(kwargs["enqueue_after_commit"])
 		self.assertEqual(kwargs["woocommerce_order_name"], f"{SERVER}~12")
-		self.assertIsNone(kwargs["sales_order_name"])
 
 	def test_both_sides_of_an_order_share_a_lock(self):
 		from_woocommerce = make_sync(woocommerce_order_name=f"{SERVER}~12")

@@ -75,7 +75,6 @@ class TestPricePush(IntegrationTestCase):
 				"price_list": "Standard Selling",
 				"enable_sales_price_list_sync": 0,
 				"sales_price_list": None,
-				"price_list_delay_per_item": 0,
 				**server,
 			}
 		)
@@ -93,22 +92,19 @@ class TestPricePush(IntegrationTestCase):
 				"send_updates",
 				side_effect=lambda server, endpoint, updates, title: PushResult(written=len(updates)),
 			) as send_updates,
-			patch.object(sync_item_prices, "record_sync_time") as record_sync_time,
 		):
 			sync.sync_items_with_woocommerce_products()
-		return [update for call in send_updates.call_args_list for update in call.args[2]], record_sync_time
+		return [update for call in send_updates.call_args_list for update in call.args[2]]
 
 	def test_a_changed_price_is_written(self):
-		updates, record_sync_time = self.push(15.0, make_product(regular_price="12.00"))
+		updates = self.push(15.0, make_product(regular_price="12.00"))
 
 		self.assertEqual(updates, [{"id": 12, "regular_price": "15.0"}])
-		record_sync_time.assert_called_once_with("one.example.com")
 
 	def test_an_unchanged_price_is_not_written(self):
-		updates, record_sync_time = self.push(12.0, make_product(regular_price="12.00"))
+		updates = self.push(12.0, make_product(regular_price="12.00"))
 
 		self.assertEqual(updates, [])
-		record_sync_time.assert_not_called()
 
 	def test_only_the_changed_part_of_a_sale_is_written(self):
 		product = make_product(
@@ -116,9 +112,7 @@ class TestPricePush(IntegrationTestCase):
 		)
 		sale = _dict(price_list_rate=9.0, valid_from=None, valid_upto="2026-11-30")
 
-		updates, _record_sync_time = self.push(
-			12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"
-		)
+		updates = self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale")
 
 		# The sale runs through its Valid Upto day, as WooCommerce ends it at the moment sent
 		self.assertEqual(updates, [{"id": 12, "date_on_sale_to": "2026-11-30T23:59:59"}])
@@ -132,18 +126,14 @@ class TestPricePush(IntegrationTestCase):
 		)
 		sale = _dict(price_list_rate=9.0, valid_from="2026-11-02", valid_upto="2026-11-30")
 
-		updates, _record_sync_time = self.push(
-			12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"
-		)
+		updates = self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale")
 
 		self.assertEqual(updates, [])
 
 	def test_a_withdrawn_sale_is_cleared(self):
 		product = make_product(regular_price="12.00", sale_price="9.00")
 
-		updates, _record_sync_time = self.push(
-			12.0, product, enable_sales_price_list_sync=1, sales_price_list="Sale"
-		)
+		updates = self.push(12.0, product, enable_sales_price_list_sync=1, sales_price_list="Sale")
 
 		self.assertEqual(updates, [{"id": 12, "sale_price": ""}])
 
@@ -335,7 +325,6 @@ class TestDailyPricePush(IntegrationTestCase):
 			name="one.example.com",
 			price_list="Standard Selling",
 			enable_sales_price_list_sync=0,
-			price_list_delay_per_item=0.5,
 		)
 		sync = SynchroniseItemPrice(servers=[server])
 		sync.wc_server = server
@@ -347,26 +336,18 @@ class TestDailyPricePush(IntegrationTestCase):
 			patch.object(
 				sync_item_prices, "push_to_products", return_value=PushResult(written=written)
 			) as push_to_products,
-			patch.object(sync_item_prices, "record_sync_time") as record_sync_time,
 		):
 			sync.sync_items_with_woocommerce_products()
-		return push_to_products, record_sync_time
+		return push_to_products
 
-	def test_the_prices_of_a_job_are_pushed_in_batches_with_the_delay(self):
-		push_to_products, record_sync_time = self.push(written=2)
+	def test_the_prices_of_a_job_are_pushed_in_batches(self):
+		push_to_products = self.push(written=2)
 
 		push_to_products.assert_called_once_with(
 			"one.example.com",
 			{"12": {"regular_price": 15.0}, "13": {"regular_price": 20.0}},
 			"WooCommerce Error: Price List Sync",
-			delay_per_product=0.5,
 		)
-		record_sync_time.assert_called_once_with("one.example.com")
-
-	def test_the_sync_time_is_only_noted_when_a_price_was_written(self):
-		_push_to_products, record_sync_time = self.push(written=0)
-
-		record_sync_time.assert_not_called()
 
 
 class TestItemsWithoutPrice(IntegrationTestCase):

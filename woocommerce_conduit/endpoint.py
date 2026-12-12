@@ -28,7 +28,7 @@ ORDER_EVENTS = ("created", "updated", "deleted", "restored")
 def validate_request() -> tuple[WooCommerceServer | None, Response | None]:
 	"""
 	The WooCommerce Server a webhook comes from, once its signature checks out against the server's secret,
-	or the response that refuses the webhook. A secret not encrypted yet (before the patch) is read as it is.
+	or the response that refuses the webhook.
 	"""
 	try:
 		webhook_source_url: str = frappe.get_request_header("x-wc-webhook-source", "")  # type: ignore

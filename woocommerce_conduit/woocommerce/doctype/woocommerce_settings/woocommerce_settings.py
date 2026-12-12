@@ -14,11 +14,7 @@ class WooCommerceSettings(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
-		fetch_variations: DF.Check
 		ignore_email_domains: DF.SmallText | None
-		max_variations: DF.Int
-		minimum_creation_date: DF.Datetime
-		variation_batch_size: DF.Int
 		wc_last_sync_date_orders: DF.Datetime | None
 	# end: auto-generated types
 
