@@ -34,6 +34,8 @@ bench --site development.localhost run-tests --doctype "WooCommerce Product"
 bench build --app woocommerce_conduit                            # `bench watch` rebuilds while bench start runs
 ```
 
+The live tests (`woocommerce_conduit/tests/live`) run against a real WooCommerce on GitHub Actions only (`live.yml`), never on this machine: `live_tests/run.sh` builds a Docker stack of a shop like kosiarkiluba.pl and a bench of the versions `ci.yml` pins, runs them and throws it away (see `live_tests/README.md`), and refuses to start outside GitHub Actions. Elsewhere, `run-tests` included, they skip, as they need `WOOCOMMERCE_TEST_URL`. To run them, start the Live tests workflow on GitHub. Each test deletes what it makes in the shop.
+
 `bench start` serves Python changes after a reload, but its worker keeps the code it started with: restart bench (stop `bench start`, then run the start script) after changing code a job runs. For a quick script against the site, multi-line Python piped into `bench console` breaks. Run a file with `env/bin/python` that `os.chdir("sites")`, then calls `frappe.init("development.localhost")` and `frappe.connect()`. It must be under `/workspace` to be seen in the container.
 
 Lint/format (run in the app dir): `pre-commit run --all-files`. It uses ruff (lint, including the pyupgrade rules, import sort and format), eslint and prettier. pre-commit only checks files git tracks, so `git add` new files first.
@@ -41,7 +43,7 @@ Lint/format (run in the app dir): `pre-commit run --all-files`. It uses ruff (li
 - The lint tools follow Frappe core's own `.pre-commit-config.yaml` and the `bench new-app` template of the installed Frappe (`frappe/utils/boilerplate.py`): pre-commit-hooks 6.0.0, ruff 0.14.10, prettier 2.7.1, eslint 8.44.0. The `[tool.ruff]` ignore list follows the template too. Bump them when Frappe does, and never ahead of it, so the app formats and lints like Frappe.
 - If pre-commit fails to install Node for prettier or eslint, with nodeenv's `invalid literal for int()` on a version like `27.0.0-alpha`, upgrade pre-commit's nodeenv to 1.12 or later (`uv tool upgrade pre-commit`). nodeenv 1.11 takes the Node prerelease that nodejs.org lists first for the latest version. pre-commit downloads its own Node when the only one installed is under the home directory, as nvm's is.
 - Python style: **tabs** for indentation, double quotes, line length 110, target py314, the Python Frappe v16 needs (see `[tool.ruff]` in `pyproject.toml`).
-- CI (`.github/workflows/ci.yml`) installs the app on a fresh bench of the pinned Frappe and ERPNext versions (`TEST_AGAINST_FRAPPE_VERSION`, `TEST_AGAINST_ERPNEXT_VERSION`; Python 3.14, Node 24) and runs `run-tests --app woocommerce_conduit`. `linter.yml` runs Frappe Semgrep rules and pip-audit.
+- CI (`.github/workflows/ci.yml`) installs the app on a fresh bench of the pinned Frappe and ERPNext versions (`TEST_AGAINST_FRAPPE_VERSION`, `TEST_AGAINST_ERPNEXT_VERSION`; Python 3.14, Node 24) and runs `run-tests --app woocommerce_conduit`. `linter.yml` runs Frappe Semgrep rules and pip-audit. `live.yml` runs `live_tests/run.sh` at night when develop changed that day, weekly, and on demand.
 
 ## Roadmap and follow-ups
 

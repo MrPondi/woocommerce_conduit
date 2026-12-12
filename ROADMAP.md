@@ -24,11 +24,29 @@ Every doctype of the app is for System Manager only. A Sales User doesn't get th
 
 Start at: the `permissions` of `woocommerce_order.json`, `woocommerce_product.json` and `woocommerce_server.json`.
 
+## Maintenance
+
+### Virtual doctypes load without Frappe's deprecated constructor
+
+`WooCommerceDocument.load_from_db` fills the document with `super(Document, self).__init__(record)`, which Frappe 16.54 deprecates for removal in v17 (`V17FrappeDeprecationWarning`, shown by every test that loads a WooCommerce Product or Order). Frappe's replacement is `self.init_from_dict(record)`. Switch when the pinned Frappe has it on every bench the app runs on.
+
+Start at: `load_from_db` in `woocommerce/woocommerce_api.py`, `_DocumentBase` in `frappe/model/document.py`.
+
 ## Testing and documentation
 
 ### Integration tests against a real WooCommerce
 
-The tests mock WooCommerce, so API behaviour is only checked by hand: what a batch update of a variation or an order answers, or how filters and `_fields` combine. Fusion's CI runs WordPress Playground with WooCommerce behind Caddy (`wp_woo_blueprint.json`, `wp_woo_caddy`, `.github/workflows/ci.yml`, `tasks/test_integration_helpers.py`).
+The tests mock WooCommerce, so the API behaviour the code relies on was only checked by hand, and nothing notices when a WooCommerce update changes it: that a batch answers 200 with an `error` per refused record, that `_fields` drops a batch's records, `include_meta` on lists and `products/{id}` but not on the variations list, `_fields=meta_data.key` sending no meta, the fields a variation lacks in its parent's list (`fields_not_in_variation_list`), `date_on_sale_to` kept as sent, every save moving `date_modified`, the 404 codes of `is_invalid_id`, names coming HTML-escaped, prices with a dot though the shop's separator is a comma.
+
+The stack is done: `live_tests/` (see its README) runs a shop like kosiarkiluba.pl and a bench of the pinned Frappe and ERPNext in Docker on GitHub Actions only, where Fusion runs WordPress Playground on SQLite. `woocommerce_conduit/tests/live/shop.py` has the base class (skipped without `WOOCOMMERCE_TEST_URL`, as Frappe's `--test-service` takes only its own services, and refusing a shop not named "Conduit Test Shop"), and `.github/workflows/live.yml` runs it at night when develop changed, weekly, and on demand. What is left:
+
+- **Factories:** variable products, orders (with the attribution meta the block checkout writes, and a reservation's line without a product as `rezerwacja-luba4` makes), customers and coupons, made with a plain `woocommerce.API`, not the code under test, named with the run's id and force-deleted after (`make`). Tests call the jobs (`run_sales_order_sync`, `push_to_products`, `import_products`) rather than the hooks that enqueue them.
+- **The latest WooCommerce:** a second run of the workflow with `WOOCOMMERCE_VERSION` set to it, which says what the shop's next update breaks.
+- **API contract tests,** one per assumption above, plus `load_records` over 100 ids, `orderby` modified/date/id both ways with `offset` and `x-wp-total`, `get_count` with filters, `Between` on dates in the shop's timezone, and `orders/batch` returning the `date_modified` `db_update` stores.
+- **Syncs end to end:** Import Products (simple, variable, linked by SKU, a field map row reading one meta key), the price push (a sale with dates) and stock push (a variation, and the batch path past `MAX_ITEMS_PUSHED_ALONE`), the hourly order sync through its cursor (coupon, shipping, fee, the custom statuses, trash, delete and restore, a push that finds the order changed), the Customer lookup by account, `fetch_shipping_methods` and `fetch_payment_methods`, and an Order Import of a completed order.
+- **Webhooks,** once kosiarkiluba.pl has them (it has none yet, so orders come through the hourly sync): the test listens on a port the shop reaches (the `tests` container's name on the stack's network), and hands what the four order webhooks deliver to `endpoint.order_created` in-process. The test shop's mu-plugin then delivers synchronously (`woocommerce_webhook_deliver_async`) and to private hosts (`http_request_host_is_external`).
+
+Start at: `woocommerce_conduit/tests/live/`, `woocommerce/test_woocommerce_api.py` for what the mocks assume, Fusion's `tasks/test_integration_helpers.py`.
 
 ### Setup and usage documentation
 
