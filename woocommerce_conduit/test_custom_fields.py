@@ -55,6 +55,7 @@ class TestCustomFields(IntegrationTestCase):
 			"woocommerce_id": "7",
 			"woocommerce_status": "processing",
 			"woocommerce_payment_method": "Card",
+			"woocommerce_payment_method_id": "stripe",
 			"woocommerce_customer_note": "Leave it at the door",
 			"woocommerce_sync_issue": "Totals differ",
 			"woocommerce_sync_issue_checked_by": "Administrator",

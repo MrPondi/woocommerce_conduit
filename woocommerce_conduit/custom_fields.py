@@ -218,6 +218,19 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 			{
+				# The gateway's id (bacs, przelewy24), which stays when the shop renames the gateway, for the apps
+				# that book an order's payment by its gateway
+				"fieldname": "woocommerce_payment_method_id",
+				"label": _("WooCommerce Payment Method ID"),
+				"fieldtype": "Data",
+				"read_only": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"insert_after": "woocommerce_payment_method",
+				"module": MODULE,
+			},
+			{
 				"fieldname": "woocommerce_last_sync_hash",
 				"label": _("WooCommerce Last Sync Hash"),
 				"fieldtype": "Datetime",

@@ -50,6 +50,11 @@ from woocommerce_conduit.woocommerce.woocommerce_api import get_domain_and_id_fr
 # The WooCommerce status of the orders an import takes: paid and done in the shop
 IMPORTED_STATUS = "completed"
 ORDER_IMPORT_EVENT = "woocommerce_order_import"
+# What an imported order's invoice is marked with, by the fields of other apps, which this app doesn't depend
+# on: ksef_bridge sends no invoice to KSeF whose status is Skipped, and keeps one set before the submit.
+# polish_payments prints no fiscal receipt for an invoice made while frappe.flags.woocommerce_order_import is
+# set, so it needs no mark.
+IMPORTED_INVOICE_MARKERS = {"ksef_status": "Skipped"}
 # An import that stops is carried on by starting it again, as it leaves out the orders it imported
 ORDER_IMPORT_TIMEOUT = 2 * 60 * 60
 # The most orders one import lists, read 100 a request
@@ -143,7 +148,8 @@ def import_orders(order_import: str) -> None:
 	is carried on by starting it again.
 	"""
 	doc = frappe.get_doc("WooCommerce Order Import", order_import)
-	# ERPNext changes a Sales Order's status on a copy of its own, which the status push would send to the shop
+	# ERPNext changes a Sales Order's status on a copy of its own, which the status push would send to the shop.
+	# polish_payments reads it too: it prints no fiscal receipt for the invoices made meanwhile.
 	frappe.flags.woocommerce_order_import = True
 	listed = timed_out = False
 	unused_serials = 0
@@ -630,11 +636,18 @@ class OrderImport(SynchroniseSalesOrder):
 	def make_invoice(self, paid_at: datetime):
 		"""
 		The Sales Invoice of the order, dated when it was paid, as an invoice is made when its payment is
-		processed. Submitted at once, as its Payment Entry follows.
+		processed. Submitted at once, as its Payment Entry follows. Another program issued the invoice of an
+		order imported, and printed its receipt, so this one is for lookup: it carries the markers of the apps
+		that would send it (`IMPORTED_INVOICE_MARKERS`), where they are installed. polish_payments prints no
+		receipt for it, as `frappe.flags.woocommerce_order_import` is set while it is made and submitted.
 		"""
 		sales_order = self.sales_order
 		paid_on = getdate(paid_at)
 		invoice = make_sales_invoice(sales_order.name)
+		meta = frappe.get_meta("Sales Invoice")
+		for fieldname, value in IMPORTED_INVOICE_MARKERS.items():
+			if meta.has_field(fieldname):
+				invoice.set(fieldname, value)
 		# Delivering is a separate step, with its own Delivery Note
 		invoice.update_stock = 0
 		invoice.set_posting_time = 1

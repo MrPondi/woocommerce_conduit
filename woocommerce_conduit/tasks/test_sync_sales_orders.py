@@ -50,6 +50,7 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 	get_changed_order_names,
 	get_names_of_wc_orders,
 	get_payment_method,
+	get_payment_method_id,
 	get_sales_order_name,
 	get_utm_values,
 	sync_woocommerce_orders_modified_since,
@@ -284,6 +285,7 @@ class TestSyncHash(IntegrationTestCase):
 		sync.sales_order.db_set.assert_called_once()
 		bookkeeping = sync.sales_order.db_set.call_args
 		self.assertEqual(bookkeeping.args[0]["woocommerce_last_sync_hash"], datetime(2026, 10, 30, 10, 0, 0))
+		self.assertEqual(bookkeeping.args[0]["woocommerce_payment_method_id"], "stripe")
 		self.assertEqual(bookkeeping.kwargs, {"update_modified": False})
 		self.assertTrue(sync.sales_order.flags.created_by_sync)
 		sync.sales_order.save.assert_not_called()
@@ -1437,6 +1439,17 @@ class TestOrderDocuments(IntegrationTestCase):
 			get_payment_method(_dict(payment_method_title="C" * 140, payment_method="stripe")), "stripe"
 		)
 		self.assertIsNone(get_payment_method(_dict(payment_method_title="", payment_method="")))
+
+	def test_payment_method_id(self):
+		# The gateway's id, whatever its title
+		self.assertEqual(
+			get_payment_method_id(
+				_dict(payment_method_title="Zapłać z Przelewy24", payment_method="przelewy24")
+			),
+			"przelewy24",
+		)
+		# An order made in wp-admin without a payment method
+		self.assertEqual(get_payment_method_id(_dict(payment_method_title="", payment_method=None)), "")
 
 
 def attributed_order(**utm):

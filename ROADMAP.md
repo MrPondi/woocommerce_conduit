@@ -14,6 +14,33 @@ The Item form's Update Item from WooCommerce button, and Sync on the WooCommerce
 
 Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.update_item`, `tasks/linked_item_update.py`.
 
+## Orders
+
+### Shipping as lines of the Sales Order
+
+**On hold:** the user put it aside on 2026-12-13. It waits on the open questions below.
+
+Asked by polish_payments (its ROADMAP.md, "Changes asked of woocommerce_conduit"). Today shipping and fees are Actual charges on the freight (or fee) account, with their VAT split across the goods' rates by each rate's share (`build_charges`, `get_vat_shares`, `split_vat_by_share`), or charged by a Shipping Rule. polish_payments wants them on item lines instead: a shipping Item (a service, not stocked), one line per VAT rate of the goods, each with that rate's Item Tax Template, together what the shop charged. Then an invoice's items add up to its total, and its fiscal receipt shows the shipping and its VAT as lines. polish_payments would refuse to print an invoice that has charges.
+
+ksef_bridge's ROADMAP.md says the opposite: shipping stays as charges, and ksef_bridge turns them into FA(3) lines itself. The two plans have to agree first.
+
+kosiarkiluba.pl's last 300 orders (read 2026-12-13):
+
+- one shipping line each, mostly free (DHL, InPost), 31 at 20 zł ("Kurier małe paczki"), and two typed in wp-admin;
+- no fees;
+- no WooCommerce tax;
+- no Shipping Rule in the Shipping Method Map.
+
+Points to settle:
+
+- **One Item per VAT rate,** set on the WooCommerce Server (Item Tax Template → Item), or one Item for every rate. ERPNext's Update Items takes a new row's template from its Item or Item Group (`set_order_defaults`), and the fiscal printer refuses a name it has sold at another VAT rate. Both favour one Item per rate.
+- **The Shipping Method Map and its Shipping Rules:** remove them, map each method to an Item, or keep the rules (an order with a rule keeps a charge).
+- **Fees:** as lines on the same Items, with the fee's name as the description. A negative fee would be flagged, as ERPNext refuses negative rates.
+- **Sales Orders made before:** leave them, flag the open ones, or convert those not yet invoiced.
+- **Update Items:** the shipping lines need a key, like `woocommerce_line_item_id`, so that `lines_match` and `update_sales_order_items` keep them in step when the goods change.
+
+Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update_sales_order_items`), `WooCommerceServer.get_shipping_rule`.
+
 ## Configuration
 
 ### Roles beyond System Manager

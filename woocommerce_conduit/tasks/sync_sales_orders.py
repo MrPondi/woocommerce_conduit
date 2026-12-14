@@ -71,6 +71,7 @@ class SyncedOrder(SalesOrder):
 		woocommerce_last_sync_hash: DF.Datetime
 		woocommerce_status: DF.Data
 		woocommerce_payment_method: DF.Data
+		woocommerce_payment_method_id: DF.Data
 		woocommerce_sync_issue: DF.SmallText
 		woocommerce_sync_issue_checked_by: DF.Link | None
 		woocommerce_sync_issue_checked_on: DF.Datetime | None
@@ -417,6 +418,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			values["woocommerce_customer_note"] = self.woocommerce_order.customer_note
 		if payment_method := get_payment_method(self.woocommerce_order):
 			values["woocommerce_payment_method"] = payment_method
+		values["woocommerce_payment_method_id"] = get_payment_method_id(self.woocommerce_order)
 
 		# Only the sync's own fields change, so they are written without a save of the submitted Sales
 		# Order, which would validate it again and keep a Version of every pull
@@ -473,6 +475,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		new_sales_order.woocommerce_server = self.woocommerce_order.woocommerce_server
 		if payment_method := get_payment_method(self.woocommerce_order):
 			new_sales_order.woocommerce_payment_method = payment_method
+		new_sales_order.woocommerce_payment_method_id = get_payment_method_id(self.woocommerce_order)
 		new_sales_order.update(get_utm_values(self.woocommerce_order))
 		created_date = str(self.woocommerce_order.woocommerce_date_created).split("T", 1)
 		new_sales_order.transaction_date = created_date[0]
@@ -532,6 +535,14 @@ def get_payment_method(wc_order) -> str | None:
 	if title and len(title) < PAYMENT_METHOD_LENGTH:
 		return title
 	return wc_order.payment_method or None
+
+
+def get_payment_method_id(wc_order) -> str:
+	"""
+	The id of the order's payment gateway (bacs, przelewy24), which stays when the shop renames the gateway.
+	Empty for an order made in wp-admin without a payment method.
+	"""
+	return cstr(wc_order.payment_method).strip()[:PAYMENT_METHOD_LENGTH]
 
 
 def get_utm_values(wc_order) -> dict:

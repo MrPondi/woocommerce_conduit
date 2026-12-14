@@ -678,6 +678,28 @@ class TestImportedDocuments(IntegrationTestCase):
 		invoice.insert.assert_called_once()
 		invoice.submit.assert_called_once()
 
+	def make_marked_invoice(self, fields: set[str]):
+		importer = make_importer(sales_order=make_sales_order())
+		invoice = MagicMock(customer="Jan", company=COMPANY, payment_terms_template=None)
+		with (
+			patch.object(order_import, "make_sales_invoice", return_value=invoice),
+			patch.object(order_import, "get_due_date", return_value=date(2026, 10, 30)),
+			patch.object(
+				frappe, "get_meta", return_value=MagicMock(has_field=lambda fieldname: fieldname in fields)
+			),
+		):
+			importer.make_invoice(datetime(2026, 10, 30, 14, 0))
+		return invoice
+
+	def test_the_invoice_is_not_sent_to_ksef(self):
+		# Another program issued it, and sent it if it was sent at all
+		invoice = self.make_marked_invoice({"ksef_status", "fiscal_status"})
+		invoice.set.assert_called_once_with("ksef_status", "Skipped")
+
+	def test_the_mark_is_set_only_where_its_app_is_installed(self):
+		invoice = self.make_marked_invoice(set())
+		invoice.set.assert_not_called()
+
 	def make_payment(self, method, currencies=("PLN", "PLN"), **order_values):
 		importer = make_importer(wc_order=make_order(**order_values), sales_order=make_sales_order())
 		payment_entry = MagicMock(company=COMPANY)
