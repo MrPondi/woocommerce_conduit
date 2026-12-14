@@ -55,6 +55,8 @@ ORDER_IMPORT_EVENT = "woocommerce_order_import"
 # polish_payments prints no fiscal receipt for an invoice made while frappe.flags.woocommerce_order_import is
 # set, so it needs no mark.
 IMPORTED_INVOICE_MARKERS = {"ksef_status": "Skipped"}
+# ksef_bridge's KSeF status of a Sales Invoice: any other than these means it took the invoice to send
+NOT_SENT_KSEF_STATUSES = ("", "Skipped")
 # An import that stops is carried on by starting it again, as it leaves out the orders it imported
 ORDER_IMPORT_TIMEOUT = 2 * 60 * 60
 # The most orders one import lists, read 100 a request
@@ -107,6 +109,8 @@ def start_order_import(order_import: str) -> bool:
 	server = frappe.get_cached_doc("WooCommerce Server", doc.woocommerce_server)
 	if not server.enabled:
 		frappe.throw(_("Enable WooCommerce Server {0} first").format(frappe.bold(server.name)))
+	if block := get_ksef_block(doc.company):
+		frappe.throw(block)
 
 	# The job makes the documents as the user who starts it, and would fail at every order
 	documents = ["Sales Order", "Sales Invoice", "Payment Entry"]
@@ -123,6 +127,25 @@ def start_order_import(order_import: str) -> bool:
 	check_serial_numbers(doc)
 
 	return enqueue_order_import(doc.name, doc.woocommerce_server)
+
+
+def get_ksef_block(company: str | None) -> str | None:
+	"""
+	Why the company's orders can no longer be imported: None while they can. Once ksef_bridge has taken any of
+	its invoices to send to KSeF, cancelled ones included, so this never lifts, the Sales Invoice numbers are
+	the ones KSeF gets, without gaps, and an imported order's invoice, which is never sent, would leave one.
+	Not by ksef_bridge's switch, which may go off for a while: the numbering stays KSeF's. A soft check, as this
+	app doesn't depend on ksef_bridge.
+	"""
+	if not company or not frappe.get_meta("Sales Invoice").has_field("ksef_status"):
+		return None
+	if not frappe.db.exists(
+		"Sales Invoice", {"company": company, "ksef_status": ["not in", list(NOT_SENT_KSEF_STATUSES)]}
+	):
+		return None
+	return _(
+		"{0} sends its invoices to KSeF, and that cut-over is final: an import would take invoice numbers that KSeF never gets, so its orders can't be imported any more."
+	).format(frappe.bold(company))
 
 
 def enqueue_order_import(order_import: str, woocommerce_server: str) -> bool:
@@ -153,9 +176,13 @@ def import_orders(order_import: str) -> None:
 	frappe.flags.woocommerce_order_import = True
 	listed = timed_out = False
 	unused_serials = 0
+	block = None
 	try:
 		doc.db_set("status", STATUS_IN_PROGRESS)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+		# Checked again here and before each order, as the company may start sending to KSeF meanwhile
+		if block := get_ksef_block(doc.company):
+			return
 
 		try:
 			serials = check_serial_numbers(doc)
@@ -171,6 +198,8 @@ def import_orders(order_import: str) -> None:
 
 		imported = set()
 		for done, name in enumerate(names, start=1):
+			if block := get_ksef_block(doc.company):
+				break
 			result, order_number = import_order(doc, name, serials)
 			if result.result in (RESULT_PAID, RESULT_NEEDS_REVIEW):
 				imported.add(order_number)
@@ -183,7 +212,7 @@ def import_orders(order_import: str) -> None:
 		raise
 	finally:
 		frappe.flags.woocommerce_order_import = False
-		finish_import(doc, listed=listed, timed_out=timed_out, unused_serials=unused_serials)
+		finish_import(doc, listed=listed, timed_out=timed_out, unused_serials=unused_serials, block=block)
 
 
 def import_order(
@@ -240,16 +269,19 @@ def write_log(order_import, importer: "OrderImport", result: ImportResult) -> No
 	).insert(ignore_permissions=True)
 
 
-def finish_import(order_import, listed: bool, timed_out: bool, unused_serials: int = 0) -> None:
+def finish_import(
+	order_import, listed: bool, timed_out: bool, unused_serials: int = 0, block: str | None = None
+) -> None:
 	"""
-	Note how the import went, from its log, and tell the user who started it
+	Note how the import went, from its log, and tell the user who started it. `block` says why it stopped
+	before its orders were all imported (`get_ksef_block`).
 	"""
 	# What an order had made when the job stopped wasn't committed
 	frappe.db.rollback()
 	counts = count_results(order_import.name)
 	if timed_out:
 		status = STATUS_TIMED_OUT
-	elif not listed:
+	elif not listed or block:
 		status = STATUS_ERROR
 	elif counts[RESULT_FAILED]:
 		status = STATUS_PARTIAL_SUCCESS
@@ -262,7 +294,9 @@ def finish_import(order_import, listed: bool, timed_out: bool, unused_serials: i
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 	publish_import_progress(order_import.name, finished=True, status=status)
-	if not listed and not timed_out:
+	if block:
+		message = block
+	elif not listed and not timed_out:
 		message = _("The orders of {0} couldn't be listed, see the Error Log").format(
 			frappe.bold(order_import.woocommerce_server)
 		)
@@ -282,7 +316,7 @@ def finish_import(order_import, listed: bool, timed_out: bool, unused_serials: i
 			).format(unused_serials)
 	frappe.msgprint(
 		message,
-		indicator="green" if status == STATUS_SUCCESS else "orange" if listed else "red",
+		indicator="green" if status == STATUS_SUCCESS else "orange" if listed and not block else "red",
 		realtime=True,
 	)
 

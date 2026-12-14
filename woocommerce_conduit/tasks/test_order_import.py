@@ -17,6 +17,7 @@ from woocommerce_conduit.tasks.order_import import (
 	count_orders_to_import,
 	count_results,
 	get_date_filters,
+	get_ksef_block,
 	get_notified_users,
 	get_orders_to_import,
 	import_orders,
@@ -226,7 +227,7 @@ class ImportCase(IntegrationTestCase):
 
 
 class TestImportJob(ImportCase):
-	def run_import(self, results, names=None, listed=True):
+	def run_import(self, results, names=None, listed=True, blocks=()):
 		"""
 		Run the import, each order giving its result from `results` (an exception is raised), and return
 		what it did
@@ -244,8 +245,11 @@ class TestImportJob(ImportCase):
 			if listed
 			else patch.object(order_import, "get_orders_to_import", side_effect=ConnectionError("down"))
 		)
+		# What get_ksef_block answers at each check: at the start, then before each order
+		answers = iter(blocks)
 		with (
 			listing,
+			patch.object(order_import, "get_ksef_block", side_effect=lambda company: next(answers, None)),
 			patch.object(OrderImport, "run", autospec=True, side_effect=run),
 			# A real commit or rollback would end the test's own transaction
 			patch.object(frappe.db, "commit") as commit,
@@ -328,6 +332,25 @@ class TestImportJob(ImportCase):
 		calls.log_error.assert_called_once()
 		self.assertEqual(self.doc.status, "Error")
 		self.assertEqual(calls.msgprint.call_args.kwargs["indicator"], "red")
+
+	def test_a_company_that_sends_to_ksef_imports_nothing(self):
+		calls = self.run_import({order_name(1): ImportResult(RESULT_PAID)}, blocks=["Sends to KSeF"])
+
+		self.assertEqual(self.log(), {})
+		self.assertEqual(self.doc.status, "Error")
+		self.assertEqual(calls.msgprint.call_args.args[0], "Sends to KSeF")
+		self.assertEqual(calls.msgprint.call_args.kwargs["indicator"], "red")
+
+	def test_an_import_stops_once_the_company_sends_to_ksef(self):
+		# Not at the start, nor before the first order, but before the second
+		calls = self.run_import(
+			{order_name(1): ImportResult(RESULT_PAID), order_name(2): ImportResult(RESULT_PAID)},
+			blocks=[None, None, "Sends to KSeF"],
+		)
+
+		self.assertEqual(self.log(), {"1": (RESULT_PAID, None)})
+		self.assertEqual((self.doc.status, self.doc.paid), ("Error", 1))
+		self.assertEqual(calls.msgprint.call_args.args[0], "Sends to KSeF")
 
 	def test_a_timeout_ends_the_job_and_keeps_the_counts(self):
 		with self.assertRaises(JobTimeoutException):
@@ -425,6 +448,40 @@ class TestStartingAnImport(IntegrationTestCase):
 	def test_a_disabled_shop_is_not_imported(self):
 		with self.assertRaises(frappe.ValidationError):
 			self.start(enabled=0)
+
+	def test_a_company_that_sends_to_ksef_is_not_imported(self):
+		with (
+			patch.object(order_import, "get_ksef_block", return_value="Sends to KSeF"),
+			self.assertRaises(frappe.ValidationError),
+		):
+			self.start()
+
+
+class TestKsefBlock(IntegrationTestCase):
+	def block(self, has_field: bool, sent: bool):
+		with (
+			patch.object(frappe, "get_meta", return_value=MagicMock(has_field=lambda fieldname: has_field)),
+			patch.object(frappe.db, "exists", return_value=sent) as exists,
+		):
+			return get_ksef_block(COMPANY), exists
+
+	def test_an_invoice_ksef_bridge_took_to_send_blocks_imports_for_good(self):
+		block, exists = self.block(has_field=True, sent=True)
+
+		self.assertIn(COMPANY, block)
+		# Any status but Skipped, of an invoice of any docstatus, cancelled ones included
+		exists.assert_called_once_with(
+			"Sales Invoice", {"company": COMPANY, "ksef_status": ["not in", ["", "Skipped"]]}
+		)
+
+	def test_a_company_whose_invoices_were_never_sent_imports(self):
+		block, _exists = self.block(has_field=True, sent=False)
+		self.assertIsNone(block)
+
+	def test_without_ksef_bridge_nothing_blocks(self):
+		block, exists = self.block(has_field=False, sent=True)
+		self.assertIsNone(block)
+		exists.assert_not_called()
 
 
 class TestImportingAnOrder(IntegrationTestCase):
