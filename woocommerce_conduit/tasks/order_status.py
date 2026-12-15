@@ -110,7 +110,8 @@ def get_statuses_to_sync() -> list[str]:
 def get_status_to_push(sales_order) -> str | None:
 	"""
 	The WooCommerce status to set for the status the Sales Order has now. None when the server doesn't push
-	status changes, doesn't map this status, or the WooCommerce Order has that status already. A paid order on hold is released (get_paid_release).
+	status changes, doesn't map this status, or the WooCommerce Order has that status already. A paid order on
+	hold is released (get_paid_release).
 	"""
 	if not (sales_order.woocommerce_server and sales_order.woocommerce_id):
 		return None
