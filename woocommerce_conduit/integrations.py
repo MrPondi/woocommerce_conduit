@@ -15,7 +15,6 @@ Unit tests mock the clients, so `skip_while_off` and `check_integrations_live` l
 itself still refuses what a test didn't mock. The live tests need the switch on their site, as they reach a shop.
 """
 
-import json
 import logging
 
 import frappe
@@ -39,8 +38,7 @@ def get_switch_value():
 	The value the site's own `site_config.json` gives the switch, without `common_site_config.json`'s
 	"""
 	try:
-		with open(frappe.get_site_path("site_config.json")) as config:
-			return json.load(config).get(SETTING)
+		return frappe.get_file_json(frappe.get_site_path("site_config.json")).get(SETTING)
 	except (OSError, ValueError, AttributeError):
 		return None
 

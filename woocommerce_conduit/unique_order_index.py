@@ -83,7 +83,7 @@ def ensure_unique_order_index() -> None:
 
 
 def has_index() -> bool:
-	return bool(frappe.db.sql(f"show index from `{TABLE}` where Key_name = %s", INDEX))
+	return bool(frappe.db.sql("show index from `tabSales Order` where Key_name = %s", INDEX))
 
 
 def find_duplicates() -> list[dict]:
@@ -91,9 +91,9 @@ def find_duplicates() -> list[dict]:
 	The WooCommerce orders that more than one Sales Order that isn't cancelled is of, with those Sales Orders
 	"""
 	return frappe.db.sql(
-		f"""
+		"""
 		select woocommerce_server, woocommerce_id, group_concat(name order by creation separator ', ') as sales_orders
-		from `{TABLE}`
+		from `tabSales Order`
 		where docstatus < 2 and ifnull(woocommerce_server, '') <> '' and ifnull(woocommerce_id, '') <> ''
 		group by woocommerce_server, woocommerce_id
 		having count(*) > 1
