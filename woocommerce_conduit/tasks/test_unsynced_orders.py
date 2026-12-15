@@ -10,6 +10,8 @@ from frappe.tests import IntegrationTestCase
 from woocommerce_conduit.tasks import order_import, unsynced_orders
 from woocommerce_conduit.tasks.sync_sales_orders import get_order_sync_job_id
 from woocommerce_conduit.tasks.unsynced_orders import (
+	RETRY_JOB_ID,
+	enqueue_unsynced_order_retry,
 	retry_unsynced_orders,
 	retry_unsynced_orders_of_server,
 	send_unsynced_orders_notification,
@@ -207,6 +209,37 @@ class TestRetryPass(IntegrationTestCase):
 		calls = self.run_pass(["a.example.com", "b.example.com"], failing=["a.example.com"])
 		self.assertEqual([call[0] for call in calls], ["a.example.com", "b.example.com"])
 		self.log_error.assert_called_once()
+
+
+class TestRetryJob(IntegrationTestCase):
+	def test_the_scheduler_runs_a_pass_on_the_long_queue_once_at_a_time(self):
+		from woocommerce_conduit import hooks
+
+		self.assertEqual(
+			hooks.scheduler_events["cron"]["*/15 * * * *"],
+			["woocommerce_conduit.tasks.unsynced_orders.enqueue_unsynced_order_retry"],
+		)
+		with (
+			patch.object(frappe.db, "get_single_value", return_value=7),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			enqueue_unsynced_order_retry()
+
+		enqueue.assert_called_once()
+		self.assertEqual(enqueue.call_args.args, (retry_unsynced_orders,))
+		kwargs = enqueue.call_args.kwargs
+		self.assertEqual(
+			(kwargs["queue"], kwargs["job_id"], kwargs["deduplicate"]), ("long", RETRY_JOB_ID, True)
+		)
+		self.assertGreater(kwargs["timeout"], 300)
+
+	def test_no_days_enqueues_nothing(self):
+		with (
+			patch.object(frappe.db, "get_single_value", return_value=0),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			enqueue_unsynced_order_retry()
+		enqueue.assert_not_called()
 
 
 class TestUnsyncedOrdersNotification(IntegrationTestCase):

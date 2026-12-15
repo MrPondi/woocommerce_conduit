@@ -345,7 +345,10 @@ class TestSyncHash(IntegrationTestCase):
 			woocommerce_date_modified="2026-10-30T10:00:00",
 		)
 		# The lines of a mock can't be updated, and the failure would be logged as an Error Log
-		with patch.object(sync, "update_sales_order_items"):
+		with (
+			patch.object(sync, "update_sales_order_items"),
+			patch.object(sync, "get_tax_id_change", return_value=None),
+		):
 			sync.update_sales_order()
 
 		sync.sales_order.db_set.assert_called_once()
@@ -2490,8 +2493,8 @@ TAX_ID_ROW = {
 
 def nip(tax_id: str) -> str:
 	"""
-	The meta data of an order with a tax ID, as a plugin's checkout field keeps it. The tests' tax ID,
-	1234567890, fails the NIP checksum, so no company has it: the lookup reads every Customer of the site.
+	The meta data of an order with a tax ID, as a plugin's checkout field keeps it. The tests' NIP, 1234567883,
+	has its check digit right, as the sync takes only a valid one for a tax ID.
 	"""
 	return json.dumps([{"id": 1, "key": "_billing_nip", "value": tax_id}])
 
@@ -2697,10 +2700,10 @@ class TestCustomer(IntegrationTestCase):
 		bob = self.make_customer("Bob", "Bob Smith", "Guest-5")
 		self.make_contact(bob, "Bob", "Smith", "ann@example.com")
 
-		sync, name = self.run_step(field_map=[TAX_ID_ROW], meta_data=nip("PL1234567890"))
+		sync, name = self.run_step(field_map=[TAX_ID_ROW], meta_data=nip("PL1234567883"))
 
 		self.assertNotEqual(name, bob)
-		self.assertEqual(frappe.db.get_value("Customer", name, "tax_id"), "PL1234567890")
+		self.assertEqual(frappe.db.get_value("Customer", name, "tax_id"), "1234567883")
 		self.assertIsNone(frappe.db.get_value("Customer", bob, "tax_id"))
 		self.assertEqual(sync.customer_issues, [])
 
@@ -2853,57 +2856,97 @@ class TestCustomer(IntegrationTestCase):
 
 	def test_an_order_with_a_tax_id_goes_to_the_customer_with_it(self):
 		firm = self.make_customer(
-			"Firm", "Firma X sp. z o.o.", "firma", customer_type="Company", tax_id="1234567890"
+			"Firm", "Firma X sp. z o.o.", "firma", customer_type="Company", tax_id="1234567883"
 		)
 
 		sync, name = self.run_step(
-			field_map=[TAX_ID_ROW], billing_company="FIRMA X", meta_data=nip("PL 123-456-78-90")
+			field_map=[TAX_ID_ROW], billing_company="FIRMA X", meta_data=nip("PL 123-456-78-83")
 		)
 
 		self.assertEqual(name, firm)
 		# The tax ID says which company it is, however the order spells its name
 		self.assertEqual(sync.customer_issues, [])
-		self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "1234567890")
+		self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "1234567883")
 		self.assertEqual(self.get_shops(firm), [(SERVER, "firma")])
 
 	def test_an_order_with_a_tax_id_goes_to_the_company_made_by_hand_with_it(self):
-		firm = self.make_customer("Firm", "Firma X sp. z o.o.", customer_type="Company", tax_id="1234567890")
+		firm = self.make_customer("Firm", "Firma X sp. z o.o.", customer_type="Company", tax_id="1234567883")
 
 		sync, name = self.run_step(
 			customer_id=7,
 			account={"username": "ann", "role": "customer"},
 			field_map=[TAX_ID_ROW],
 			billing_company="Firma X",
-			meta_data=nip("PL1234567890"),
+			meta_data=nip("PL1234567883"),
 		)
 
 		self.assertEqual(name, firm)
 		self.assertEqual(sync.customer_issues, [])
 		# Of the shop by its tax ID, not by the account: Ann's own orders are Ann's
-		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
 
 	def test_the_company_of_the_orders_shop_comes_first_though_another_is_older(self):
-		values = {"customer_type": "Company", "tax_id": "1234567890"}
+		values = {"customer_type": "Company", "tax_id": "1234567883"}
 		self.make_customer("Firm By Hand", "Firma X", creation="2025-01-01 10:00:00", **values)
 		of_shop = self.make_customer("Firm", "Firma X", "firma", creation="2026-02-01 10:00:00", **values)
 
-		_sync, name = self.run_step(field_map=[TAX_ID_ROW], meta_data=nip("PL1234567890"))
+		_sync, name = self.run_step(field_map=[TAX_ID_ROW], meta_data=nip("PL1234567883"))
 
 		self.assertEqual(name, of_shop)
 
-	def test_the_customer_of_an_account_that_is_the_company_takes_its_tax_id(self):
-		firm = self.make_customer("Firm", "Firma X", "ann", customer_type="Company")
+	def test_a_company_without_a_tax_id_never_takes_one_from_a_later_order(self):
+		# The account's first order, of a company or a sole trader without a tax ID, made a Company without one,
+		# whose Sales Order was placed without it. The next order of the same name with a tax ID must not give it
+		# the tax ID: the first order would then be invoiced to the company.
+		for account in ({"username": "ann", "role": "customer"}, None):
+			with self.subTest(account=account):
+				first, name = self.run_step(
+					customer_id=7 if account else 0,
+					account=account,
+					field_map=[TAX_ID_ROW],
+					billing_company="Firma X",
+				)
+				self.assertEqual(
+					frappe.db.get_value("Customer", name, ["customer_type", "tax_id"]), ("Company", None)
+				)
+				self.assertEqual(first.order_tax_id, "")
 
-		_sync, name = self.run_step(
-			customer_id=7,
-			account={"username": "ann", "role": "customer"},
-			field_map=[TAX_ID_ROW],
-			billing_company="Firma X",
-			meta_data=nip("PL1234567890"),
-		)
+				sync, firm = self.run_step(
+					customer_id=7 if account else 0,
+					account=account,
+					field_map=[TAX_ID_ROW],
+					billing_company="Firma X",
+					meta_data=nip("PL1234567883"),
+				)
+
+				self.assertNotEqual(firm, name)
+				self.assertIsNone(frappe.db.get_value("Customer", name, "tax_id"))
+				self.assertEqual(
+					frappe.db.get_value("Customer", firm, ["customer_name", "customer_type", "tax_id"]),
+					("Firma X", "Company", "1234567883"),
+				)
+				self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
+				self.assertEqual((sync.order_tax_id, sync.customer_issues), ("1234567883", []))
+				# Each later order finds its own
+				self.assertEqual(
+					self.run_step(
+						customer_id=7 if account else 0,
+						account=account,
+						field_map=[TAX_ID_ROW],
+						billing_company="Firma X",
+					)[1],
+					name,
+				)
+				frappe.db.set_value("Customer", firm, "disabled", 1)
+
+	def test_a_customer_found_by_tax_id_keeps_its_own(self):
+		# Made by hand with the tax ID written otherwise: it keeps it as it is
+		firm = self.make_customer("Firm", "Firma X", customer_type="Company", tax_id="PL 123-456-78-83")
+
+		_sync, name = self.company_order(tax_id="1234567883")
 
 		self.assertEqual(name, firm)
-		self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "PL1234567890")
+		self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "PL 123-456-78-83")
 
 	def test_a_person_buying_for_their_company_gets_a_customer_of_the_company(self):
 		ann = self.make_customer("Ann", "Ann Smith", "ann")
@@ -2913,30 +2956,30 @@ class TestCustomer(IntegrationTestCase):
 			account={"username": "ann", "role": "customer"},
 			field_map=[TAX_ID_ROW],
 			billing_company="Firma X",
-			meta_data=nip("PL1234567890"),
+			meta_data=nip("PL1234567883"),
 		)
 
 		self.assertNotEqual(name, ann)
 		self.assertEqual(
 			frappe.db.get_value("Customer", name, ["customer_name", "customer_type", "tax_id"]),
-			("Firma X", "Company", "PL1234567890"),
+			("Firma X", "Company", "1234567883"),
 		)
-		self.assertEqual(self.get_shops(name), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(name), [(SERVER, "TaxID-1234567883")])
 		self.assertIsNone(frappe.db.get_value("Customer", ann, "tax_id"))
 		self.assertEqual(sync.customer_issues, [])
 
 	def test_a_guests_company_order_gets_a_customer_with_its_tax_id(self):
 		_sync, name = self.run_step(
-			field_map=[TAX_ID_ROW], billing_company="Firma X", meta_data=nip("PL1234567890")
+			field_map=[TAX_ID_ROW], billing_company="Firma X", meta_data=nip("PL1234567883")
 		)
 
 		self.assertEqual(
-			frappe.db.get_value("Customer", name, ["customer_type", "tax_id"]), ("Company", "PL1234567890")
+			frappe.db.get_value("Customer", name, ["customer_type", "tax_id"]), ("Company", "1234567883")
 		)
 		# Known by its tax ID, as a company's Customer always is
-		self.assertEqual(self.get_shops(name), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(name), [(SERVER, "TaxID-1234567883")])
 
-	def company_order(self, company="Firma X", tax_id="PL1234567890", **values):
+	def company_order(self, company="Firma X", tax_id="PL1234567883", **values):
 		"""
 		The customer step of an order of Ann Smith's for a company, with its tax ID
 		"""
@@ -2956,10 +2999,10 @@ class TestCustomer(IntegrationTestCase):
 		# The company's Customer is known by its tax ID, not by Ann's account, nor with her picture
 		self.assertEqual(
 			frappe.db.get_value("Customer", firm, ["customer_name", "tax_id", "image"]),
-			("Firma X", "PL1234567890", None),
+			("Firma X", "1234567883", None),
 		)
-		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
-		self.assertEqual(sync.order_tax_id, "PL1234567890")
+		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
+		self.assertEqual(sync.order_tax_id, "1234567883")
 
 		sync, ann = self.private_order(customer_id=7, account=account)
 
@@ -2975,7 +3018,7 @@ class TestCustomer(IntegrationTestCase):
 		# Each next order finds its own
 		self.assertEqual(self.private_order(customer_id=7, account=account)[1], ann)
 		self.assertEqual(self.company_order(customer_id=7, account=account)[1], firm)
-		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
 		self.assertEqual(self.get_shops(ann), [(SERVER, "ann")])
 
 	def test_a_guests_order_without_a_tax_id_after_one_with_it_goes_to_the_persons_customer(self):
@@ -2998,7 +3041,7 @@ class TestCustomer(IntegrationTestCase):
 		# A company's Customer of the account's row and email, as the sync made them before it kept them apart,
 		# and one made by hand
 		firm = self.make_customer(
-			"Firm", "Firma X", "ann", customer_type="Company", tax_id="1234567890", creation="2025-01-01"
+			"Firm", "Firma X", "ann", customer_type="Company", tax_id="1234567883", creation="2025-01-01"
 		)
 		self.make_contact(firm, "Ann", "Smith", "ann@example.com")
 		by_hand = self.make_customer("Ann By Hand", "Ann Smith", tax_id="PL0001112233", creation="2025-01-01")
@@ -3028,7 +3071,7 @@ class TestCustomer(IntegrationTestCase):
 		self.assertNotEqual(ann, firm)
 		self.assertEqual(
 			frappe.db.get_value("Customer", firm, ["customer_name", "customer_type", "tax_id"]),
-			("Ann Smith", "Company", "PL1234567890"),
+			("Ann Smith", "Company", "1234567883"),
 		)
 		self.assertEqual(
 			frappe.db.get_value("Customer", ann, ["customer_name", "customer_type", "tax_id"]),
@@ -3050,8 +3093,8 @@ class TestCustomer(IntegrationTestCase):
 				firms.add(firm)
 
 				self.assertNotEqual(firm, ann)
-				self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "PL1234567890")
-				self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
+				self.assertEqual(frappe.db.get_value("Customer", firm, "tax_id"), "1234567883")
+				self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
 				self.assertIsNone(frappe.db.get_value("Customer", ann, "tax_id"))
 				self.assertEqual(sync.customer_issues, [])
 		# Both orders were the one firm's
@@ -3061,11 +3104,11 @@ class TestCustomer(IntegrationTestCase):
 		_sync, firm = self.company_order(customer_id=7, account={"username": "ann", "role": "customer"})
 		# Another of its people, as a guest, writing its tax ID otherwise
 		_sync, name = self.company_order(
-			"FIRMA X", "123-456-78-90", billing_first_name="Bob", billing_email="bob@example.com"
+			"FIRMA X", "123-456-78-83", billing_first_name="Bob", billing_email="bob@example.com"
 		)
 
 		self.assertEqual(name, firm)
-		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
 
 	def test_an_order_the_staff_placed_for_a_company_and_one_for_its_person_are_two(self):
 		admin = self.make_customer("Admin", "Shop Admin", "admin")
@@ -3075,14 +3118,19 @@ class TestCustomer(IntegrationTestCase):
 		sync, ann = self.private_order(customer_id=1, account=staff)
 
 		self.assertNotIn(firm, (admin, ann))
-		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567890")])
+		self.assertEqual(self.get_shops(firm), [(SERVER, "TaxID-1234567883")])
 		self.assertIsNone(frappe.db.get_value("Customer", ann, "tax_id"))
 		self.assertEqual(self.get_shops(ann), [(SERVER, "Guest-12")])
 		self.assertEqual(self.get_shops(admin), [(SERVER, "admin")])
 		self.assertEqual(sync.customer_issues, [])
 
 	def test_the_sales_order_keeps_the_tax_id_the_order_was_placed_with(self):
-		for step, tax_id in ((self.company_order, "PL 123-456-78-90"), (self.private_order, None)):
+		# As KSeF writes a NIP, however it was typed
+		for step, tax_id, kept in (
+			(self.company_order, "PL 123-456-78-83", "1234567883"),
+			(self.company_order, "DE 123 456 789", "DE123456789"),
+			(self.private_order, None, ""),
+		):
 			with self.subTest(tax_id=tax_id):
 				sync, name = step(tax_id=tax_id) if tax_id else step()
 				sales_order = _dict()
@@ -3090,7 +3138,108 @@ class TestCustomer(IntegrationTestCase):
 				sync.set_customer_in_sales_order(sales_order)
 
 				self.assertEqual(sales_order.customer, name)
-				self.assertEqual(sales_order.woocommerce_tax_id, tax_id or "")
+				self.assertEqual(sales_order.woocommerce_tax_id, kept)
+				self.assertEqual(frappe.db.get_value("Customer", name, "tax_id"), kept or None)
+
+	def test_what_is_no_tax_id_makes_a_private_purchase_flagged(self):
+		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")
+		self.make_contact(ann, "Ann", "Smith", "ann@example.com")
+
+		# A NIP with a wrong check digit, a word with digits, a foreign number without its country code
+		for typed in ("1234567890", "brak 123", "123456789", "PL 123-456-78-80"):
+			with self.subTest(typed=typed):
+				sync, name = self.run_step(field_map=[TAX_ID_ROW], meta_data=nip(typed))
+
+				self.assertEqual(name, ann)
+				self.assertEqual(
+					(sync.order_tax_id, frappe.db.get_value("Customer", ann, "tax_id")), ("", None)
+				)
+				self.assertEqual(len(sync.customer_issues), 1)
+				self.assertIn(typed, sync.customer_issues[0])
+				self.assertIn("isn't a valid NIP", sync.customer_issues[0])
+
+	def test_what_says_there_is_no_tax_id_is_none(self):
+		# Before, every "-" made a company's Customer, and every "brak" went to the first Customer of that tax ID
+		brak = self.make_customer("Brak", "Bob Brak", customer_type="Company", tax_id="brak")
+
+		names = set()
+		for typed in ("-", "brak", "nie dotyczy", " "):
+			with self.subTest(typed=typed):
+				sync, name = self.company_order(tax_id=typed)
+				names.add(name)
+
+				self.assertNotEqual(name, brak)
+				self.assertIsNone(frappe.db.get_value("Customer", name, "tax_id"))
+				self.assertEqual((sync.order_tax_id, sync.customer_issues), ("", []))
+		# Ann's, found by her email from the second on
+		self.assertEqual(len(names), 1)
+
+	def test_every_order_of_arrival_keeps_each_order_on_a_customer_of_its_tax_id(self):
+		"""
+		An account's or guest's orders, of a person, of a sole trader's firm of their name without and with a NIP,
+		of another company, and with something that isn't a NIP, in every order they can come in, and every start
+		of one. However they come, each order ends on a Customer whose tax ID is the one it was placed with, or
+		that has none when it had none, and stays there: the invariant polish_payments invoices by.
+		"""
+		kinds = {
+			"private": {},
+			"sole trader without a NIP": {"billing_company": "Ann Smith"},
+			"sole trader": {"billing_company": "Ann Smith", "meta_data": nip("PL 123-456-78-83")},
+			"other company": {"billing_company": "Firma Y", "meta_data": nip("5260250995")},
+			"not a NIP": {"billing_company": "Ann Smith", "meta_data": nip("123")},
+		}
+		arrivals = 0
+
+		def arrive(placed: list, customer_id, account) -> None:
+			"""
+			Each kind not placed yet comes next, on top of what came before, which is checked again after it
+			"""
+			nonlocal arrivals
+			for kind in kinds:
+				if kind in (row[0] for row in placed):
+					continue
+				savepoint = f"arrival_{len(placed)}"
+				frappe.db.savepoint(savepoint)
+				order_id = 20 + len(placed)
+				sync, name = self.run_step(
+					customer_id=customer_id,
+					account=account,
+					field_map=[TAX_ID_ROW],
+					woocommerce_id=str(order_id),
+					name=f"{SERVER}~{order_id}",
+					**kinds[kind],
+				)
+				arrival = [*placed, (kind, name, sync.order_tax_id)]
+				with self.subTest(customer_id=customer_id, arrival=[row[0] for row in arrival]):
+					# Only what isn't a NIP is flagged: every Customer is the order's own
+					self.assertEqual(len(sync.customer_issues), kind == "not a NIP", sync.customer_issues)
+					self.check_arrival(arrival)
+				arrivals += 1
+				arrive(arrival, customer_id, account)
+				frappe.db.rollback(save_point=savepoint)
+
+		arrive([], 7, {"username": "ann", "role": "customer"})
+		arrive([], 0, None)
+		# Every start of each of the 120 orders, for an account and a guest
+		self.assertEqual(arrivals, 2 * (5 + 20 + 60 + 120 + 120))
+
+	def check_arrival(self, placed: list) -> None:
+		for kind, name, order_tax_id in placed:
+			self.assertEqual(
+				normalise_tax_id(frappe.db.get_value("Customer", name, "tax_id")),
+				normalise_tax_id(order_tax_id),
+				(kind, name),
+			)
+		by_kind = {kind: name for kind, name, _tax_id in placed}
+		# A company is one Customer, and the person's orders, without a NIP, go to another
+		companies = [by_kind.get("sole trader"), by_kind.get("other company")]
+		persons = {
+			by_kind[kind] for kind in ("private", "sole trader without a NIP", "not a NIP") if kind in by_kind
+		}
+		self.assertLessEqual(len(persons), 1)
+		self.assertFalse(persons & set(companies))
+		if all(companies):
+			self.assertNotEqual(*companies)
 
 	def test_an_address_the_customer_has_is_used_again_as_it_is(self):
 		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")
@@ -3421,9 +3570,9 @@ class TestCustomer(IntegrationTestCase):
 		)
 
 	def test_tax_ids_are_compared_however_they_are_written(self):
-		for tax_id in ("PL 123-456-78-90", "pl1234567890", "123 456 78 90"):
+		for tax_id in ("PL 123-456-78-83", "pl1234567883", "123 456 78 83"):
 			with self.subTest(tax_id=tax_id):
-				self.assertEqual(normalise_tax_id(tax_id), "1234567890")
+				self.assertEqual(normalise_tax_id(tax_id), "1234567883")
 		self.assertEqual(normalise_tax_id(None), "")
 
 	def test_phone_numbers_are_cleaned_as_erpnext_takes_them(self):
@@ -3562,90 +3711,3 @@ class TestCustomer(IntegrationTestCase):
 
 		self.assertFalse(frappe.db.get_value("Address", sync.billing_address, "phone"))
 		self.assertEqual(sync.phone_issues, [])
-
-
-class TestFillOrderTaxId(IntegrationTestCase):
-	"""
-	The patch that gives the Sales Orders not yet invoiced of the Customers with a tax ID their order's, and flags
-	those whose order had none, which the sync once put on a company's Customer
-	"""
-
-	def setUp(self):
-		super().setUp()
-		frappe.db.savepoint("test_fill_order_tax_id")
-		self.addCleanup(frappe.db.rollback, save_point="test_fill_order_tax_id")
-		server = make_server(customer_field_map=[TAX_ID_ROW])
-		server.db_insert()
-		for row in server.customer_field_map:
-			row.db_insert()
-		self.firm = self.make_customer("_Test WC Firm", tax_id="PL1234567890")
-		self.ann = self.make_customer("_Test WC Ann")
-
-	def make_customer(self, name, **values) -> str:
-		frappe.get_doc({"doctype": "Customer", "name": name, "customer_name": name, **values}).db_insert()
-		return name
-
-	def make_sales_order(self, name, customer, woocommerce_id, **values) -> str:
-		frappe.get_doc(
-			{
-				"doctype": "Sales Order",
-				"name": name,
-				"customer": customer,
-				"docstatus": 1,
-				"per_billed": 0,
-				"woocommerce_server": SERVER,
-				"woocommerce_id": woocommerce_id,
-				**values,
-			}
-		).db_insert()
-		return name
-
-	def test_open_sales_orders_of_a_company_get_their_orders_tax_id_or_a_flag(self):
-		from woocommerce_conduit.patches.v1 import fill_order_tax_id
-
-		with_tax_id = self.make_sales_order("_Test WC SO 1", self.firm, "21")
-		without = self.make_sales_order(
-			"_Test WC SO 2",
-			self.firm,
-			"22",
-			woocommerce_sync_issue="Totals differ",
-			woocommerce_sync_issue_checked_on="2026-12-01 10:00:00",
-		)
-		invoiced = self.make_sales_order("_Test WC SO 3", self.firm, "23", per_billed=100)
-		persons = self.make_sales_order("_Test WC SO 4", self.ann, "24")
-		orders = {
-			"21": _dict(name=f"{SERVER}~21", meta_data=nip("PL 123-456-78-90")),
-			"22": _dict(name=f"{SERVER}~22", meta_data="[]"),
-		}
-
-		with patch.object(WooCommerceOrder, "load_records", return_value=orders) as load_records:
-			fill_order_tax_id.execute()
-			fill_order_tax_id.execute()
-
-		# Only the open Sales Orders of the company, and only the meta of the tax ID. The site's own shops are
-		# read too, whose Sales Orders the mocked orders aren't.
-		args, kwargs = next(call for call in load_records.call_args_list if call.args[0] == SERVER)
-		self.assertEqual(args[1], {"21", "22"})
-		self.assertEqual((kwargs["fields"], kwargs["meta_keys"]), (["meta_data"], ["_billing_nip"]))
-		self.assertEqual(
-			frappe.db.get_value("Sales Order", with_tax_id, ["woocommerce_tax_id", "woocommerce_sync_issue"]),
-			("PL 123-456-78-90", None),
-		)
-		flagged = frappe.db.get_value(
-			"Sales Order",
-			without,
-			["woocommerce_tax_id", "woocommerce_sync_issue", "woocommerce_sync_issue_checked_on"],
-			as_dict=True,
-		)
-		self.assertFalse(flagged.woocommerce_tax_id)
-		# Flagged once, after what it had, and to be looked at again
-		self.assertEqual(
-			flagged.woocommerce_sync_issue,
-			f"Totals differ; {fill_order_tax_id.NO_TAX_ID_ISSUE.format(self.firm)}",
-		)
-		self.assertIsNone(flagged.woocommerce_sync_issue_checked_on)
-		for name in (invoiced, persons):
-			self.assertEqual(
-				frappe.db.get_value("Sales Order", name, ["woocommerce_tax_id", "woocommerce_sync_issue"]),
-				(None, None),
-			)

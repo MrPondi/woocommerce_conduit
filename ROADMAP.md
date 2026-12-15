@@ -47,6 +47,20 @@ Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update
 
 Start at: `SynchroniseSalesOrder.create_sales_order` in `tasks/sync_sales_orders.py`, `create_or_link_customer_and_address` in `tasks/order_customer.py`.
 
+### Move a Sales Order to its order's Customer from the form
+
+A tax ID added, changed or taken away in the shop after the Sales Order was made is flagged on it (`get_tax_id_change`), and the person who reads the flag cancels the Sales Order, amends it and changes its Customer by hand, finding or making the right Customer themselves. The buyer asking for a company's invoice afterwards is common. A button on the flagged Sales Order could do what the `fill_order_tax_id` patch does: `move_sales_order` finds or makes the order's Customer as for a new order, and cancels and amends the Sales Order onto it, when nothing links to it (`get_unmovable_reason`).
+
+Start at: `move_sales_order` and `get_unmovable_reason` in `tasks/customer_tax_id.py`, `public/js/sales_order.js`.
+
+### EU VAT numbers checked in VIES
+
+**Low priority for kosiarkiluba.pl:** The shop sells in Poland, and a foreign company's order is rare.
+
+`clean_tax_id` takes another EU state's VAT number by its pattern only, so a number of the right shape that VIES doesn't know is a company's tax ID to the sync. A foreign number typed without its country code isn't recognised at all, and is flagged as no tax ID. VIES's REST API (`ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number`) says whether a number is registered, and its name and address.
+
+Start at: `clean_tax_id` in `tasks/order_customer.py`.
+
 ## Configuration
 
 ### Roles beyond System Manager
