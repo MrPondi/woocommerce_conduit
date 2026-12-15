@@ -399,7 +399,7 @@ class TestMoveSalesOrder(SalesOrderCase):
 				self.assertEqual(sync_sales_orders.find_sales_order(SERVER, "31"), amendment.name)
 				# Out of the way of the next one
 				frappe.db.set_value(
-					"Sales Order", amendment.name, {"woocommerce_id": "moved", "po_no": "moved"}
+					"Sales Order", amendment.name, {"woocommerce_id": f"moved-{hold}", "po_no": "moved"}
 				)
 
 	def test_what_links_to_a_sales_order_keeps_it_where_it_is(self):

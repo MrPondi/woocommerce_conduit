@@ -22,6 +22,7 @@ from frappe.query_builder.functions import Count
 from frappe.utils import add_days, cstr, escape_html, flt, get_datetime, getdate, strip_html
 from rq.timeouts import JobTimeoutException
 
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.deleted_orders import get_deleted_order_ids, is_deleted_order
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
 from woocommerce_conduit.tasks.order_lines import get_json_lines, get_line_name
@@ -70,6 +71,9 @@ ITEMS_SAVEPOINT = "woocommerce_import_items"
 REFERENCE_NO_LENGTH = 140
 # The order numbers a notification of orders waiting for an import names, the rest are counted
 MAX_ORDERS_NAMED = 20
+# How long the cache remembers that an order, as WooCommerce last modified it, was brought up: longer than the
+# order sync's overlap and the hour between its runs, so the next runs, which list it again, leave it out
+BROUGHT_UP_FOR = 24 * 60 * 60
 
 STATUS_IN_PROGRESS = "In Progress"
 STATUS_SUCCESS = "Success"
@@ -126,6 +130,7 @@ def start_order_import(order_import: str) -> bool:
 		frappe.has_permission("Item Price", "create", throw=True)
 	# The site's serials may have moved since the file was saved
 	check_serial_numbers(doc)
+	check_integrations_live()
 
 	return enqueue_order_import(doc.name, doc.woocommerce_server)
 
@@ -171,6 +176,9 @@ def import_orders(order_import: str) -> None:
 	when it is done, and rolled back and logged when it fails, so an import that stops keeps what it made and
 	is carried on by starting it again.
 	"""
+	# Queued before the switch went off: Start Import checked it. Started again, it carries on.
+	if skip_while_off("the order import"):
+		return
 	doc = frappe.get_doc("WooCommerce Order Import", order_import)
 	# ERPNext changes a Sales Order's status on a copy of its own, which the status push would send to the shop.
 	# polish_payments reads it too: it prints no fiscal receipt for the invoices made meanwhile.
@@ -400,6 +408,7 @@ def count_orders_to_import(order_import: str) -> dict:
 	"""
 	doc = frappe.get_doc("WooCommerce Order Import", order_import)
 	doc.check_permission("read")
+	check_integrations_live()
 	try:
 		records = list_orders_to_import(doc, ["name", "payment_method", "payment_method_title", "total"])
 	except Exception as error:
@@ -437,6 +446,10 @@ def notify_orders_to_import(records: list[dict]) -> None:
 	makes none for them, as an order it first sees completed is the import's, so they wait for one, and nothing
 	else says so: an order completed while the sync was paused, entered in wp-admin as completed, or completed
 	within the hour after its webhook failed. One notification per shop and run, naming the orders.
+
+	Each order is brought up once for each change WooCommerce made to it (was_brought_up), also when the next run
+	lists it again: the sync reads an overlap before its cursor (ORDER_SYNC_OVERLAP), where an order that the
+	last run missed, by the clocks or a slow request, is found.
 	"""
 	completed = defaultdict(list)
 	for record in records:
@@ -454,13 +467,29 @@ def notify_orders_to_import(records: list[dict]) -> None:
 		if row and ACTION_SUBMIT in row.get_actions():
 			continue
 		waiting = set(leave_out_imported(woocommerce_server, [record["name"] for record in server_records]))
+		new = [
+			record for record in server_records if record["name"] in waiting and not was_brought_up(record)
+		]
 		numbers = [
 			cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
-			for record in server_records
-			if record["name"] in waiting
+			for record in new
 		]
 		if numbers:
 			send_orders_to_import_notification(woocommerce_server, numbers)
+			for record in new:
+				frappe.cache.set_value(get_brought_up_key(record), 1, expires_in_sec=BROUGHT_UP_FOR)
+
+
+def get_brought_up_key(record: dict) -> str:
+	return f"woocommerce_order_to_import::{record['name']}::{cstr(record.get('date_modified_gmt'))}"
+
+
+def was_brought_up(record: dict) -> bool:
+	"""
+	Whether a notification named the order, as WooCommerce last modified it, in the last day. A lost cache
+	names it again.
+	"""
+	return bool(frappe.cache.get_value(get_brought_up_key(record), expires=True))
 
 
 def send_orders_to_import_notification(woocommerce_server: str, numbers: list[str]) -> None:
@@ -555,9 +584,10 @@ class OrderImport(SynchroniseSalesOrder):
 		return cstr(wc_order.number or wc_order.woocommerce_id) if wc_order else None
 
 	def run(self) -> ImportResult:
-		# Under the order's lock, as a webhook may sync it meanwhile. An import runs while the order sync is
-		# paused for the setup of the shop, so the pause doesn't stop it.
-		self.run_locked(self.import_wc_order, while_paused=True)
+		# Under the order's lock, as a webhook may sync it meanwhile, and committed inside it, so that sync sees
+		# the Sales Order. An import runs while the order sync is paused for the setup of the shop, so the pause
+		# doesn't stop it.
+		self.run_locked(self.import_wc_order, while_paused=True, commit=True)
 		return self.result or ImportResult(RESULT_SKIPPED, _("Nothing was done"))
 
 	def skip(self, message: str) -> None:

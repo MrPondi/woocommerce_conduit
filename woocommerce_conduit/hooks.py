@@ -34,6 +34,13 @@ doctype_js = {
 after_install = "woocommerce_conduit.install.after_install"
 after_migrate = "woocommerce_conduit.install.after_migrate"
 
+# Testing
+# -------
+
+# The tests refuse a site that sets integrations_live (one that calls real services, as production does), unless
+# the live tests run, and write no Error Logs, which no rollback undoes
+before_tests = "woocommerce_conduit.tests.before_tests"
+
 # Document Events
 # ---------------
 
@@ -50,9 +57,16 @@ doc_events = {
 		"after_rename": "woocommerce_conduit.tasks.customer_duplicates.record_merge",
 	},
 	"Sales Order": {
-		"on_submit": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
-		"on_cancel": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
-		"on_change": "woocommerce_conduit.tasks.order_status.enqueue_status_push_from_hook",
+		# The stock it reserves, which needs no Stock Ledger Entry: when it is submitted or cancelled, its lines
+		# change, or its status does (closed, re-opened), which ERPNext writes with db_set
+		# The status push, which sees the status changes ERPNext makes with db_set too
+		"on_change": [
+			"woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
+			"woocommerce_conduit.tasks.order_status.enqueue_status_push_from_hook",
+		],
+		# One Sales Order per WooCommerce order that isn't cancelled, which the database keeps too: a person who
+		# makes another gets told which one the order has
+		"validate": "woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
 		# A Sales Order a person deletes stays deleted: the sync doesn't make it again
 		"after_insert": "woocommerce_conduit.tasks.deleted_orders.forget_deleted_order",
 		"on_trash": "woocommerce_conduit.tasks.deleted_orders.record_deleted_sales_order",

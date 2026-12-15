@@ -2,6 +2,7 @@ import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 from woocommerce_conduit.custom_fields import get_custom_fields
+from woocommerce_conduit.unique_order_index import ensure_unique_order_index
 
 SETTINGS = "WooCommerce Settings"
 
@@ -9,12 +10,16 @@ SETTINGS = "WooCommerce Settings"
 def after_install():
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
+	# On the Sales Order's custom fields, so after them. A new site runs no patches.
+	ensure_unique_order_index()
 
 
 def after_migrate():
 	# A field changed in custom_fields.py is updated on every site. Only the fields that differ are saved.
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
+	# Made by its patch: one query once it is there
+	ensure_unique_order_index()
 
 
 def set_settings_defaults() -> None:

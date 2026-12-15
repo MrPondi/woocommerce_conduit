@@ -4,8 +4,9 @@ from collections import defaultdict
 import frappe
 from erpnext.stock.doctype.warehouse.warehouse import get_child_warehouses
 from frappe import _
-from frappe.utils import create_batch, escape_html, flt
+from frappe.utils import create_batch, cstr, escape_html, flt
 
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
 from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
@@ -56,12 +57,44 @@ def update_stock_levels_from_ledger(doc, method=None):
 
 def update_stock_levels_for_woocommerce_item(doc, method=None):
 	"""
-	Intended to be triggered by the on_submit and on_cancel of a Sales Order. A Sales Order reserves stock
-	without a Stock Ledger Entry, and that only counts on a server that subtracts reserved stock.
+	Intended to be triggered by the on_change of a Sales Order. A Sales Order reserves stock without a Stock
+	Ledger Entry, and that only counts on a server that subtracts reserved stock. on_change runs when it is
+	submitted or cancelled, when its lines change after it is submitted (Update Items), and when its status does
+	(closed, re-opened, held, resumed), which ERPNext writes with db_set. Its Items are pushed when what it
+	reserves may have changed (get_reservation), those of its lines before and after, each once a transaction,
+	and not while a push of it still waits (push_pending_stock_updates).
 	"""
 	if frappe.in_test or doc.doctype != "Sales Order" or not reserved_stock_is_subtracted():
 		return
-	enqueue_stock_updates({row.item_code for row in doc.get("items") or [] if row.item_code})
+	before = doc.get_doc_before_save()
+	if get_reservation(doc) == get_reservation(before):
+		return
+	enqueue_stock_updates(
+		{
+			row.item_code
+			for order in (doc, before)
+			if order
+			for row in order.get("items") or []
+			if row.item_code
+		}
+	)
+
+
+def get_reservation(sales_order) -> tuple | None:
+	"""
+	What a Sales Order reserves, as far as a change of it shows: the status of a submitted one, and its lines'
+	Items, warehouses and quantities in the stock UOM. None for a draft or a cancelled one, which reserve
+	nothing. What a delivery takes off comes with its Stock Ledger Entries.
+	"""
+	if not sales_order or sales_order.docstatus != 1:
+		return None
+	return (
+		sales_order.status,
+		sorted(
+			(cstr(row.item_code), cstr(row.warehouse), flt(row.stock_qty))
+			for row in sales_order.get("items") or []
+		),
+	)
 
 
 def enqueue_stock_update(item_code: str):
@@ -95,7 +128,7 @@ def push_pending_stock_updates():
 	"""
 	item_codes = frappe.flags.pop(PENDING_ITEMS_FLAG, None)
 	# Checked once a transaction, not for each of its Stock Ledger Entries
-	if not item_codes or not stock_sync_is_enabled():
+	if not item_codes or not stock_sync_is_enabled() or skip_while_off("the stock push"):
 		return
 	linked = get_linked_items(item_codes)
 	if len(linked) > MAX_ITEMS_PUSHED_ALONE:
@@ -136,7 +169,7 @@ def update_stock_levels_for_all_enabled_items_in_background():
 	Push the stock of every Item linked to a WooCommerce Product, ITEMS_PER_JOB Items a job. A safety net for
 	stock that changed without one of the hooked documents.
 	"""
-	if not stock_sync_is_enabled():
+	if not stock_sync_is_enabled() or skip_while_off("the daily stock push"):
 		return
 
 	item_codes = sorted(
@@ -168,6 +201,8 @@ def update_stock_levels_of_items(item_codes: list[str]):
 	Items, their products read and written in batches (push_stock). An Item or product that fails is
 	logged, and the others go on.
 	"""
+	if skip_while_off("the stock push"):
+		return
 	pushes = defaultdict(dict)
 	for item_code in item_codes:
 		try:
@@ -188,6 +223,7 @@ def sync_item_stock_to_woocommerce(item_code: str):
 	frappe.has_permission("Item", "write", doc=item_code, throw=True)
 	if not stock_sync_is_enabled():
 		frappe.throw(_("Stock sync is not enabled on any WooCommerce Server"))
+	check_integrations_live()
 	return update_stock_levels_on_woocommerce_site(item_code)
 
 
@@ -202,6 +238,9 @@ def update_stock_levels_on_woocommerce_site(item_code: str) -> bool:
 	Raises:
 		frappe.ValidationError: If a product couldn't be read or written, which is logged
 	"""
+	# The Item form checked it already, so this is the job, queued before the switch went off
+	if skip_while_off("the stock push"):
+		return False
 	item = frappe.get_doc("Item", item_code)
 	if not has_stock_to_sync(item):
 		return False

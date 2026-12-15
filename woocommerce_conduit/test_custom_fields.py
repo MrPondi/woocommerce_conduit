@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.model.mapper import map_doc
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit.custom_fields import get_custom_fields, get_customer_form_top
@@ -69,6 +70,16 @@ class TestCustomFields(IntegrationTestCase):
 		self.assertEqual({field: duplicate.get(field) for field in values}, dict.fromkeys(values))
 		amendment = frappe.copy_doc(sales_order)
 		self.assertEqual({field: amendment.get(field) for field in values}, values)
+
+	def test_the_delivery_note_takes_the_parcel_recipient_of_its_sales_order(self):
+		# ERPNext's mapper (make_delivery_note) copies a field of the same name unless it is no-copy
+		sales_order = frappe.new_doc("Sales Order")
+		sales_order.woocommerce_recipient_contact = "Bob Nowak-Ann Smith"
+		delivery_note = frappe.new_doc("Delivery Note")
+
+		map_doc(sales_order, delivery_note, {"doctype": "Delivery Note"})
+
+		self.assertEqual(delivery_note.woocommerce_recipient_contact, "Bob Nowak-Ann Smith")
 
 	def test_each_field_follows_a_field_of_its_doctype(self):
 		# Frappe puts a field whose insert_after it doesn't find at the end of the form, such as after a rename

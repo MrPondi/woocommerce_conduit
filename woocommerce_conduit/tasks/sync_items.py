@@ -12,6 +12,7 @@ from frappe.utils import cint, convert_utc_to_system_timezone, cstr, flt, get_da
 from frappe.utils.html_utils import clean_html, sanitize_html
 
 from woocommerce_conduit.exceptions import SyncDisabledError
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_meta_keys
 from woocommerce_conduit.tasks.sync import unescape_text
 from woocommerce_conduit.tasks.taxes import PARENT_TAX_CLASS
@@ -145,6 +146,7 @@ def start_product_import(woocommerce_server: str) -> bool:
 	frappe.has_permission("Item", "create", throw=True)
 	if server.price_list or server.sales_price_list:
 		frappe.has_permission("Item Price", "create", throw=True)
+	check_integrations_live()
 	return enqueue_product_import(server.name)
 
 
@@ -216,6 +218,8 @@ def import_products(woocommerce_server: str):
 	to, and an import that stops would keep nothing. The products are read WC_PAGE_LIMIT a request
 	(read_products), the variations one by one. The server's form shows the progress.
 	"""
+	if skip_while_off("the product import"):
+		return
 	try:
 		products = get_products_to_import(woocommerce_server)
 	except Exception:
@@ -343,6 +347,7 @@ def sync_woocommerce_product(woocommerce_product_name: str):
 	explicit request, so an Item that is already linked is updated too.
 	"""
 	frappe.has_permission("Item", "write", throw=True)
+	check_integrations_live()
 	run_item_sync(woocommerce_product_name=woocommerce_product_name, force_update=True)
 
 
@@ -352,6 +357,7 @@ def sync_item_from_woocommerce(item_code: str):
 	Update one ERPNext Item from its WooCommerce Product(s), from the Item form
 	"""
 	frappe.has_permission("Item", "write", doc=item_code, throw=True)
+	check_integrations_live()
 	run_item_sync(item_code=item_code, force_update=True)
 
 

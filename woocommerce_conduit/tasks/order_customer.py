@@ -22,7 +22,8 @@ An order never renames the Customer it finds or rewrites its Addresses: ERPNext 
 tax ID on every Sales Order, invoice and delivery of it, and renders their addresses from the linked Address
 whenever they are saved. The order adds the Address and Contact the Customer lacks, its Sales Order links
 them, and it is flagged when the Customer bears another name than the order. An order shipped to someone else,
-a gift say, also gives its recipient a Contact at the shipping Address, which a Shipment of its delivery takes.
+a gift say, also gives its recipient a Contact at the shipping Address, which its Sales Order names, for the
+parcel's label.
 """
 
 import re
@@ -324,6 +325,21 @@ def get_buyer(billing: dict, tax_id=None, region: str | None = None) -> frappe._
 		phone_region=region,
 		tax_id=cstr(tax_id).strip(),
 	)
+
+
+def set_contact_phone(contact_name: str, phone: str | None) -> None:
+	"""
+	Give a Contact this one phone, or none, as a recipient's taken again has this order's shipping phone. Saved
+	only when it differs.
+	"""
+	contact: Contact = frappe.get_doc("Contact", contact_name)  # type: ignore
+	if [row.phone for row in contact.phone_nos] == ([phone] if phone else []):
+		return
+	contact.phone_nos = []
+	if phone:
+		contact.add_phone(phone, is_primary_mobile_no=1, is_primary_phone=1)
+	contact.flags.ignore_mandatory = True
+	contact.save()
 
 
 def get_recipient(shipping: dict, region: str | None = None) -> frappe._dict:
@@ -941,23 +957,32 @@ class SalesOrderCustomerMixin:
 
 	def set_recipient_contact(self, buyer, shipping: dict) -> None:
 		"""
-		A Contact for the person the order is shipped to, when the order ships to an Address of its own that
-		names someone other than the buyer, a gift's recipient say: at that Address, so the Shipment of its
-		delivery is addressed to them (erpnext_shipping takes the one Contact of the Customer at the delivery
-		Address). The Customer's Contact of the recipient there is taken, else one is made. It has the shipping
-		phone, else the buyer's, as the Address has, and no email, as WooCommerce's shipping address has none.
-		It is never the primary Contact. The Sales Order keeps the buyer's Contact, as it is the buyer's.
+		A Contact for the person the order is shipped to, when its shipping address names someone other than
+		the buyer, a gift's recipient say, at another Address than the billing one: flagged Parcel Recipient
+		(`woocommerce_recipient`), at the shipping Address (`Contact.address`), with the shipping first and last
+		name and company, and this order's shipping phone, none when the shop has none. It has no email, as
+		WooCommerce's shipping address has none, so the carrier's notices go to the buyer. The Sales Order names
+		it (`woocommerce_recipient_contact`), and ERPNext's mapper carries it to the Delivery Note, which a
+		shipping service reads for the parcel's label, falling back to the buyer's phone itself. Nothing looks a
+		recipient up by Address, so a later order to the Address without a recipient names none.
+
+		The Customer's Contact of the recipient at that Address is taken again, with its phone set to this
+		order's (or none), else one is made. It is never the primary Contact. A recipient at the billing Address
+		(same lines and phone, only the name differs) gets none, as a Contact there would read as the buyer's.
+		The Sales Order keeps the buyer's Contact, as it is the buyer's.
 		"""
-		if self.shipping_address == self.billing_address:
+		self.recipient_contact = None
+		if not has_address(shipping) or self.shipping_address == self.billing_address:
 			return
 		recipient = get_recipient(shipping, self.get_phone_region(shipping.get("country")))
 		person = f"{recipient.first_name} {recipient.last_name}"
 		if not person.strip() or same_name(person, f"{buyer.first_name} {buyer.last_name}"):
 			return
-		recipient.phone = recipient.phone or buyer.phone
-		self.recipient_contact = get_recipient_contact(
-			self.customer.name, recipient, self.shipping_address
-		) or create_contact(
+		if existing := get_recipient_contact(self.customer.name, recipient, self.shipping_address):
+			set_contact_phone(existing, recipient.phone)
+			self.recipient_contact = existing
+			return
+		self.recipient_contact = create_contact(
 			recipient,
 			self.shipping_address,
 			self.customer,
@@ -975,6 +1000,7 @@ class SalesOrderCustomerMixin:
 		sales_order.woocommerce_tax_id = self.order_tax_id
 		sales_order.customer_address = self.billing_address
 		sales_order.shipping_address_name = self.shipping_address
+		sales_order.woocommerce_recipient_contact = self.recipient_contact
 		if not self.contact:
 			return
 		# As ERPNext fills them in for a Contact

@@ -37,6 +37,10 @@ INACTIVE_ACTIONS = frozenset({ACTION_CANCEL, ACTION_CLOSE, ACTION_SKIP})
 
 # The payment gateway decides on these, so ERPNext must not push them over the gateway's
 PAYMENT_OWNED_STATUSES = ("checkout-draft", "pending", "failed", "on-hold", "processing")
+# The one exception: an order on hold, which waits for a bank transfer that the shop never sees, is set to
+# processing once its Sales Order is paid in full in ERPNext (get_paid_release), as a gateway sets a paid order
+PAID_RELEASE_FROM = "on-hold"
+PAID_RELEASE_TO = "processing"
 # The status of an order in the trash. An order that the shop deleted for good is taken for one in the trash,
 # which it usually went through.
 TRASH_STATUS = "trash"

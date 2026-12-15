@@ -9,6 +9,7 @@ import frappe
 from frappe import _
 from werkzeug.wrappers import Response
 
+from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.tasks.sync_sales_orders import enqueue_sales_order_sync
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -67,6 +68,10 @@ def order_created(*args, **kwargs):
 		return Response(response=_("Missing Header"), status=HTTPStatus.BAD_REQUEST)
 	# Answered, so WooCommerce saves the webhook without an error. Nothing is done for it.
 	if PING.match(data):
+		return Response(status=HTTPStatus.OK)
+	# A restored or copied site that gets the shop's webhooks acknowledges them, and syncs nothing, which would
+	# read the shop
+	if skip_while_off("a WooCommerce webhook"):
 		return Response(status=HTTPStatus.OK)
 
 	wc_server, refusal = validate_request()

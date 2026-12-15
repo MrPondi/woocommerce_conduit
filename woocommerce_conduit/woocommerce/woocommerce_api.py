@@ -27,6 +27,7 @@ from frappe.utils.password import get_decrypted_password
 from woocommerce import API
 
 from woocommerce_conduit.exceptions import SyncDisabledError
+from woocommerce_conduit.integrations import check_client_call
 
 WC_RESOURCE_DELIMITER = "~"
 # The most of a response that an Integration Request keeps
@@ -50,7 +51,8 @@ class WooCommerceAPI(API):
 	"""
 	The REST API client of one WooCommerce Server. A request that finds the shop busy or failing is sent
 	again (see get_retry_delay). Its failed requests, and all of them when the server has Log All Requests
-	ticked, are kept as Integration Requests.
+	ticked, are kept as Integration Requests. It sends nothing while the site's integrations_live switch is
+	off (integrations.py).
 	"""
 
 	def __init__(
@@ -74,6 +76,8 @@ class WooCommerceAPI(API):
 		`idempotent` marks a POST that only sets values, such as a batch of updates, which may be sent again
 		like a PUT (see get_retry_delay)
 		"""
+		# A restored or copied site never calls the shop
+		check_client_call()
 		# Every try goes through the client again, which signs it anew: a shop without https refuses an
 		# OAuth signature that it has seen before
 		started = monotonic()

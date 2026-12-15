@@ -245,6 +245,22 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 			{
+				# The Contact of the person the order is shipped to when it isn't the buyer, a gift's recipient
+				# (set_recipient_contact), for the parcel's label. Empty when the order ships to the buyer. Not
+				# no-copy, as ERPNext's mapper copies no such field to the Delivery Note, which has it too; a
+				# Duplicate takes it with the shipping Address it belongs to.
+				"fieldname": "woocommerce_recipient_contact",
+				"label": _("Parcel Recipient"),
+				"fieldtype": "Link",
+				"options": "Contact",
+				"depends_on": "eval:doc.woocommerce_recipient_contact",
+				"read_only": 1,
+				"no_copy": 0,
+				"print_hide": 1,
+				"insert_after": "woocommerce_tax_id",
+				"module": MODULE,
+			},
+			{
 				"fieldname": "woocommerce_last_sync_hash",
 				"label": _("WooCommerce Last Sync Hash"),
 				"fieldtype": "Datetime",
@@ -258,6 +274,20 @@ def get_custom_fields() -> dict[str, list[dict]]:
 			},
 		],
 		# The product and the line of the WooCommerce order a row was made from, which only the sync writes
+		"Delivery Note": [
+			{
+				# The Sales Order's parcel recipient, which ERPNext's mapper copies, as the field has the same
+				# name: who the shipping service names on the label, at the shipping Address. A person may pick
+				# another Contact, or empty it to ship to the buyer.
+				"fieldname": "woocommerce_recipient_contact",
+				"label": _("Parcel Recipient"),
+				"fieldtype": "Link",
+				"options": "Contact",
+				"print_hide": 1,
+				"insert_after": "shipping_address",
+				"module": MODULE,
+			},
+		],
 		"Sales Order Item": [
 			{
 				"fieldname": "woocommerce_id",

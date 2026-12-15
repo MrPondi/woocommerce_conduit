@@ -13,11 +13,13 @@ from frappe.utils.data import map_trackers, now
 from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
 from woocommerce_conduit.tasks.order_status import (
 	SalesOrderStatusMixin,
+	get_paid_release,
 	get_status_to_push,
 	get_statuses_to_sync,
 )
@@ -30,6 +32,7 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 	ACTION_HOLD,
 	ACTION_SUBMIT,
 	ENDING_ACTIONS,
+	PAID_RELEASE_FROM,
 	is_active_status,
 	normalise_status,
 )
@@ -80,6 +83,7 @@ class SyncedOrder(SalesOrder):
 		woocommerce_payment_method: DF.Data
 		woocommerce_payment_method_id: DF.Data
 		woocommerce_tax_id: DF.Data
+		woocommerce_recipient_contact: DF.Link | None
 		woocommerce_sync_issue: DF.SmallText
 		woocommerce_sync_issue_checked_by: DF.Link | None
 		woocommerce_sync_issue_checked_on: DF.Datetime | None
@@ -99,6 +103,8 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	Sync an order in the background. The job gets names and loads the documents itself. A job that is
 	still waiting in the queue will pick up everything that changed, so a second one is dropped.
 	"""
+	if skip_while_off("the order sync"):
+		return
 	# Picked up again when the sync is unpaused
 	if is_order_sync_paused(get_domain_and_id_from_woocommerce_record_name(woocommerce_order_name)[0]):
 		return
@@ -122,6 +128,8 @@ def sync_woocommerce_orders_modified_since(date_time_from=None):
 	once the orders are listed and their jobs enqueued, not once they are synced: an order whose sync fails is
 	tried again by retry_unsynced_orders.
 	"""
+	if skip_while_off("the hourly order sync"):
+		return
 	settings: WooCommerceSettings = frappe.get_cached_doc("WooCommerce Settings")  # type: ignore
 
 	if not date_time_from:
@@ -151,7 +159,7 @@ def sync_paused_orders(woocommerce_server: str, since):
 	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused.
 	"""
 	# Without a date every order of the shop would be synced
-	if not since:
+	if not since or skip_while_off("the sync of paused orders"):
 		return
 	for order_name in get_names_of_wc_orders(
 		date_time_from=since, status=get_statuses_to_sync(), servers=[woocommerce_server]
@@ -165,6 +173,7 @@ def sync_woocommerce_order(woocommerce_order_name: str):
 	Sync one WooCommerce Order with its Sales Order, from the WooCommerce Order form
 	"""
 	frappe.has_permission("Sales Order", "create", throw=True)
+	check_integrations_live()
 	return run_sales_order_sync(woocommerce_order_name=woocommerce_order_name)
 
 
@@ -237,21 +246,33 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		"""
 		Run synchronisation
 		"""
-		self.run_locked(self.sync_wc_order_with_erpnext_order)
+		self.run_locked(self.sync_wc_order_with_erpnext_order, commit=True)
 
 	def push_status(self):
 		"""
 		Set the WooCommerce Order to the status that its Sales Order has now
 		"""
-		self.run_locked(self.push_status_to_woocommerce)
+		self.run_locked(self.push_status_to_woocommerce, commit=True)
 
-	def run_locked(self, sync, while_paused: bool = False):
+	def run_locked(self, sync, while_paused: bool = False, commit: bool = False):
 		"""
 		Load both orders and sync them. The documents are loaded inside the lock, so the webhook, the hourly
 		sync and the form can't all create the Sales Order of the same WooCommerce Order, or
 		change it on top of each other. `while_paused` runs it also when the server's order sync is paused, as
 		an Order Import does.
+
+		`commit` is for a caller with nothing of its own to commit, a job or the form. Once it holds the lock, it
+		commits first, so the sync reads what the one that held the lock before it committed: MariaDB's
+		REPEATABLE READ would otherwise keep showing it the database as it was at its first read, which may have
+		been before it waited for the lock. And it commits what the sync did before the lock is released, so the
+		next one sees the Sales Order this one made, rather than make another. The database refuses a second
+		one anyway (unique_order_index.py).
 		"""
+		# Asked for in the form, rather than by a job, which is skipped quietly
+		if frappe.request:
+			check_integrations_live()
+		elif skip_while_off("the sync of WooCommerce orders"):
+			return
 		woocommerce_server = get_domain_and_id_from_woocommerce_record_name(self.get_record_name())[0]
 		if not while_paused and is_order_sync_paused(woocommerce_server):
 			# Asked for in the form, rather than by a job that was queued before the pause
@@ -266,10 +287,14 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		# Everything the sync makes or saves for the order is made in here: its Sales Order, an amendment, the
 		# Order Import's invoice and Delivery Note. ERPNext writes no Item Prices from their lines.
 		with filelock(self.get_lock_name(), timeout=120), without_item_price_writes():
+			if commit:
+				commit_order_sync()
 			try:
 				self.load_orders()
 				self.get_corresponding_sales_order_or_woocommerce_order()
 				sync()
+				if commit:
+					commit_order_sync()
 			except Exception:
 				error_message = (
 					f"{frappe.get_traceback()}\n\n"
@@ -380,6 +405,10 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		Set the WooCommerce Order to the status that the server maps the status of its Sales Order to. If
 		WooCommerce changed the order in the meantime, say a payment came in, it wins and the order is
 		pulled instead. Otherwise that payment would be undone with a stale status.
+
+		The one exception is the paid release (`get_paid_release`): a Sales Order paid in full in ERPNext whose
+		order the shop still has on hold is pushed `processing` after that pull too, as nothing would push it
+		later: the pull's own save of the Sales Order is the sync's, which pushes nothing.
 		"""
 		# Deleting the order is the change WooCommerce made, and there is nothing to push it to
 		if self.deleted_in_woocommerce:
@@ -388,14 +417,23 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if not (self.sales_order and self.woocommerce_order):
 			return
 
-		if wc_order_changed(
+		pulled = wc_order_changed(
 			self.woocommerce_order.woocommerce_date_modified, self.sales_order.woocommerce_last_sync_hash
-		):
+		)
+		if pulled:
 			self.sync_wc_order_with_erpnext_order()
-			return
+			if not self.sales_order:
+				return
 
 		status = get_status_to_push(self.sales_order)
 		if not status:
+			return
+		# Pushed over the gateway's on-hold only while the shop has the order on hold
+		released = status == get_paid_release(self.sales_order)
+		if released and normalise_status(self.woocommerce_order.status) != PAID_RELEASE_FROM:
+			return
+		# Otherwise what WooCommerce changed wins
+		if pulled and not released:
 			return
 
 		if normalise_status(self.woocommerce_order.status) != status:
@@ -413,6 +451,39 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			},
 			update_modified=False,
 		)
+		if released:
+			# What a pull of the new status would do: lift the hold, so the paid Sales Order can be invoiced
+			self.apply_new_status(status)
+
+	def apply_new_status(self, status: str) -> None:
+		"""
+		Do to the Sales Order what the row of the status map for its order's new status ticks, as a pull does
+		when the status changes
+		"""
+		wc_server: WooCommerceServer = frappe.get_cached_doc(
+			"WooCommerce Server", self.sales_order.woocommerce_server
+		)  # type: ignore
+		row = wc_server.get_order_status_row(status)
+		self.apply_status_actions(row.get_actions() if row else frozenset(), active=is_active_status(row))
+
+	def insert_sales_order(self, new_sales_order: SyncedOrder, name: str | None) -> None:
+		"""
+		Insert the new Sales Order, named `name`, or by the naming series when None. The database keeps one per
+		order that isn't cancelled (unique_order_index.py), and refuses another that a sync made meanwhile.
+		"""
+		try:
+			new_sales_order.insert(set_name=name)
+		except frappe.UniqueValidationError:
+			if existing := find_sales_order(
+				new_sales_order.woocommerce_server, new_sales_order.woocommerce_id
+			):
+				frappe.throw(
+					_("WooCommerce order {0} has Sales Order {1} already").format(
+						self.woocommerce_order.name, existing
+					),
+					frappe.UniqueValidationError,
+				)
+			raise
 
 	def update_sales_order(self, actions: frozenset[str] = frozenset(), active: bool = False):
 		"""
@@ -531,7 +602,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		new_sales_order.flags.created_by_sync = True
 		# Named here rather than by a hook or a Sales Order class, which could clash with other apps and would
 		# name the Sales Orders made by hand too. None leaves it to the naming series.
-		new_sales_order.insert(set_name=get_sales_order_name(wc_server, order_number))
+		self.insert_sales_order(new_sales_order, get_sales_order_name(wc_server, order_number))
 
 		# Kept, but flagged for a person to look at
 		notes = [*self.phone_issues, *self.price_issues]
@@ -558,6 +629,16 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			# The Sales Order is made, so a hold that fails must not undo it
 			error_message = f"{frappe.get_traceback()}\n\nSales Order Data{new_sales_order.as_dict()!s}"
 			frappe.log_error("WooCommerce Error", error_message)
+
+
+def commit_order_sync() -> None:
+	"""
+	Commit what the sync of an order did, while it holds the order's lock (run_locked). A test rolls back
+	instead.
+	"""
+	if frappe.in_test:
+		return
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
 def get_payment_method(wc_order) -> str | None:
@@ -713,12 +794,12 @@ def get_names_of_wc_orders(
 
 	`date_time_from` is of ERPNext's clock (the cursor, when a sync was paused), so it is sent in UTC, which
 	WooCommerce compares with `date_modified_gmt`: the shop's timezone may not be ERPNext's. The orders are read
-	from ORDER_SYNC_OVERLAP before it.
+	from ORDER_SYNC_OVERLAP before it. Those of the overlap are brought up for an import too, as the last run may
+	have missed them, but only once (notify_orders_to_import).
 
 	Raises when WooCommerce can't be reached, so an unreachable shop isn't taken for one without orders.
 	"""
 	filters = []
-	since = None
 	if date_time_from:
 		since = system_time_to_utc(date_time_from)
 		filters.append(
@@ -733,24 +814,15 @@ def get_names_of_wc_orders(
 			"filters": filters,
 			# The status and number tell the orders that wait for an import
 			"fields": ["name", "status", "number"],
-			# Tells the orders of the overlap from those modified since
+			# Which change of an order was brought up for an import (was_brought_up)
 			"extra_wc_fields": ["date_modified_gmt"],
 			"page_length": MAX_ORDERS_PER_SYNC,
 			"servers": servers,
 			"strict": True,
 		}
 	)
-	# The last run brought up those of the overlap already
-	bring_up_orders_to_import([record for record in records if modified_since(record, since)])
+	bring_up_orders_to_import(records)
 	return get_changed_order_names(records)
-
-
-def modified_since(record: dict, since: datetime | None) -> bool:
-	"""
-	Whether WooCommerce modified an order after `since`, in UTC. One without its `date_modified_gmt` counts.
-	"""
-	modified = record.get("date_modified_gmt")
-	return not (since and modified) or get_datetime(modified) > since
 
 
 def bring_up_orders_to_import(records: list[dict]) -> None:

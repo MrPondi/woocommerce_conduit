@@ -194,6 +194,8 @@ jobs:
           bench setup requirements --dev
           bench new-site --db-root-password root --admin-password admin test_site
           bench --site test_site set-config allow_tests true
+          # Every app calls a real service (a sandbox here) only on a site that sets the switch
+          bench --site test_site set-config integrations_live 1
           for name in "${installs[@]}"; do
             bench --site test_site install-app "$name"
           done
