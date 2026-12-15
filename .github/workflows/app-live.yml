@@ -31,7 +31,7 @@ on:
         type: string
         required: true
       apps:
-        description: As in app-tests.yml, `<app> <git url> [<branch>]` per line, ERPNext aside
+        description: As in app-tests.yml, `<app> <git url> [<branch> [<commit>]]` per line, ERPNext aside
         type: string
         default: ''
       setup-site:
@@ -186,9 +186,14 @@ jobs:
         run: |
           bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_REF" --resolve-deps
           installs=(erpnext)
-          while read -r name url branch; do
+          while read -r name url branch commit; do
             [[ -z "$name" || "$name" == \#* ]] && continue
             bench get-app "$name" "$url" ${branch:+--branch "$branch"}
+            if [[ -n "$commit" ]]; then
+              # That commit of the branch, not its tip: get-app clones a branch, which takes no commit
+              git -C "apps/$name" fetch --depth 1 origin "$commit"
+              git -C "apps/$name" checkout --detach "$commit"
+            fi
             installs+=("$name")
           done <<< "$APPS"
           bench get-app "$APP" "$GITHUB_WORKSPACE"
@@ -206,6 +211,9 @@ jobs:
           fi
           bench build
 
+      # The names come from an input, and Actions reads a secret by a name only written in the workflow, so the
+      # step gets all the secrets the caller inherits, in this step's environment only, and passes on the ones
+      # named. The others reach no later step, and the logs mask them all.
       - name: Secrets
         env:
           SECRETS: ${{ toJSON(secrets) }}
@@ -243,6 +251,9 @@ jobs:
       - name: Clone
         uses: actions/checkout@v7
 
+      # The names come from an input, and Actions reads a secret by a name only written in the workflow, so the
+      # step gets all the secrets the caller inherits, in this step's environment only, and passes on the ones
+      # named. The others reach no later step, and the logs mask them all.
       - name: Secrets
         env:
           SECRETS: ${{ toJSON(secrets) }}
