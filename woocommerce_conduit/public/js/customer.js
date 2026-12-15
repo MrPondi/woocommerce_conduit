@@ -159,11 +159,16 @@ function render_comparison(review) {
 		],
 		[__("Created"), (customer) => escape(frappe.datetime.str_to_user(customer.creation))],
 	];
-	const warning = review.tax_ids_differ
-		? `<div class="form-message red">${__(
-				"Their tax IDs differ, so they are most likely two companies."
-		  )}</div>`
-		: "";
+	let warning = "";
+	if (review.tax_ids_differ) {
+		warning = `<div class="form-message red">${__(
+			"Their tax IDs differ, so they are most likely two companies."
+		)}</div>`;
+	} else if (review.one_tax_id) {
+		warning = `<div class="form-message red">${__(
+			"Only one has a tax ID, so they are most likely a company and a person who orders for it. The order sync keeps them apart: an order without a tax ID never goes to a Customer with one. Merged, the Customer kept has the tax ID, and the person's orders would be invoiced to the company."
+		)}</div>`;
+	}
 	return `
 		<p>${__("Matched by: {0}", [escape(describe_reasons(review.reasons))])}</p>
 		${warning}

@@ -5,6 +5,11 @@ known by yet, or an order the shop's staff placed for someone, to the one with i
 email find any Customer, of another shop or made by hand, those of the order's shop first. Only when there is
 none is a Customer made for it.
 
+A Customer with a tax ID is a company's, and only an order that carries that tax ID goes to it: the account
+and the email never find it. So an order without a tax ID never goes to a company, which would put the
+company's tax ID on the invoice of a private purchase, and a person who also buys for their firm has two
+Customers. A company's Customer is known in the shop by its tax ID (TAX_ID_PREFIX), never by the account.
+
 A Customer's rows (Customer WooCommerce Server) are the shops it buys in, each with how the shop knows it: an
 account's username, which finds it for the account's orders, or how the shop's first order found it. A Customer
 an order surely belongs to gets the row it lacks, and a merge moves the merged Customer's rows to the kept one.
@@ -26,6 +31,7 @@ from erpnext.selling.doctype.customer.customer import Customer
 from frappe import _
 from frappe.contacts.doctype.address.address import Address
 from frappe.contacts.doctype.contact.contact import Contact
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, validate_phone_number
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values
@@ -51,7 +57,9 @@ SHOP_ROWS_FIELD = "woocommerce_servers"
 STAFF_ROLES = ("administrator", "shop_manager")
 # The identifier of a guest's Customer, before the id of the order it was made for
 GUEST_PREFIX = "Guest-"
-# The identifier of a company's Customer made for its tax ID, when the account's identifier names another
+# The identifier of a company's Customer in a shop, made for an order with its tax ID or found by it. The
+# account's username, or a guest's order, names the person's Customer, as the account and the email never find
+# a Customer with a tax ID.
 TAX_ID_PREFIX = "TaxID-"
 # The fields an address of the order is compared with the Customer's Addresses by
 ADDRESS_KEY_FIELDS = ("address_line1", "address_line2", "city", "state", "pincode", "country", "phone")
@@ -188,20 +196,27 @@ def get_shop_first(names: list[str], woocommerce_server: str) -> str | None:
 
 def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | None:
 	"""
-	The Customer whose row names the account in the shop: its username, or its email when the shop no longer
-	has the account. A merge moves the merged Customer's rows to the one it keeps, so the account's orders go
-	there rather than to a new one.
+	The Customer without a tax ID whose row names the account in the shop: its username, or its email when the
+	shop no longer has the account. A merge moves the merged Customer's rows to the one it keeps, so the
+	account's orders go there rather than to a new one. A Customer with a tax ID is a company's, which only the
+	tax ID finds, though it may have the account's row: made by an order of the account before the sync kept them
+	apart, or by a merge.
 	"""
-	return frappe.db.get_value(
-		SHOP_ROW_DOCTYPE,
-		{
-			"parenttype": "Customer",
-			"woocommerce_server": woocommerce_server,
-			"woocommerce_identifier": identifier,
-		},
-		"parent",
-		order_by="creation asc",
-	)
+	row = frappe.qb.DocType(SHOP_ROW_DOCTYPE)
+	customer = frappe.qb.DocType("Customer")
+	names = (
+		frappe.qb.from_(row)
+		.join(customer)
+		.on(customer.name == row.parent)
+		.select(customer.name)
+		.where(row.parenttype == "Customer")
+		.where(row.woocommerce_server == woocommerce_server)
+		.where(row.woocommerce_identifier == identifier)
+		.where(Coalesce(customer.tax_id, "") == "")
+		.orderby(row.creation)
+		.limit(1)
+	).run(pluck=True)
+	return next(iter(names), None)
 
 
 def get_buyer(billing: dict, tax_id=None, region: str | None = None) -> frappe._dict:
@@ -284,9 +299,11 @@ def find_customer_by_tax_id(woocommerce_server: str, tax_id: str | None) -> str 
 
 def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | None:
 	"""
-	The oldest enabled Customer with a Contact that has this email, one of the order's shop first: a guest's who
-	ordered before, in this shop or another, say, or one made by hand. A parcel's recipient isn't the Customer,
-	should a person have given their Contact an email.
+	The oldest enabled Customer without a tax ID with a Contact that has this email, one of the order's shop
+	first: a guest's who ordered before, in this shop or another, say, or one made by hand. A Customer with a tax
+	ID is a company's, which only the tax ID finds, though its Contact has the email of the person who orders
+	for it, privately too. A parcel's recipient isn't the Customer, should a person have given their Contact an
+	email.
 	"""
 	if not email:
 		return None
@@ -307,6 +324,7 @@ def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | 
 		.where(contact_email.email_id == email)
 		.where(contact.woocommerce_recipient == 0)
 		.where(customer.disabled == 0)
+		.where(Coalesce(customer.tax_id, "") == "")
 		.orderby(customer.creation)
 	).run(pluck=True)
 	# A Customer with two Contacts of the email comes twice
@@ -315,11 +333,20 @@ def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | 
 
 def takes_tax_id(customer_name: str, buyer) -> bool:
 	"""
-	Whether the Customer of an order's account or email is the company of the order's tax ID: it has no tax
-	ID yet, and the company's name
+	Whether the Customer of an order's account or email is the company of the order's tax ID: a company without
+	a tax ID yet, with the company's name, made for an order of the company that didn't give it, say. A person's
+	Customer never is, though a sole trader's firm may bear their name: their private orders went to it, and
+	would become the firm's.
 	"""
-	customer = frappe.db.get_value("Customer", customer_name, ["customer_name", "tax_id"], as_dict=True)
-	return bool(customer) and not customer.tax_id and same_name(customer.customer_name, buyer.name)
+	customer = frappe.db.get_value(
+		"Customer", customer_name, ["customer_name", "customer_type", "tax_id"], as_dict=True
+	)
+	return (
+		bool(customer)
+		and customer.customer_type == "Company"
+		and not customer.tax_id
+		and same_name(customer.customer_name, buyer.name)
+	)
 
 
 def has_address(data: dict) -> bool:
@@ -471,6 +498,8 @@ class SalesOrderCustomerMixin:
 	customer_issues: list[str]
 	# The phone numbers of the order that ERPNext can't take, which its Address and Contact are made without
 	phone_issues: list[str]
+	# The tax ID the order was placed with, which its Sales Order keeps (woocommerce_tax_id)
+	order_tax_id: str
 	billing_address: str | None
 	shipping_address: str | None
 	contact: str | None
@@ -487,13 +516,18 @@ class SalesOrderCustomerMixin:
 		  someone, the one with the order's email
 		- else a new one
 		The tax ID and the email find any Customer, of another shop or made by hand, those of the order's shop
-		first. A Customer that is found keeps its name and details and only gets what it lacks, the row of the
-		shop or the account among them. Its Sales Order is flagged when it bears another name than the order, as
-		the order may be someone else's, and it then gets nothing.
+		first. The account and the email never find a Customer with a tax ID, which is a company's, so an order
+		without one never goes to a company. An order with a tax ID goes to the Customer of its account or email
+		only when that is the company without its tax ID yet (takes_tax_id), else to a new Customer, known in the
+		shop by its tax ID, so the account's later orders without one still go to the person's Customer.
+		A Customer that is found keeps its name and details and only gets what it lacks, the row of the shop or
+		the account among them. Its Sales Order is flagged when it bears another name than the order, as the
+		order may be someone else's, and it then gets nothing.
 		"""
 		self.customer_issues = []
 		self.phone_issues = []
 		self.recipient_contact = None
+		self.order_tax_id = ""
 		if not self.woocommerce_order:
 			return None
 
@@ -502,6 +536,7 @@ class SalesOrderCustomerMixin:
 		shipping = get_address_data(order, "shipping")
 		values = self.get_customer_field_values()
 		buyer = get_buyer(billing, values.get("tax_id"), self.get_phone_region(billing.get("country")))
+		self.order_tax_id = buyer.tax_id
 
 		identifier, avatar_url = None, None
 		if cint(order.customer_id) > 0:
@@ -532,10 +567,12 @@ class SalesOrderCustomerMixin:
 			# An order with a tax ID is a company's. The Customer of its account or email is that company only
 			# while it has no tax ID and the company's name: a person who also buys for their firm gets two.
 			if name and buyer.tax_id and not takes_tax_id(name, buyer):
-				name, account_by_email = None, False
-				if identifier:
-					# The account's identifier names its other Customer, the person's
-					identifier, avatar_url = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id), None
+				name = None
+		if buyer.tax_id:
+			# The company's Customer is known in the shop by its tax ID, never by the account, whose identifier
+			# and picture are the person's: the account's orders without a tax ID go to the person's Customer
+			identifier, avatar_url = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id), None
+			account_by_email = False
 
 		updates, rows = {}, []
 		if name:
@@ -554,7 +591,7 @@ class SalesOrderCustomerMixin:
 					for fieldname, value in values.items()
 					if value not in (None, "") and not self.customer.get(fieldname)
 				}
-				rows = self.get_missing_rows(buyer, identifier if account_by_email else None, found_by_tax_id)
+				rows = self.get_missing_rows(buyer, identifier if account_by_email else None)
 		else:
 			self.customer = self.create_customer(
 				buyer, values, identifier or f"{GUEST_PREFIX}{order.woocommerce_id}", avatar_url
@@ -573,13 +610,14 @@ class SalesOrderCustomerMixin:
 
 		return self.customer.name
 
-	def get_missing_rows(self, buyer, account: str | None, found_by_tax_id: bool) -> list[dict]:
+	def get_missing_rows(self, buyer, account: str | None) -> list[dict]:
 		"""
-		The row a Customer the order found lacks, from an order that is surely its own: the account's, when it was
-		found by email for an account no row names, so the account's next order finds it by the row. Else the
-		shop's, for a Customer of other shops or made by hand, after how the shop's order found it: by its tax ID,
-		or by email, as a guest's. A Customer found by tax ID never gets the account's row: a person who also buys
-		for their firm would have their own orders go to the firm.
+		The row a Customer the order found lacks, from an order that is surely its own: the account's, when an
+		order without a tax ID found it by email for an account no row names, so the account's next order finds
+		it by the row. Else the shop's, for a Customer of other shops or made by hand, after how the shop's order
+		found it: by its tax ID, or by email, as a guest's. A company's Customer, which an order with a tax ID
+		finds or gives the tax ID to, never gets the account's row: a person who also buys for their firm would
+		have their own orders go to the firm.
 		"""
 		order = self.woocommerce_order
 		server = order.woocommerce_server
@@ -587,7 +625,7 @@ class SalesOrderCustomerMixin:
 			identifier = account
 		elif any(row.woocommerce_server == server for row in self.customer.get(SHOP_ROWS_FIELD) or []):
 			return []
-		elif found_by_tax_id:
+		elif buyer.tax_id:
 			identifier = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id)
 		else:
 			identifier = f"{GUEST_PREFIX}{order.woocommerce_id}"
@@ -823,6 +861,8 @@ class SalesOrderCustomerMixin:
 		give it the Customer's defaults, which can be another order's.
 		"""
 		sales_order.customer = self.customer.name
+		# Empty when the order has none: then its Customer has none either
+		sales_order.woocommerce_tax_id = self.order_tax_id
 		sales_order.customer_address = self.billing_address
 		sales_order.shipping_address_name = self.shipping_address
 		if not self.contact:
