@@ -30,6 +30,9 @@ bench new-site $SITE --db-root-password root --admin-password admin --mariadb-us
 	--install-app erpnext
 bench --site $SITE install-app woocommerce_conduit
 bench --site $SITE set-config allow_tests true
+# The app calls a shop only on a site that sets the switch, and its tests run on such a site only as live tests
+bench --site $SITE set-config integrations_live 1
+export LIVE_TESTS=1
 bench --site $SITE execute woocommerce_conduit.tests.live.site.setup_site
 
 # The shop's URL and API key, and its CA beside the ones requests trusts

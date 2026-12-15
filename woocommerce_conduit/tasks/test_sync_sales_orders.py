@@ -5,7 +5,8 @@ import base64
 import hashlib
 import hmac
 import json
-from contextlib import nullcontext
+import logging
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
@@ -13,10 +14,12 @@ import frappe
 from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
+from frappe.utils import get_datetime
 from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit import endpoint
 from woocommerce_conduit.exceptions import SyncDisabledError
+from woocommerce_conduit.integrations import SKIPPED_FLAG, IntegrationsOffError
 from woocommerce_conduit.tasks import order_import, order_lines, sync_sales_orders
 from woocommerce_conduit.tasks.field_map import LOGGED_PROBLEMS_FLAG
 from woocommerce_conduit.tasks.order_customer import (
@@ -39,12 +42,15 @@ from woocommerce_conduit.tasks.order_status import (
 	enqueue_status_push_from_hook,
 	get_order_invoices,
 	get_order_payment_entries,
+	get_paid_release,
 	get_status_to_push,
 	get_statuses_to_sync,
+	is_paid_in_full,
 	mark_sync_issue_checked,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	SynchroniseSalesOrder,
+	commit_order_sync,
 	enqueue_sales_order_sync,
 	find_sales_order,
 	get_changed_order_names,
@@ -53,10 +59,12 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 	get_payment_method_id,
 	get_sales_order_name,
 	get_utm_values,
+	sync_paused_orders,
 	sync_woocommerce_orders_modified_since,
 	wc_order_changed,
 )
 from woocommerce_conduit.tasks.test_sync import read_item_price_writes, tick_item_price_writes
+from woocommerce_conduit.tests import integrations_switch
 from woocommerce_conduit.woocommerce import woocommerce_api
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
@@ -243,16 +251,17 @@ class TestGetNamesOfOrders(IntegrationTestCase):
 		_names, args = self.list_since("2026-07-01 12:00:00", timezone="UTC")
 		self.assertIn(["WooCommerce Order", "date_modified_gmt", ">", "2026-07-01T11:50:00"], args["filters"])
 
-	def test_the_orders_of_the_overlap_are_synced_but_not_brought_up_again(self):
+	def test_the_orders_of_the_overlap_are_synced_and_looked_through_for_an_import(self):
 		records = [
-			# Seen by the last run already
+			# In the overlap: the last run may have missed it, by the clocks or a slow request
 			{"name": "a~1", "status": "completed", "date_modified_gmt": "2026-10-30T08:55:00"},
 			{"name": "a~2", "status": "completed", "date_modified_gmt": "2026-10-30T09:05:00"},
 		]
 		names, args = self.list_since("2026-10-30 10:00:00", records=records)
 
 		self.assertEqual(names, ["a~1", "a~2"])
-		self.notify_orders_to_import.assert_called_once_with([records[1]])
+		# Each is brought up once, whichever run lists it first (notify_orders_to_import)
+		self.notify_orders_to_import.assert_called_once_with(records)
 		self.assertEqual(args["extra_wc_fields"], ["date_modified_gmt"])
 
 	def test_without_a_cursor_every_order_is_listed(self):
@@ -484,6 +493,143 @@ class TestJobs(IntegrationTestCase):
 
 		self.assertEqual(seen, [[0, 0]])
 		self.assertEqual(read_item_price_writes(), [1, 1])
+
+
+class TestLockedSync(IntegrationTestCase):
+	"""
+	Two syncs of one order, say a webhook's job and the form's button, mustn't both make its Sales Order
+	"""
+
+	def run_locked(self, sync_step, commit=True, request=False):
+		events = []
+
+		@contextmanager
+		def filelock(name, timeout):
+			events.append("lock")
+			try:
+				yield
+			finally:
+				events.append("unlock")
+
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		with (
+			patch.object(sync_sales_orders, "filelock", filelock),
+			patch.object(sync_sales_orders, "commit_order_sync", side_effect=lambda: events.append("commit")),
+			patch.object(sync, "load_orders", side_effect=lambda: events.append("load")),
+			patch.object(sync, "get_corresponding_sales_order_or_woocommerce_order"),
+			patch.object(frappe, "log_error"),
+			patch.object(frappe, "request", MagicMock(), create=True) if request else nullcontext(),
+		):
+			try:
+				sync.run_locked(lambda: (events.append("sync"), sync_step()), commit=commit)
+			except ValueError:
+				events.append("raised")
+		return events
+
+	def test_a_job_commits_inside_the_lock(self):
+		# Committed first, so it reads what the sync before it committed (REPEATABLE READ keeps the snapshot of
+		# the first read), and after, so the next one finds its Sales Order
+		self.assertEqual(
+			self.run_locked(lambda: None), ["lock", "commit", "load", "sync", "commit", "unlock"]
+		)
+
+	def test_a_sync_that_fails_commits_nothing_of_its_own(self):
+		def fail():
+			raise ValueError("broken")
+
+		self.assertEqual(self.run_locked(fail), ["lock", "commit", "load", "sync", "unlock", "raised"])
+
+	def test_a_caller_with_work_of_its_own_commits_it_itself(self):
+		self.assertEqual(self.run_locked(lambda: None, commit=False), ["lock", "load", "sync", "unlock"])
+
+	def test_the_jobs_and_the_form_commit_inside_the_lock(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		with patch.object(sync, "run_locked") as run_locked:
+			sync.run()
+			sync.push_status()
+		self.assertEqual([call.kwargs for call in run_locked.call_args_list], [{"commit": True}] * 2)
+
+	def test_tests_never_commit(self):
+		with patch.object(frappe.db, "commit") as commit:
+			commit_order_sync()
+		commit.assert_not_called()
+
+	def test_a_second_sales_order_of_the_order_is_refused_with_its_name(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sync.woocommerce_order = _dict(name=f"{SERVER}~12")
+		new_sales_order = MagicMock(woocommerce_server=SERVER, woocommerce_id="12")
+		new_sales_order.insert.side_effect = frappe.UniqueValidationError
+		with (
+			patch.object(sync_sales_orders, "find_sales_order", return_value="SAL-ORD-1"),
+			self.assertRaises(frappe.UniqueValidationError) as refused,
+		):
+			sync.insert_sales_order(new_sales_order, None)
+		self.assertIn("has Sales Order SAL-ORD-1 already", str(refused.exception))
+
+
+class TestIntegrationsSwitch(IntegrationTestCase):
+	"""
+	A restored or copied site, without integrations_live, reads no shop and pushes nothing
+	"""
+
+	def off(self):
+		# Unit tests get past the switch, as they mock the clients
+		return (patch.object(frappe, "in_test", False), integrations_switch(0))
+
+	def test_no_order_sync_is_queued(self):
+		in_test, conf = self.off()
+		with in_test, conf, patch.object(frappe, "enqueue") as enqueue:
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+			sync_woocommerce_orders_modified_since()
+			sync_paused_orders(SERVER, "2026-10-30 10:00:00")
+		enqueue.assert_not_called()
+
+	def test_a_job_queued_before_does_nothing(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		in_test, conf = self.off()
+		with in_test, conf, patch.object(sync, "load_orders") as load_orders:
+			sync.run()
+			sync.push_status()
+		load_orders.assert_not_called()
+
+	def test_the_form_says_integrations_are_off(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		in_test, conf = self.off()
+		with (
+			in_test,
+			conf,
+			patch.object(frappe, "request", MagicMock(), create=True),
+			patch.object(sync, "load_orders") as load_orders,
+			self.assertRaises(IntegrationsOffError),
+		):
+			sync.run()
+		load_orders.assert_not_called()
+
+	def test_each_skip_is_logged_once_a_job(self):
+		in_test, conf = self.off()
+		logger = MagicMock(level=logging.WARNING)
+		with (
+			in_test,
+			conf,
+			patch.object(frappe, "logger", return_value=logger),
+			patch.object(frappe, "enqueue"),
+		):
+			frappe.flags.pop(SKIPPED_FLAG, None)
+			for order_id in range(5):
+				enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~{order_id}")
+		frappe.flags.pop(SKIPPED_FLAG, None)
+		logger.warning.assert_called_once()
+
+	def test_with_the_switch_on_orders_are_synced(self):
+		with (
+			patch.object(frappe, "in_test", False),
+			integrations_switch(1),
+			patch.object(frappe, "get_cached_value", return_value=0),
+			patch.object(sync_sales_orders, "is_deleted_order", return_value=False),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+		enqueue.assert_called_once()
 
 
 class TestPausedSync(IntegrationTestCase):
@@ -973,6 +1119,7 @@ class TestPushingStatus(IntegrationTestCase):
 		doc.name = "SAL-ORD-1"
 		with (
 			patch.object(frappe, "in_test", False),
+			integrations_switch(1),
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
 			patch.object(frappe, "enqueue") as enqueue,
 		):
@@ -982,6 +1129,119 @@ class TestPushingStatus(IntegrationTestCase):
 		self.assertEqual(kwargs["sales_order_name"], "SAL-ORD-1")
 		self.assertTrue(kwargs["deduplicate"])
 		self.assertTrue(kwargs["enqueue_after_commit"])
+
+	def test_hook_pushes_nothing_while_integrations_are_off(self):
+		doc = self.make_sales_order()
+		doc.name = "SAL-ORD-1"
+		with (
+			patch.object(frappe, "in_test", False),
+			integrations_switch(0),
+			patch.object(frappe, "get_cached_doc", return_value=make_server()),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			enqueue_status_push_from_hook(doc)
+		enqueue.assert_not_called()
+
+	def paid_on_hold(self, **values):
+		"""
+		A Sales Order of an order the shop has on hold, as a bank transfer's waits for its money, paid in full
+		in ERPNext: its advances cover its total
+		"""
+		return self.make_sales_order(
+			**{
+				"status": "On Hold",
+				"woocommerce_status": "on-hold",
+				"grand_total": 1230.0,
+				"rounded_total": 0,
+				"advance_paid": 1230.0,
+				**values,
+			}
+		)
+
+	def test_a_paid_order_on_hold_is_set_to_processing(self):
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			self.assertEqual(get_status_to_push(self.paid_on_hold()), "processing")
+			# Whatever its status in ERPNext, once it is submitted, open and paid
+			self.assertEqual(
+				get_status_to_push(self.paid_on_hold(status="To Deliver and Bill")), "processing"
+			)
+			# With rounding on, the rounded total is what is owed
+			self.assertEqual(
+				get_status_to_push(self.paid_on_hold(rounded_total=1230.0, grand_total=1229.99)), "processing"
+			)
+
+	def test_only_a_paid_order_on_hold_is_set_to_processing(self):
+		cases = {
+			"paid in part": {"advance_paid": 1000.0},
+			"not paid": {"advance_paid": 0},
+			"short of the rounded total": {
+				"rounded_total": 1230.0,
+				"grand_total": 1229.99,
+				"advance_paid": 1229.99,
+			},
+			"of nothing": {"grand_total": 0, "advance_paid": 0},
+			# The gateway's statuses are its own, the shop's order isn't on hold
+			"pending": {"woocommerce_status": "pending"},
+			"failed": {"woocommerce_status": "failed"},
+			"closed": {"status": "Closed"},
+			"cancelled": {"docstatus": 2, "status": "Cancelled"},
+		}
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			for case, values in cases.items():
+				with self.subTest(case):
+					self.assertNotEqual(get_status_to_push(self.paid_on_hold(**values)), "processing")
+
+	def test_paid_in_full(self):
+		cases = (
+			({"grand_total": 1230.0, "rounded_total": 0, "advance_paid": 1230.0}, True),
+			# Overpaid
+			({"grand_total": 1230.0, "rounded_total": 0, "advance_paid": 1300.0}, True),
+			# The rounded total, when rounding is on
+			({"grand_total": 1229.99, "rounded_total": 1230.0, "advance_paid": 1230.0}, True),
+			({"grand_total": 1229.99, "rounded_total": 1230.0, "advance_paid": 1229.99}, False),
+			# Within a cent's float noise
+			({"grand_total": 0.1 + 0.2, "rounded_total": 0, "advance_paid": 0.3}, True),
+			({"grand_total": 1230.0, "rounded_total": 0, "advance_paid": 1229.0}, False),
+			({"grand_total": 1230.0, "rounded_total": None, "advance_paid": None}, False),
+			# An order of nothing is never paid
+			({"grand_total": 0, "rounded_total": 0, "advance_paid": 0}, False),
+		)
+		for values, paid in cases:
+			with self.subTest(values):
+				self.assertEqual(is_paid_in_full(_dict(values)), paid)
+
+	def test_paid_release(self):
+		self.assertEqual(get_paid_release(self.paid_on_hold()), "processing")
+		# The shop's status as WooCommerce writes it, or with the prefix it keeps
+		self.assertEqual(get_paid_release(self.paid_on_hold(woocommerce_status="wc-on-hold")), "processing")
+		for case, values in {
+			"processing": {"woocommerce_status": "processing"},
+			"pending": {"woocommerce_status": "pending"},
+			"draft": {"docstatus": 0, "status": "Draft"},
+			"cancelled": {"docstatus": 2, "status": "Cancelled"},
+			"closed": {"status": "Closed"},
+			"completed": {"status": "Completed"},
+			"unpaid": {"advance_paid": 0},
+		}.items():
+			with self.subTest(case):
+				self.assertIsNone(get_paid_release(self.paid_on_hold(**values)))
+
+	def test_a_paid_order_on_hold_is_released_only_where_statuses_are_pushed(self):
+		with patch.object(frappe, "get_cached_doc", return_value=make_server(push=False)):
+			self.assertIsNone(get_status_to_push(self.paid_on_hold()))
+
+	def test_the_payment_enqueues_the_push(self):
+		# ERPNext writes advance_paid with db_set when the Payment Entry is submitted, which runs on_change
+		doc = self.paid_on_hold()
+		doc.name = "SAL-ORD-1"
+		with (
+			patch.object(frappe, "in_test", False),
+			integrations_switch(1),
+			patch.object(frappe, "get_cached_doc", return_value=make_server()),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			enqueue_status_push_from_hook(doc)
+		self.assertEqual(enqueue.call_args.kwargs["sales_order_name"], "SAL-ORD-1")
 
 	def test_hook_ignores_changes_made_by_the_sync_and_drafts(self):
 		for values in ({"flags": _dict(created_by_sync=True)}, {"docstatus": 0}, {"status": "To Deliver"}):
@@ -1010,6 +1270,10 @@ class TestPushingStatus(IntegrationTestCase):
 		enqueue.assert_not_called()
 
 	def push(self, wc_status="processing", wc_modified="2026-10-30T10:00:00", **sales_order_values):
+		"""
+		Push the Sales Order's status. A pull, when WooCommerce changed the order meanwhile, gives the Sales
+		Order the shop's status and date, as the real one does.
+		"""
 		sync = make_sync(sales_order_name="SAL-ORD-1")
 		sync.sales_order = self.make_sales_order(**sales_order_values)
 		sync.woocommerce_order = MagicMock(
@@ -1021,9 +1285,14 @@ class TestPushingStatus(IntegrationTestCase):
 			sync.woocommerce_order.woocommerce_date_modified = "2026-10-30T10:05:00"
 
 		sync.woocommerce_order.save.side_effect = save
+
+		def pull():
+			sync.sales_order.woocommerce_status = wc_status
+			sync.sales_order.woocommerce_last_sync_hash = get_datetime(wc_modified)
+
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
-			patch.object(sync, "sync_wc_order_with_erpnext_order") as pull,
+			patch.object(sync, "sync_wc_order_with_erpnext_order", side_effect=pull) as pull,
 		):
 			sync.push_status_to_woocommerce()
 		return sync, pull
@@ -1052,6 +1321,68 @@ class TestPushingStatus(IntegrationTestCase):
 
 		sync.woocommerce_order.save.assert_not_called()
 		self.assertEqual(sync.sales_order.db_set.call_args.args[0]["woocommerce_status"], "completed")
+
+	def test_a_paid_order_on_hold_is_set_to_processing_and_its_hold_lifted(self):
+		sync, pull = self.push_paid(wc_status="on-hold")
+
+		self.assertEqual(sync.woocommerce_order.status, "processing")
+		sync.woocommerce_order.save.assert_called_once()
+		pull.assert_not_called()
+		values = sync.sales_order.db_set.call_args_list[0].args[0]
+		self.assertEqual(values["woocommerce_status"], "processing")
+		self.assertEqual(values["woocommerce_last_sync_hash"], datetime(2026, 10, 30, 10, 5, 0))
+		# As a pull of processing does, so polish_payments can invoice it: ERPNext won't invoice one on hold
+		sync.sales_order.update_status.assert_called_once_with("Draft")
+		self.assertTrue(sync.sales_order.flags.created_by_sync)
+
+	def test_a_paid_order_the_shop_no_longer_has_on_hold_is_left_alone(self):
+		# Cancelled in wp-admin, say, without a change WooCommerce dated after the last pull
+		sync, pull = self.push_paid(wc_status="cancelled")
+
+		sync.woocommerce_order.save.assert_not_called()
+		sync.sales_order.db_set.assert_not_called()
+		sync.sales_order.update_status.assert_not_called()
+		pull.assert_not_called()
+
+	def test_a_payment_the_shop_took_meanwhile_wins(self):
+		# The shop changed the order after the Sales Order last saw it: that is pulled, nothing pushed
+		sync, pull = self.push_paid(wc_status="processing", wc_modified="2026-10-30T10:03:00")
+
+		sync.woocommerce_order.save.assert_not_called()
+		sync.sales_order.db_set.assert_not_called()
+		pull.assert_called_once()
+
+	def test_a_paid_order_the_shop_changed_meanwhile_is_still_released(self):
+		# A note added in wp-admin, say, dated the order after the Sales Order last saw it. The pull's own save
+		# pushes nothing, so the release is pushed after it, or the paid order would stay on hold for good.
+		sync, pull = self.push_paid(wc_status="on-hold", wc_modified="2026-10-30T10:03:00")
+
+		pull.assert_called_once()
+		self.assertEqual(sync.woocommerce_order.status, "processing")
+		sync.woocommerce_order.save.assert_called_once()
+		values = sync.sales_order.db_set.call_args_list[0].args[0]
+		self.assertEqual(values["woocommerce_status"], "processing")
+		self.assertEqual(values["woocommerce_last_sync_hash"], datetime(2026, 10, 30, 10, 5, 0))
+		sync.sales_order.update_status.assert_called_once_with("Draft")
+
+	def test_after_a_pull_nothing_else_is_pushed(self):
+		# WooCommerce wins: the Sales Order's own status isn't pushed over what the shop changed
+		sync, pull = self.push(wc_status="processing", wc_modified="2026-10-30T10:03:00", status="Completed")
+
+		pull.assert_called_once()
+		sync.woocommerce_order.save.assert_not_called()
+		sync.sales_order.db_set.assert_not_called()
+
+	def push_paid(self, wc_status, wc_modified="2026-10-30T10:00:00"):
+		return self.push(
+			wc_status=wc_status,
+			wc_modified=wc_modified,
+			status="On Hold",
+			woocommerce_status="on-hold",
+			grand_total=1230.0,
+			rounded_total=0,
+			advance_paid=1230.0,
+		)
 
 
 class TestDeletedOrders(IntegrationTestCase):
@@ -1417,6 +1748,14 @@ class TestWebhook(IntegrationTestCase):
 		self.assertEqual(response.status_code, 200)
 		enqueue.assert_not_called()
 		self.set_user.assert_not_called()
+
+	def test_a_site_with_integrations_off_acknowledges_and_syncs_nothing(self):
+		# A restored or copied site the shop's webhooks reach
+		with patch.object(frappe, "in_test", False), integrations_switch(0):
+			response, enqueue = self.post("updated", b'{"id": 12}')
+		self.assertEqual(response.status_code, 200)
+		self.validate_request.assert_not_called()
+		enqueue.assert_not_called()
 
 
 class TestWebhookSignature(IntegrationTestCase):
@@ -3337,8 +3676,10 @@ class TestCustomer(IntegrationTestCase):
 			(sales_order.contact_person, sales_order.contact_display), (sync.contact, "Ann Smith")
 		)
 		self.assertEqual(frappe.db.get_value("Customer", name, "customer_primary_contact"), sync.contact)
+		# Which names the recipient's, for the parcel's label
+		self.assertEqual(sales_order.woocommerce_recipient_contact, sync.recipient_contact)
 
-	def test_a_recipient_without_a_phone_is_reached_at_the_buyers(self):
+	def test_a_recipient_without_a_phone_has_none(self):
 		sync, _name = self.run_step(
 			shipping_first_name="Bob",
 			shipping_last_name="Nowak",
@@ -3346,9 +3687,27 @@ class TestCustomer(IntegrationTestCase):
 			billing_phone="500 100 200",
 		)
 
-		# As the shipping Address is
+		# The Address is reached at the billing phone, but the shop has no phone of the recipient: a shipping
+		# service falls back to the buyer's itself
 		self.assertEqual(frappe.db.get_value("Address", sync.shipping_address, "phone"), "+48500100200")
-		self.assertEqual(frappe.db.get_value("Contact", sync.recipient_contact, "phone"), "+48500100200")
+		contact = frappe.get_doc("Contact", sync.recipient_contact)
+		self.assertEqual(
+			(contact.phone or None, contact.mobile_no or None, contact.phone_nos), (None, None, [])
+		)
+
+	def test_a_recipient_at_the_billing_address_gets_no_contact(self):
+		# Another name at the billing address, which is then the same Address, as only its title would differ.
+		# A Contact there would read as the buyer's.
+		sync, name = self.run_step(
+			shipping_first_name="Bob",
+			shipping_last_name="Nowak",
+			billing_phone="600 100 200",
+			shipping_phone="600 100 200",
+		)
+
+		self.assertEqual(sync.shipping_address, sync.billing_address)
+		self.assertIsNone(sync.recipient_contact)
+		self.assertEqual(self.customer_contacts(name), {sync.contact})
 
 	def test_another_order_to_the_recipient_there_takes_their_contact(self):
 		gift = {
@@ -3356,17 +3715,47 @@ class TestCustomer(IntegrationTestCase):
 			"shipping_last_name": "Nowak",
 			"shipping_address_1": "Gift Street 2",
 		}
-		first, name = self.run_step(**gift)
+		# The Address is the same one when its lines and phone are: a shipping address without a phone of its own
+		# has the billing phone, so the buyer's next order without the recipient's phone ships to it again
+		phone = {"billing_phone": "600 100 200"}
+		first, name = self.run_step(**gift, **phone, shipping_phone="600 100 200")
 
-		second, second_name = self.run_step(**{**gift, "shipping_first_name": "BOB "})
+		second, second_name = self.run_step(**{**gift, "shipping_first_name": "BOB "}, **phone)
 
-		self.assertEqual(
-			(second_name, second.shipping_address, second.recipient_contact),
-			(name, first.shipping_address, first.recipient_contact),
-		)
+		self.assertEqual((second_name, second.recipient_contact), (name, first.recipient_contact))
 		self.assertEqual(len(self.customer_contacts(name)), 2)
+		# With this order's shipping phone, none, rather than the one of the order before
+		contact = frappe.get_doc("Contact", second.recipient_contact)
+		self.assertEqual(
+			(contact.phone or None, contact.mobile_no or None, contact.phone_nos), (None, None, [])
+		)
 
-	def test_an_order_shipped_to_the_buyer_or_to_the_billing_address_has_no_recipient(self):
+		self.assertEqual(second.shipping_address, first.shipping_address)
+
+		third, _name = self.run_step(**gift, **phone, shipping_phone="600 100 200")
+		self.assertEqual(third.recipient_contact, first.recipient_contact)
+		contact = frappe.get_doc("Contact", third.recipient_contact)
+		self.assertEqual((contact.phone, contact.mobile_no), ("+48600100200", "+48600100200"))
+		self.assertEqual(len(contact.phone_nos), 1)
+
+	def test_a_later_order_to_the_address_without_a_recipient_names_none(self):
+		gift = {
+			"shipping_first_name": "Bob",
+			"shipping_last_name": "Nowak",
+			"shipping_address_1": "Gift Street 2",
+		}
+		first, _name = self.run_step(**gift)
+		self.assertTrue(first.recipient_contact)
+
+		# The buyer ships to herself there later: her own name, so no recipient, however the Address is shared
+		second, _name = self.run_step(**{**gift, "shipping_first_name": "Ann", "shipping_last_name": "Smith"})
+
+		self.assertIsNone(second.recipient_contact)
+		sales_order = frappe.new_doc("Sales Order")
+		second.set_customer_in_sales_order(sales_order)
+		self.assertIsNone(sales_order.woocommerce_recipient_contact)
+
+	def test_an_order_shipped_to_the_buyer_has_no_recipient(self):
 		cases = {
 			# The buyer's own other address, under her name however it is written
 			"the buyer": {
@@ -3381,16 +3770,24 @@ class TestCustomer(IntegrationTestCase):
 				"shipping_company": "Nowak Garden",
 				"shipping_address_1": "Gift Street 2",
 			},
-			# Another name at the billing address, which is then the same Address, as only its title would differ
-			"the billing address": {"shipping_first_name": "Bob", "shipping_last_name": "Nowak"},
+			# No shipping address of its own: it ships to the billing one, the buyer's
+			"no shipping address": {
+				"shipping_first_name": "Bob",
+				"shipping_last_name": "Nowak",
+				"shipping_address_1": "",
+				"shipping_city": "",
+				"shipping_postcode": "",
+			},
 		}
 		for case, values in cases.items():
 			with self.subTest(case):
 				sync, name = self.run_step(**values)
 
-				self.assertEqual(sync.shipping_address == sync.billing_address, case == "the billing address")
 				self.assertIsNone(sync.recipient_contact)
 				self.assertEqual(self.customer_contacts(name), {sync.contact})
+				sales_order = frappe.new_doc("Sales Order")
+				sync.set_customer_in_sales_order(sales_order)
+				self.assertIsNone(sales_order.woocommerce_recipient_contact)
 
 	def test_a_buyer_with_only_a_phone_is_never_taken_for_a_recipient(self):
 		# Bob got a parcel from Ann, at her phone, and then orders on her account without an email

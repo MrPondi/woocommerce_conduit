@@ -11,6 +11,7 @@ from frappe.query_builder import Criterion
 from frappe.query_builder.functions import IfNull
 from frappe.utils import create_batch, escape_html, get_datetime, getdate, today
 
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
 from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
@@ -92,6 +93,8 @@ def update_item_price_for_woocommerce_item_from_hook(doc, method=None):
 	"""
 	if frappe.in_test or doc.flags.created_by_sync or not price_sync_is_enabled():
 		return
+	if skip_while_off("the price push"):
+		return
 	# Only the name goes in the job. It runs after the commit, so it reads the saved price.
 	enqueue_after_commit_unless_queued(
 		"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
@@ -104,7 +107,7 @@ def run_item_price_sync_in_background():
 	"""
 	Push the prices of every Item linked to a WooCommerce Product, ITEMS_PER_JOB Items a job
 	"""
-	if not price_sync_is_enabled():
+	if not price_sync_is_enabled() or skip_while_off("the daily price push"):
 		return
 
 	# Once a day, here rather than in each job, which only sees its own Items
@@ -133,6 +136,7 @@ def sync_item_price_to_woocommerce(item_code: str):
 	frappe.has_permission("Item", "write", doc=item_code, throw=True)
 	if not price_sync_is_enabled():
 		frappe.throw(_("Price sync is not enabled on any WooCommerce Server"))
+	check_integrations_live()
 	if failed := run_item_price_sync(item_code=item_code).failed:
 		frappe.throw(
 			_("The prices of {0} could not be pushed to {1}. The Error Log says why.").format(
@@ -147,6 +151,9 @@ def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | No
 	daily push), their products read and written in batches. A product that fails is logged, and the
 	others go on.
 	"""
+	# A job queued before the switch went off. The Item form checked it already.
+	if skip_while_off("the price push"):
+		return PushResult()
 	sync = SynchroniseItemPrice(item_codes=[item_code] if item_code else item_codes)
 	sync.run()
 	return sync.result

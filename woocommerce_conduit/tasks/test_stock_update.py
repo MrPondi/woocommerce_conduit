@@ -14,6 +14,7 @@ from woocommerce_conduit.tasks.stock_update import (
 	apply_stock_value_hooks,
 	enqueue_stock_update,
 	forget_pending_stock_updates,
+	get_reservation,
 	get_warehouses_with_descendants,
 	get_woocommerce_stock_values,
 	push_pending_stock_updates,
@@ -23,6 +24,7 @@ from woocommerce_conduit.tasks.stock_update import (
 	update_stock_levels_of_items,
 	update_stock_levels_on_woocommerce_site,
 )
+from woocommerce_conduit.tests import integrations_switch
 
 BINS = [
 	_dict(warehouse="Stores", actual_qty=7.6, reserved_qty=2),
@@ -240,16 +242,67 @@ class TestStockPush(IntegrationTestCase):
 		)
 
 
+def sales_order(docstatus=1, status="To Deliver and Bill", lines=(("MUG-1", "Stores", 1),), before=None):
+	"""
+	A Sales Order as its on_change sees it, with the one it was before the change
+	"""
+	doc = _dict(
+		doctype="Sales Order",
+		docstatus=docstatus,
+		status=status,
+		items=[_dict(item_code=code, warehouse=warehouse, stock_qty=qty) for code, warehouse, qty in lines],
+	)
+	doc.get_doc_before_save = lambda: before
+	return doc
+
+
+def draft(before=None):
+	return sales_order(docstatus=0, status="Draft", before=before)
+
+
+class TestReservation(IntegrationTestCase):
+	def test_what_a_submitted_sales_order_reserves(self):
+		order = sales_order(lines=(("MUG-1", "Stores", 2), ("CUP-1", "Stores", 1)))
+		self.assertEqual(
+			get_reservation(order),
+			("To Deliver and Bill", [("CUP-1", "Stores", 1.0), ("MUG-1", "Stores", 2.0)]),
+		)
+		# The order of the lines doesn't matter
+		self.assertEqual(
+			get_reservation(order),
+			get_reservation(sales_order(lines=(("CUP-1", "Stores", 1), ("MUG-1", "Stores", 2)))),
+		)
+
+	def test_a_draft_a_cancelled_one_and_none_reserve_nothing(self):
+		self.assertIsNone(get_reservation(draft()))
+		self.assertIsNone(get_reservation(sales_order(docstatus=2, status="Cancelled")))
+		self.assertIsNone(get_reservation(None))
+
+	def test_a_change_of_status_quantity_or_warehouse_is_a_change(self):
+		order = get_reservation(sales_order(lines=(("MUG-1", "Stores", 2),)))
+		for changed in (
+			sales_order(status="Closed", lines=(("MUG-1", "Stores", 2),)),
+			sales_order(lines=(("MUG-1", "Stores", 3),)),
+			sales_order(lines=(("MUG-1", "Shop Floor", 2),)),
+			sales_order(lines=(("MUG-1", "Stores", 2), ("CUP-1", "Stores", 1))),
+		):
+			with self.subTest(changed=get_reservation(changed)):
+				self.assertNotEqual(get_reservation(changed), order)
+
+
 class TestStockHook(IntegrationTestCase):
 	def tearDown(self):
 		forget_pending_stock_updates()
 
-	def run_hook(self, *docs, linked=("CUP-1", "MUG-1"), reserved_stock_counts=False, enabled=True):
+	def run_hook(
+		self, *docs, linked=("CUP-1", "MUG-1"), reserved_stock_counts=False, enabled=True, live=True
+	):
 		"""
 		Run the hooks for the documents and then what runs after the commit, and return the push jobs
 		"""
 		with (
 			patch.object(frappe, "in_test", False),
+			integrations_switch(1 if live else 0),
 			patch.object(stock_update, "stock_sync_is_enabled", return_value=enabled),
 			patch.object(stock_update, "reserved_stock_is_subtracted", return_value=reserved_stock_counts),
 			patch.object(frappe.db, "after_commit") as after_commit,
@@ -314,11 +367,55 @@ class TestStockHook(IntegrationTestCase):
 	def test_nothing_is_pushed_while_stock_sync_is_off(self):
 		self.run_hook(self.ledger("MUG-1"), enabled=False).assert_not_called()
 
+	def test_nothing_is_pushed_while_integrations_are_off(self):
+		self.run_hook(self.ledger("MUG-1"), live=False).assert_not_called()
+		self.run_hook(sales_order(before=draft()), reserved_stock_counts=True, live=False).assert_not_called()
+
 	def test_a_sales_order_only_counts_where_reserved_stock_is_subtracted(self):
-		doc = _dict(doctype="Sales Order", items=[_dict(item_code="MUG-1")])
+		doc = sales_order(before=draft())
 
 		self.run_hook(doc).assert_not_called()
 		self.assertEqual(self.pushed(self.run_hook(doc, reserved_stock_counts=True)), ["MUG-1"])
+
+	def run_sales_order(self, doc) -> list[str]:
+		return self.pushed(self.run_hook(doc, reserved_stock_counts=True))
+
+	def test_a_sales_order_submitted_or_cancelled_pushes_its_items(self):
+		self.assertEqual(self.run_sales_order(sales_order(before=draft())), ["MUG-1"])
+		cancelled = sales_order(docstatus=2, status="Cancelled", before=sales_order())
+		self.assertEqual(self.run_sales_order(cancelled), ["MUG-1"])
+
+	def test_a_sales_order_closed_or_reopened_pushes_its_items(self):
+		# ERPNext writes the status with db_set, which runs on_change, and moves the reserved quantity
+		for before, after in (("To Deliver and Bill", "Closed"), ("Closed", "To Deliver and Bill")):
+			with self.subTest(after):
+				doc = sales_order(status=after, before=sales_order(status=before))
+				self.assertEqual(self.run_sales_order(doc), ["MUG-1"])
+
+	def test_a_sales_order_whose_lines_change_pushes_the_items_before_and_after(self):
+		# Update Items replaced the mug with a cup, and changed nothing else
+		doc = sales_order(lines=[("CUP-1", "Stores", 2)], before=sales_order())
+		self.assertEqual(self.run_sales_order(doc), ["CUP-1", "MUG-1"])
+		# More of the same, or from another warehouse
+		for lines in ([("MUG-1", "Stores", 3)], [("MUG-1", "Shop Floor", 1)]):
+			with self.subTest(lines):
+				self.assertEqual(
+					self.run_sales_order(sales_order(lines=lines, before=sales_order())), ["MUG-1"]
+				)
+
+	def test_a_sales_order_change_that_reserves_nothing_new_pushes_nothing(self):
+		# Paid, say, or its sync fields written: the status and lines are as they were
+		self.run_hook(sales_order(before=sales_order()), reserved_stock_counts=True).assert_not_called()
+		# A draft reserves nothing
+		self.run_hook(draft(before=draft()), reserved_stock_counts=True).assert_not_called()
+		self.run_hook(draft(), reserved_stock_counts=True).assert_not_called()
+
+	def test_each_item_of_a_sales_order_is_pushed_once_with_its_movements(self):
+		# A delivery moves the stock and the Sales Order's status in one transaction
+		doc = sales_order(status="To Bill", before=sales_order())
+		self.assertEqual(
+			self.pushed(self.run_hook(doc, self.ledger("MUG-1"), reserved_stock_counts=True)), ["MUG-1"]
+		)
 
 	def test_other_apps_can_request_a_push_after_commit(self):
 		with (

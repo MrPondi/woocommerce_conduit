@@ -7,3 +7,4 @@
 woocommerce_conduit.patches.v1.fill_payment_method_id
 woocommerce_conduit.patches.v1.fill_order_tax_id
 woocommerce_conduit.patches.v1.record_deleted_orders
+woocommerce_conduit.patches.v1.unique_sales_order_per_order

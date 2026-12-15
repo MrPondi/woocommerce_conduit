@@ -15,6 +15,7 @@ from frappe.desk.doctype.notification_log.notification_log import enqueue_create
 from frappe.utils import cint, cstr, escape_html, get_datetime, now_datetime
 from frappe.utils.background_jobs import is_job_enqueued
 
+from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	MAX_ORDERS_PER_SYNC,
@@ -57,6 +58,8 @@ def enqueue_unsynced_order_retry() -> None:
 	"""
 	if cint(frappe.db.get_single_value("WooCommerce Settings", "unsynced_order_days")) <= 0:
 		return
+	if skip_while_off("the retry of unsynced orders"):
+		return
 	frappe.enqueue(
 		retry_unsynced_orders,
 		queue="long",
@@ -74,7 +77,7 @@ def retry_unsynced_orders() -> None:
 	logged and the others go on.
 	"""
 	days = cint(frappe.db.get_single_value("WooCommerce Settings", "unsynced_order_days"))
-	if days <= 0:
+	if days <= 0 or skip_while_off("the retry of unsynced orders"):
 		return
 	since = now_datetime() - timedelta(days=days)
 	for woocommerce_server in frappe.get_all("WooCommerce Server", filters={"enabled": 1}, pluck="name"):

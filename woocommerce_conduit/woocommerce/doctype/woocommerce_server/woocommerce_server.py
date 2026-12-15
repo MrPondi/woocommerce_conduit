@@ -8,6 +8,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cstr, now
 
+from woocommerce_conduit.integrations import IntegrationsOffError, integrations_live
 from woocommerce_conduit.tasks.field_map import (
 	REFUSED_ITEM_FIELDS,
 	get_customer_map_fields,
@@ -160,7 +161,13 @@ class WooCommerceServer(Document):
 		self.validate_woocommerce_url()
 		self.track_order_sync_pause()
 		if self.enabled and self.credentials_need_testing():
-			self.test_api_credentials()
+			# A restored or copied site doesn't call the shop, and can still be set up
+			if integrations_live() or frappe.in_test:
+				self.test_api_credentials()
+			else:
+				frappe.msgprint(
+					_("Integrations are off on this site, so the credentials weren't checked with the shop.")
+				)
 		self.validate_so_status_map()
 		self.validate_shipping_rule_map()
 		self.validate_tax_class_map()
@@ -369,6 +376,10 @@ class WooCommerceServer(Document):
 			if not isinstance(records, list):
 				return [], _("WooCommerce returned no list")
 			return records, None
+		except IntegrationsOffError as e:
+			# Said once, by the caller, rather than also as frappe.throw's message
+			frappe.clear_last_message()
+			return [], cstr(e)
 		except Exception as e:
 			frappe.log_error("WooCommerce Error", frappe.get_traceback())
 			return [], cstr(e) or e.__class__.__name__

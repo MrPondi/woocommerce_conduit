@@ -73,6 +73,12 @@ Start at: the `permissions` of `woocommerce_order.json`, `woocommerce_product.js
 
 ## Maintenance
 
+### Migrate warns while integrations_live is off
+
+A site whose config doesn't turn `integrations_live` on calls no shop, and its jobs skip with one warning a run in the app's log, which nobody reads. prestige_garden's `warn_if_off` prints a warning in the migrate's output while the switch is off. Conduit could do the same in `after_migrate`, so a production site migrated without its switch, or one whose config lost it, is noticed at once rather than when orders stop arriving.
+
+Start at: `integrations.py`, `install.after_migrate`.
+
 ### Virtual doctypes load without Frappe's deprecated constructor
 
 `WooCommerceDocument.load_from_db` fills the document with `super(Document, self).__init__(record)`, which Frappe 16.54 deprecates for removal in v17 (`V17FrappeDeprecationWarning`, shown by every test that loads a WooCommerce Product or Order). Frappe's replacement is `self.init_from_dict(record)`. Switch when the pinned Frappe has it on every bench the app runs on.

@@ -4,6 +4,7 @@ import frappe
 from frappe import _
 from frappe.utils import cstr, flt, now
 
+from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
 	ACTION_CLOSE,
@@ -11,6 +12,8 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 	ACTION_SKIP,
 	DEFAULT_STATUSES,
 	ENDING_ACTIONS,
+	PAID_RELEASE_FROM,
+	PAID_RELEASE_TO,
 	TRASH_STATUS,
 	normalise_status,
 )
@@ -107,7 +110,8 @@ def get_statuses_to_sync() -> list[str]:
 def get_status_to_push(sales_order) -> str | None:
 	"""
 	The WooCommerce status to set for the status the Sales Order has now. None when the server doesn't push
-	status changes, doesn't map this status, or the WooCommerce Order has that status already.
+	status changes, doesn't map this status, or the WooCommerce Order has that status already. A paid order on
+	hold is released (get_paid_release).
 	"""
 	if not (sales_order.woocommerce_server and sales_order.woocommerce_id):
 		return None
@@ -119,10 +123,37 @@ def get_status_to_push(sales_order) -> str | None:
 	if not (server.enabled and server.enabled_order_status):
 		return None
 
+	if release := get_paid_release(sales_order):
+		return release
+
 	row = server.get_push_row(sales_order.status)
 	if not row or row.woocommerce_status == normalise_status(sales_order.woocommerce_status):
 		return None
 	return row.woocommerce_status
+
+
+def get_paid_release(sales_order) -> str | None:
+	"""
+	The one status ERPNext pushes over one the payment gateway owns (PAYMENT_OWNED_STATUSES): processing, for an
+	order the shop has on hold, as a bank transfer's waits for its money, once its Sales Order is paid in full in
+	ERPNext (is_paid_in_full), say by polish_payments' booking of the transfer. The shop never sees the money
+	come in, so its order would stay on hold. None for any other order.
+	"""
+	if normalise_status(sales_order.woocommerce_status) != PAID_RELEASE_FROM:
+		return None
+	if sales_order.docstatus != 1 or sales_order.status in ("Closed", "Completed"):
+		return None
+	return PAID_RELEASE_TO if is_paid_in_full(sales_order) else None
+
+
+def is_paid_in_full(sales_order) -> bool:
+	"""
+	Whether the Sales Order's advances cover its total, as polish_payments books a payment: a Payment Entry
+	against the Sales Order, which ERPNext adds up in `advance_paid`. The total is the rounded one, as ERPNext's
+	Payment Entry takes it, unless rounding is off. An order of nothing is never paid.
+	"""
+	total = flt(sales_order.rounded_total) or flt(sales_order.grand_total)
+	return total > 0 and flt(sales_order.advance_paid, 2) >= flt(total, 2)
 
 
 def enqueue_status_push_from_hook(doc, method=None):
@@ -136,7 +167,7 @@ def enqueue_status_push_from_hook(doc, method=None):
 	# flag, and the shop's old orders mustn't be changed by them
 	if frappe.flags.get("woocommerce_order_import"):
 		return
-	if not get_status_to_push(doc):
+	if not get_status_to_push(doc) or skip_while_off("the status push"):
 		return
 
 	# Imported here, as the sync imports this module

@@ -11,6 +11,8 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from woocommerce import API
 
+from woocommerce_conduit.integrations import IntegrationsOffError
+from woocommerce_conduit.tests import integrations_switch
 from woocommerce_conduit.woocommerce import woocommerce_api
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_product.woocommerce_product import (
@@ -417,6 +419,34 @@ def make_response(status_code: int, text: str = "{}", headers: dict | None = Non
 	)
 
 
+def integrations_on():
+	"""
+	The site's integrations_live switch on, for a test that sends a request through the client to a mocked shop
+	"""
+	return integrations_switch(1)
+
+
+class TestIntegrationsSwitch(IntegrationTestCase):
+	def test_the_client_sends_nothing_while_the_switch_is_off(self):
+		api = WooCommerceAPI("https://shop.example.com", "ck", "cs", woocommerce_server="shop.example.com")
+		for value in (None, 0, ""):
+			with (
+				self.subTest(integrations_live=value),
+				integrations_switch(value),
+				patch.object(API, "_API__request") as sent,
+				self.assertRaises(IntegrationsOffError) as refused,
+			):
+				api.get("orders/12")
+			sent.assert_not_called()
+			self.assertIn("Integrations are off on this site", str(refused.exception))
+
+	def test_the_client_sends_with_the_switch_on(self):
+		api = WooCommerceAPI("https://shop.example.com", "ck", "cs", woocommerce_server="shop.example.com")
+		with integrations_on(), patch.object(API, "_API__request", return_value=make_response(200)) as sent:
+			self.assertEqual(api.get("orders/12").status_code, 200)
+		sent.assert_called_once()
+
+
 class TestRequestLog(IntegrationTestCase):
 	def request(self, response=None, error=None, **client) -> MagicMock:
 		"""
@@ -429,6 +459,7 @@ class TestRequestLog(IntegrationTestCase):
 			patch.object(API, "_API__request", return_value=response, side_effect=error),
 			patch.object(woocommerce_api, "deferred_insert") as deferred_insert,
 			patch.object(frappe, "in_test", False),
+			integrations_on(),
 		):
 			try:
 				api.get("orders/12", params={"_fields": "id"})
@@ -501,6 +532,7 @@ class TestRetries(IntegrationTestCase):
 		api = WooCommerceAPI("https://shop.example.com", "ck", "cs", woocommerce_server="shop.example.com")
 		with (
 			patch.object(API, "_API__request", side_effect=answers) as sent,
+			integrations_on(),
 			patch.object(woocommerce_api, "sleep") as sleep,
 			# Without the random part of the wait
 			patch.object(woocommerce_api.random, "uniform", return_value=1),

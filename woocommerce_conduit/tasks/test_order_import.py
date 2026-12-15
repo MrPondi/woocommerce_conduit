@@ -16,6 +16,7 @@ from woocommerce_conduit.tasks.order_import import (
 	OrderImport,
 	count_orders_to_import,
 	count_results,
+	get_brought_up_key,
 	get_date_filters,
 	get_ksef_block,
 	get_notified_users,
@@ -25,6 +26,7 @@ from woocommerce_conduit.tasks.order_import import (
 	notify_orders_to_import,
 	send_orders_to_import_notification,
 	start_order_import,
+	was_brought_up,
 	write_log,
 )
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
@@ -708,7 +710,8 @@ class TestImportingAnOrder(IntegrationTestCase):
 		with patch.object(OrderImport, "run_locked") as run_locked:
 			importer.run()
 		self.assertEqual(run_locked.call_args.args, (importer.import_wc_order,))
-		self.assertEqual(run_locked.call_args.kwargs, {"while_paused": True})
+		# Committed inside the order's lock, so a webhook's sync that waits for it sees the Sales Order
+		self.assertEqual(run_locked.call_args.kwargs, {"while_paused": True, "commit": True})
 
 
 class TestImportedDocuments(IntegrationTestCase):
@@ -1112,6 +1115,58 @@ class TestCountingOrdersToImport(IntegrationTestCase):
 
 
 class TestOrdersWaitingForAnImport(IntegrationTestCase):
+	def setUp(self):
+		# What earlier runs brought up, which the cache remembers for a day
+		frappe.cache.delete_keys("woocommerce_order_to_import::")
+
+	def tearDown(self):
+		frappe.cache.delete_keys("woocommerce_order_to_import::")
+
+	def notify(self, records) -> list[tuple]:
+		with (
+			patch.object(order_import, "is_order_sync_paused", return_value=False),
+			patch.object(
+				frappe, "get_cached_doc", return_value=_dict(get_order_status_row=lambda status: None)
+			),
+			patch.object(order_import, "leave_out_imported", side_effect=lambda server, names: names),
+			patch.object(order_import, "send_orders_to_import_notification") as send,
+		):
+			notify_orders_to_import(records)
+		return [call.args for call in send.call_args_list]
+
+	def test_brought_up_for_each_change_of_the_order(self):
+		record = {"name": "a.example.com~1", "date_modified_gmt": "2026-10-30T09:05:00"}
+		self.assertFalse(was_brought_up(record))
+		frappe.cache.set_value(get_brought_up_key(record), 1, expires_in_sec=60)
+		self.assertTrue(was_brought_up(record))
+		self.assertFalse(was_brought_up({**record, "date_modified_gmt": "2026-10-30T10:15:00"}))
+		self.assertFalse(was_brought_up({**record, "name": "b.example.com~1"}))
+
+	def test_an_order_is_brought_up_once_for_each_change(self):
+		# The order sync reads 10 minutes before its cursor again, so the next run lists the order again
+		first = {"name": "a.example.com~1", "status": "completed", "number": "1001"}
+		modified = "2026-10-30T09:05:00"
+
+		self.assertEqual(
+			self.notify([{**first, "date_modified_gmt": modified}]), [("a.example.com", ["1001"])]
+		)
+		self.assertEqual(self.notify([{**first, "date_modified_gmt": modified}]), [])
+		# Changed in the shop since, still without a Sales Order
+		self.assertEqual(
+			self.notify([{**first, "date_modified_gmt": "2026-10-30T10:15:00"}]),
+			[("a.example.com", ["1001"])],
+		)
+
+	def test_an_order_of_the_overlap_the_last_run_missed_is_brought_up(self):
+		# Modified before the cursor by the shop's clock, so the run before didn't list it
+		missed = {
+			"name": "a.example.com~2",
+			"status": "completed",
+			"number": "1002",
+			"date_modified_gmt": "2026-10-30T08:55:00",
+		}
+		self.assertEqual(self.notify([missed]), [("a.example.com", ["1002"])])
+
 	def test_completed_orders_without_a_sales_order_are_told_of_once_per_shop(self):
 		records = [
 			{"name": "a.example.com~1", "status": "completed", "number": "1001"},

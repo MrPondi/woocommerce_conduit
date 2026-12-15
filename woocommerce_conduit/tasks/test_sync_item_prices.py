@@ -23,6 +23,7 @@ from woocommerce_conduit.tasks.sync_item_prices import (
 	sync_item_price_to_woocommerce,
 	update_item_price_for_woocommerce_item_from_hook,
 )
+from woocommerce_conduit.tests import integrations_switch
 from woocommerce_conduit.woocommerce.doctype.woocommerce_product.woocommerce_product import (
 	WooCommerceProduct,
 )
@@ -39,6 +40,7 @@ class TestItemPriceHook(IntegrationTestCase):
 	def run_hook(self, doc, enabled=True):
 		with (
 			patch.object(frappe, "in_test", False),
+			integrations_switch(1),
 			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=enabled),
 			patch.object(sync_item_prices, "enqueue_after_commit_unless_queued") as enqueue,
 		):

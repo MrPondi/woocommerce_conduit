@@ -211,14 +211,16 @@ class TestReview(IntegrationTestCase):
 		)
 
 		self.assertEqual((self.read.fields, self.read.meta_keys), (["meta_data", "weight"], ["_gtin"]))
-		# A transform gets the whole record
-		self.review(
-			{"MOWER-1": item("MOWER-1")},
-			{"MOWER-1": product},
-			{"MOWER-1": "1"},
-			rows=(WEIGHT_ROW, _dict(gtin, transform="Decimal comma")),
-		)
+		# A transform gets the whole record. No app here registers this one, which is logged.
+		with patch.object(frappe, "log_error") as log_error:
+			self.review(
+				{"MOWER-1": item("MOWER-1")},
+				{"MOWER-1": product},
+				{"MOWER-1": "1"},
+				rows=(WEIGHT_ROW, _dict(gtin, transform="Decimal comma")),
+			)
 		self.assertEqual((self.read.fields, self.read.meta_keys), (["*"], None))
+		self.assertIn("no installed app registers the transform", log_error.call_args.args[1])
 
 	def test_a_row_with_a_transform_reads_the_whole_product(self):
 		gtin = _dict(woocommerce_field_name="$.meta_data[?key=='_gtin'].value")

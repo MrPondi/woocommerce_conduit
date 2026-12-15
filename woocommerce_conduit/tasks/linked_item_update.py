@@ -19,6 +19,7 @@ from frappe import _
 from frappe.utils import cstr, get_datetime, now_datetime, strip_html
 from frappe.utils.background_jobs import is_job_enqueued
 
+from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.field_map import (
 	LOGGED_PROBLEMS_FLAG,
 	get_first_field_names,
@@ -86,6 +87,7 @@ def start_linked_item_review(woocommerce_server: str, rows: list[str] | str | No
 	row_names = [row.name for row in server.item_field_map if not rows or row.name in rows]
 	if not row_names:
 		frappe.throw(_("Pick a row of the Item Field Map to look for changes in"))
+	check_integrations_live()
 	return bool(
 		frappe.enqueue(
 			review_linked_items,
@@ -166,6 +168,10 @@ def review_linked_items(woocommerce_server: str, rows: list[str]):
 	connection is to the shop, and in the templates of those that are variants, and keep it for the person
 	who started it (get_linked_item_review). Nothing is saved.
 	"""
+	# Queued before the switch went off: the form checked it
+	if skip_while_off("the review of linked Items"):
+		publish_review_progress(woocommerce_server, 0, 0, finished=True, error=True)
+		return
 	frappe.flags.pop(LOGGED_PROBLEMS_FLAG, None)
 	try:
 		review = make_review(woocommerce_server, rows)
