@@ -18,17 +18,17 @@ permissions:
 
 jobs:
   versions:
-    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@version-16
 
   tests:
     needs: versions
-    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@version-16
     with:
       versions: ${{ needs.versions.outputs.json }}
       app: posnet_connector
       # polish_payments asks for the receipts, and needs woocommerce_conduit
       apps: |
-        woocommerce_conduit https://github.com/MrPondi/woocommerce_conduit develop
+        woocommerce_conduit https://github.com/MrPondi/woocommerce_conduit version-16
         polish_payments https://github.com/MrPondi/polish_payments version-16
     secrets:
       INTEGRATION_TOKEN: ${{ secrets.INTEGRATION_TOKEN }}

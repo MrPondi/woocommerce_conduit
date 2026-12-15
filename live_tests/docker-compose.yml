@@ -93,10 +93,10 @@ services:
       wordpress:
         condition: service_started
 
-  # The bench: Frappe and ERPNext at the versions .github/workflows/versions.yml names, on a MariaDB and
-  # Redis of its own
+  # The bench: Frappe, ERPNext and MariaDB at the versions .github/workflows/versions.yml names (app-live.yml
+  # passes MARIADB_VERSION), on a MariaDB and Redis of its own
   frappe-db:
-    image: mariadb:11.8
+    image: mariadb:${MARIADB_VERSION:-11.8}
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci

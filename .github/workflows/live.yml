@@ -3,7 +3,7 @@ name: Live tests
 # The tests against a real WooCommerce (woocommerce_conduit/tests/live), in a stack of their own that
 # live_tests/run.sh builds: a shop set up like kosiarkiluba.pl and a bench of the Frappe and ERPNext versions
 # versions.yml names (app-live.yml hands them to run.sh). It takes a while, so it runs
-# at night when develop has commits since the last run, every week whatever changed, and on demand.
+# at night when version-16 has commits since the last run, every week whatever changed, and on demand.
 
 on:
   schedule:

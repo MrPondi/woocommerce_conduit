@@ -1,12 +1,12 @@
 name: CI
 
 # The server tests (the shared app-tests.yml beside it, at the versions versions.yml names). A push to
-# develop whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
+# version-16 whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
 
 on:
   push:
     branches:
-      - develop
+      - version-16
   pull_request:
 
 concurrency:
