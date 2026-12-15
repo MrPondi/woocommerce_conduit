@@ -22,8 +22,9 @@ on:
         required: true
       apps:
         description: >-
-          The apps to get before it, one per line, in the order they install: `<app> <git url> [<branch>]`.
-          ERPNext isn't one: it is always got and installed first.
+          The apps to get before it, one per line, in the order they install:
+          `<app> <git url> [<branch> [<commit>]]`, the commit a full SHA of that branch to test in place of its
+          tip. ERPNext isn't one: it is always got and installed first.
         type: string
         default: ''
       setup-site:
@@ -157,9 +158,14 @@ jobs:
         run: |
           bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_REF" --resolve-deps
           installs=(erpnext)
-          while read -r name url branch; do
+          while read -r name url branch commit; do
             [[ -z "$name" || "$name" == \#* ]] && continue
             bench get-app "$name" "$url" ${branch:+--branch "$branch"}
+            if [[ -n "$commit" ]]; then
+              # That commit of the branch, not its tip: get-app clones a branch, which takes no commit
+              git -C "apps/$name" fetch --depth 1 origin "$commit"
+              git -C "apps/$name" checkout --detach "$commit"
+            fi
             installs+=("$name")
           done <<< "$APPS"
           bench get-app "$APP" "$GITHUB_WORKSPACE"
