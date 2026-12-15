@@ -1,0 +1,22 @@
+name: Linters
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+
+  lint:
+    needs: versions
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-lint.yml@develop
+    with:
+      versions: ${{ needs.versions.outputs.json }}

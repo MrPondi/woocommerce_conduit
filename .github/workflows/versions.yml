@@ -1,0 +1,61 @@
+name: Versions
+
+# The one place that says which Frappe, ERPNext, Python, Node and MariaDB the custom apps are tested on: what
+# production runs. This and the app-*.yml workflows beside it are the CI every custom app shares
+# (.github/shared-ci/README.md); they live here, in a public repository, as public repositories can call only
+# public reusable workflows. Bumping a version is one edit here: this app's CI tests the bump in its pull request;
+# once it is on develop, every app's next run, and prestige_garden's Integration, use it.
+#
+# Every caller (an app's ci.yml, linter.yml, live.yml, and prestige_garden's Integration) calls this first and
+# hands its `json` output to the reusable workflow as the input `versions`:
+#
+#   jobs:
+#     versions:
+#       uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+#     tests:
+#       needs: versions
+#       uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+#       with:
+#         versions: ${{ needs.versions.outputs.json }}
+#
+# Two tracks (the reusable workflows' input `track`):
+# - pinned (the default): Frappe and ERPNext at the tags below, the ones production runs. A failure is the
+#   app's, not upstream's, and a run can be repeated.
+# - branch: the tip of `branch`, which prestige_garden's image.yml builds from. prestige_garden's Integration
+#   runs it weekly, to see an upstream change break an app before the bench or the image takes it.
+
+on:
+  workflow_call:
+    outputs:
+      json:
+        description: >-
+          {"frappe", "erpnext": the pinned tags; "branch": the branch of the other track; "python", "node",
+          "mariadb"}
+        value: ${{ jobs.versions.outputs.json }}
+
+permissions: {}
+
+env:
+  # The development bench, which is production for now (bench version, 2026-12-15)
+  FRAPPE: v16.65.0
+  ERPNEXT: v16.63.0
+  BRANCH: version-16
+  # Frappe 16 needs Python 3.14 and Node 24 (frappe's pyproject.toml and package.json); the bench's MariaDB
+  PYTHON: '3.14'
+  NODE: '24'
+  MARIADB: '11.8'
+
+jobs:
+  versions:
+    name: Versions
+    runs-on: ubuntu-latest
+    outputs:
+      json: ${{ steps.json.outputs.json }}
+    steps:
+      - name: Versions
+        id: json
+        run: |
+          json=$(jq -cn --arg frappe "$FRAPPE" --arg erpnext "$ERPNEXT" --arg branch "$BRANCH" \
+            --arg python "$PYTHON" --arg node "$NODE" --arg mariadb "$MARIADB" '$ARGS.named')
+          echo "json=$json" >> "$GITHUB_OUTPUT"
+          jq . <<< "$json"

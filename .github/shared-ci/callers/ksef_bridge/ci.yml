@@ -1,0 +1,32 @@
+name: CI
+
+# The server tests (MrPondi/woocommerce_conduit's shared app-tests.yml, at the versions its versions.yml names). A push to
+# version-16 whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
+
+on:
+  push:
+    branches:
+      - version-16
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+
+  tests:
+    needs: versions
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+    with:
+      versions: ${{ needs.versions.outputs.json }}
+      app: ksef_bridge
+      # ERPNext's setup wizard: a company in Poland, as the tests' Purchase Invoices need
+      setup-site: ksef_bridge.tests.fixtures.setup_site
+    secrets:
+      INTEGRATION_TOKEN: ${{ secrets.INTEGRATION_TOKEN }}

@@ -1,0 +1,271 @@
+name: App live tests
+
+# An app's live tests, the ones that reach a service's sandbox (development/CLAUDE.md, "Live tests"), with the
+# secrets of the caller repository's GitHub Environment `live`. An app's live.yml calls it
+# (.github/shared-ci/callers/<app>/live.yml) by hand and on a schedule, never on a push or a pull request, with
+# `secrets: inherit`: environment secrets reach a reusable workflow only that way. A failure doesn't block
+# merging: it says a service changed, or a secret expired.
+#
+# Two ways to run them:
+# - by default, the bench of app-tests.yml on the runner and `bench run-tests` with LIVE_TESTS=1 (keep the two
+#   in step);
+# - with `command`, a script of the app's own (woocommerce_conduit's live_tests/run.sh, which builds a stack
+#   with a shop), given FRAPPE_VERSION and ERPNEXT_VERSION.
+#
+# The caller grants `actions: read`, for the changes job, and sets `concurrency`, so two runs don't share a
+# sandbox.
+
+on:
+  workflow_call:
+    inputs:
+      versions:
+        description: versions.yml's output `json`
+        type: string
+        required: true
+      track:
+        description: "pinned: Frappe and ERPNext at the tags production runs; branch: the tip of their branch"
+        type: string
+        default: pinned
+      app:
+        description: The app in the caller's checkout
+        type: string
+        required: true
+      apps:
+        description: As in app-tests.yml, `<app> <git url> [<branch>]` per line, ERPNext aside
+        type: string
+        default: ''
+      setup-site:
+        description: A function `bench execute` runs once the apps are installed, such as ERPNext's setup wizard
+        type: string
+        default: ''
+      secrets:
+        description: >-
+          The secrets of the environment `live` the tests read from their environment variables, separated by
+          spaces or lines. A missing one is warned about; the tests that need it skip.
+        type: string
+        default: ''
+      command:
+        description: A script in the checkout that runs the live tests in place of the bench on the runner
+        type: string
+        default: ''
+      always-cron:
+        description: The caller's cron that runs the tests even when nothing changed since the last run
+        type: string
+        default: ''
+      timeout-minutes:
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
+jobs:
+  # A scheduled run tests only code that wasn't tested yet: it is skipped when the commit is the one the last
+  # completed run (not cancelled) of the caller's workflow tested. A run started by hand always runs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Commits since the last run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+          ALWAYS_CRON: ${{ inputs.always-cron }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT" != schedule || ( -n "$ALWAYS_CRON" && "$CRON" == "$ALWAYS_CRON" ) ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The caller's workflow file: in a called workflow, github.workflow_ref is the caller's
+          workflow=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          last=$(gh api "repos/$REPO/actions/workflows/$workflow/runs?branch=$BRANCH&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled")][0].head_sha // ""')
+          if [[ "$last" == "$GITHUB_SHA" ]]; then
+            echo "No commits since the last run, of $last: the live tests are skipped"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  live:
+    name: Live (${{ inputs.track }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true' && inputs.command == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: live
+
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+      mariadb:
+        image: mariadb:${{ fromJSON(inputs.versions).mariadb }}
+        env:
+          MARIADB_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=2s --health-retries=10
+
+    env:
+      APP: ${{ inputs.app }}
+      FRAPPE_REF: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).frappe }}
+      ERPNEXT_REF: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).erpnext }}
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ fromJSON(inputs.versions).python }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ fromJSON(inputs.versions).node }}
+          check-latest: true
+
+      - name: Cache pip
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+            ${{ runner.os }}-
+
+      - name: Get yarn cache directory path
+        id: yarn-cache-dir-path
+        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        with:
+          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install MariaDB Client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mariadb-client
+          echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
+
+      - name: Setup
+        run: |
+          pip install frappe-bench
+          # The runner's MariaDB client asks for SSL, which the service container doesn't have
+          printf '[client-mariadb]\nskip-ssl\n' > ~/.my.cnf
+          bench init --skip-redis-config-generation --skip-assets --python "$(which python)" --frappe-branch "$FRAPPE_REF" ~/frappe-bench
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
+
+      - name: Install
+        working-directory: /home/runner/frappe-bench
+        env:
+          CI: 'Yes'
+          APPS: ${{ inputs.apps }}
+          SETUP_SITE: ${{ inputs.setup-site }}
+        run: |
+          bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_REF" --resolve-deps
+          installs=(erpnext)
+          while read -r name url branch; do
+            [[ -z "$name" || "$name" == \#* ]] && continue
+            bench get-app "$name" "$url" ${branch:+--branch "$branch"}
+            installs+=("$name")
+          done <<< "$APPS"
+          bench get-app "$APP" "$GITHUB_WORKSPACE"
+          installs+=("$APP")
+          bench setup requirements --dev
+          bench new-site --db-root-password root --admin-password admin test_site
+          bench --site test_site set-config allow_tests true
+          for name in "${installs[@]}"; do
+            bench --site test_site install-app "$name"
+          done
+          if [[ -n "$SETUP_SITE" ]]; then
+            bench --site test_site execute "$SETUP_SITE"
+          fi
+          bench build
+
+      - name: Secrets
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          NAMES: ${{ inputs.secrets }}
+        run: |
+          for name in $NAMES; do
+            if [[ ! "$name" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+              echo "::error::'$name' isn't the name of a secret"
+              exit 1
+            fi
+            if value=$(jq -er --arg n "$name" '.[$n] // empty' <<< "$SECRETS"); then
+              delimiter="EOF_$(openssl rand -hex 16)"
+              { echo "$name<<$delimiter"; echo "$value"; echo "$delimiter"; } >> "$GITHUB_ENV"
+            else
+              echo "::warning::$name isn't a secret of the environment live (or the caller has no secrets: inherit): the tests that need it skip"
+            fi
+          done
+
+      - name: Run Tests
+        working-directory: /home/runner/frappe-bench
+        env:
+          TYPE: server
+          LIVE_TESTS: '1'
+        run: bench --site test_site run-tests --app "$APP"
+
+  live-command:
+    name: Live (${{ inputs.track }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true' && inputs.command != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: live
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+
+      - name: Secrets
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          NAMES: ${{ inputs.secrets }}
+        run: |
+          for name in $NAMES; do
+            if [[ ! "$name" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+              echo "::error::'$name' isn't the name of a secret"
+              exit 1
+            fi
+            if value=$(jq -er --arg n "$name" '.[$n] // empty' <<< "$SECRETS"); then
+              delimiter="EOF_$(openssl rand -hex 16)"
+              { echo "$name<<$delimiter"; echo "$value"; echo "$delimiter"; } >> "$GITHUB_ENV"
+            else
+              echo "::warning::$name isn't a secret of the environment live (or the caller has no secrets: inherit): the tests that need it skip"
+            fi
+          done
+
+      - name: Run the live tests
+        env:
+          COMMAND: ${{ inputs.command }}
+          LIVE_TESTS: '1'
+          FRAPPE_VERSION: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).frappe }}
+          ERPNEXT_VERSION: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).erpnext }}
+          PYTHON_VERSION: ${{ fromJSON(inputs.versions).python }}
+          NODE_VERSION: ${{ fromJSON(inputs.versions).node }}
+          MARIADB_VERSION: ${{ fromJSON(inputs.versions).mariadb }}
+        run: |
+          case "$COMMAND" in /*|*..*) echo "::error::command is a path in the checkout"; exit 1;; esac
+          "./$COMMAND"
