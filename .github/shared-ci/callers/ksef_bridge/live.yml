@@ -1,0 +1,36 @@
+name: Live tests
+
+# The tests that reach real services (ksef_bridge/tests/live: KSeF's DEMO, the VAT white list), with the secrets of the GitHub Environment "live"
+# (MrPondi/woocommerce_conduit's shared app-live.yml). Started by hand (Actions, Live tests, Run workflow), and weekly when
+# the branch has commits since the last run; never on a push or a pull request. A test whose secrets are
+# missing is skipped, saying which. development/CLAUDE.md, "Live tests", is the convention every app follows.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+
+# One run at a time, so two don't share the sandbox
+concurrency:
+  group: live-ksef_bridge
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # For app-live.yml's changes job, to read the last run of this workflow
+  actions: read
+
+jobs:
+  versions:
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+
+  live:
+    needs: versions
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-live.yml@develop
+    # The secrets of the environment "live" reach a reusable workflow only this way
+    secrets: inherit
+    with:
+      versions: ${{ needs.versions.outputs.json }}
+      app: ksef_bridge
+      setup-site: ksef_bridge.tests.fixtures.setup_site
+      secrets: KSEF_DEMO_NIP KSEF_DEMO_TOKEN

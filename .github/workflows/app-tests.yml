@@ -1,0 +1,223 @@
+name: App tests
+
+# The server tests of an app: a bench of the versions versions.yml names, ERPNext, the apps this one needs,
+# this checkout, one site with all of them installed in order, and `bench run-tests` for each app of
+# `test-apps`. An app's ci.yml calls it (.github/shared-ci/callers/<app>/ci.yml); so does prestige_garden's Integration, with every app.
+# app-live.yml makes the same bench: keep the two in step.
+
+on:
+  workflow_call:
+    inputs:
+      versions:
+        description: versions.yml's output `json`
+        type: string
+        required: true
+      track:
+        description: "pinned: Frappe and ERPNext at the tags production runs; branch: the tip of their branch"
+        type: string
+        default: pinned
+      app:
+        description: The app in the caller's checkout
+        type: string
+        required: true
+      apps:
+        description: >-
+          The apps to get before it, one per line, in the order they install: `<app> <git url> [<branch>]`.
+          ERPNext isn't one: it is always got and installed first.
+        type: string
+        default: ''
+      setup-site:
+        description: A function `bench execute` runs once the apps are installed, such as ERPNext's setup wizard
+        type: string
+        default: ''
+      test-apps:
+        description: The apps whose tests run, separated by spaces or lines; `app` when empty
+        type: string
+        default: ''
+      apt-packages:
+        description: Packages to install on the runner besides the MariaDB client
+        type: string
+        default: ''
+      timeout-minutes:
+        type: number
+        default: 60
+      integration-repo:
+        description: >-
+          The repository whose Integration workflow a push to the default branch starts, once the tests pass,
+          when the secret INTEGRATION_TOKEN is given
+        type: string
+        default: MrPondi/prestige_garden
+    secrets:
+      INTEGRATION_TOKEN:
+        description: A fine-grained token with Contents read and write on integration-repo, for its repository_dispatch
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Server (${{ inputs.track }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+      mariadb:
+        image: mariadb:${{ fromJSON(inputs.versions).mariadb }}
+        env:
+          MARIADB_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=2s --health-retries=10
+
+    env:
+      APP: ${{ inputs.app }}
+      FRAPPE_REF: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).frappe }}
+      ERPNEXT_REF: ${{ inputs.track == 'branch' && fromJSON(inputs.versions).branch || fromJSON(inputs.versions).erpnext }}
+
+    steps:
+      - name: Check the inputs
+        env:
+          TRACK: ${{ inputs.track }}
+        run: |
+          case "$TRACK" in pinned|branch) ;; *) echo "::error::track is pinned or branch, not '$TRACK'"; exit 1;; esac
+          echo "Frappe $FRAPPE_REF, ERPNext $ERPNEXT_REF"
+
+      - name: Clone
+        uses: actions/checkout@v7
+
+      - name: Find tests
+        run: grep -rqn "def test" .
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ fromJSON(inputs.versions).python }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ fromJSON(inputs.versions).node }}
+          check-latest: true
+
+      - name: Cache pip
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+            ${{ runner.os }}-
+
+      - name: Get yarn cache directory path
+        id: yarn-cache-dir-path
+        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        with:
+          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install MariaDB Client
+        env:
+          PACKAGES: ${{ inputs.apt-packages }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # a list of packages
+          sudo apt-get install -y mariadb-client $PACKAGES
+          echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
+
+      - name: Setup
+        run: |
+          pip install frappe-bench
+          # The runner's MariaDB client asks for SSL, which the service container doesn't have
+          printf '[client-mariadb]\nskip-ssl\n' > ~/.my.cnf
+          bench init --skip-redis-config-generation --skip-assets --python "$(which python)" --frappe-branch "$FRAPPE_REF" ~/frappe-bench
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
+
+      - name: Install
+        working-directory: /home/runner/frappe-bench
+        env:
+          CI: 'Yes'
+          APPS: ${{ inputs.apps }}
+          SETUP_SITE: ${{ inputs.setup-site }}
+        run: |
+          bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_REF" --resolve-deps
+          installs=(erpnext)
+          while read -r name url branch; do
+            [[ -z "$name" || "$name" == \#* ]] && continue
+            bench get-app "$name" "$url" ${branch:+--branch "$branch"}
+            installs+=("$name")
+          done <<< "$APPS"
+          bench get-app "$APP" "$GITHUB_WORKSPACE"
+          installs+=("$APP")
+          bench setup requirements --dev
+          bench new-site --db-root-password root --admin-password admin test_site
+          bench --site test_site set-config allow_tests true
+          for name in "${installs[@]}"; do
+            bench --site test_site install-app "$name"
+          done
+          if [[ -n "$SETUP_SITE" ]]; then
+            bench --site test_site execute "$SETUP_SITE"
+          fi
+          bench build
+
+      - name: Run Tests
+        working-directory: /home/runner/frappe-bench
+        env:
+          TYPE: server
+          TEST_APPS: ${{ inputs.test-apps || inputs.app }}
+        run: |
+          failed=()
+          echo "| App | Tests |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for name in $TEST_APPS; do
+            echo "::group::$name"
+            if bench --site test_site run-tests --app "$name"; then
+              result=passed
+            else
+              result=failed
+              failed+=("$name")
+            fi
+            echo "::endgroup::"
+            echo "$name: $result"
+            echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::The tests of ${failed[*]} failed"
+            exit 1
+          fi
+
+  # Integration (in integration-repo) tests every app on one site; an app's push starts it, once that app's own
+  # tests pass. Without the secret INTEGRATION_TOKEN this does nothing.
+  integration:
+    name: Start Integration
+    needs: tests
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.integration-repo != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch
+        env:
+          GH_TOKEN: ${{ secrets.INTEGRATION_TOKEN }}
+          REPO: ${{ inputs.integration-repo }}
+          APP: ${{ inputs.app }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "No INTEGRATION_TOKEN: $REPO's Integration isn't started"
+            exit 0
+          fi
+          gh api "repos/$REPO/dispatches" -f event_type=app-pushed \
+            -f "client_payload[app]=$APP" -f "client_payload[repository]=$GITHUB_REPOSITORY" \
+            -f "client_payload[ref]=$GITHUB_REF_NAME" -f "client_payload[sha]=$GITHUB_SHA"
+          echo "Started $REPO's Integration"

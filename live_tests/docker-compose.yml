@@ -93,7 +93,8 @@ services:
       wordpress:
         condition: service_started
 
-  # The bench: Frappe and ERPNext at the versions ci.yml tests against, on a MariaDB and Redis of its own
+  # The bench: Frappe and ERPNext at the versions .github/workflows/versions.yml names, on a MariaDB and
+  # Redis of its own
   frappe-db:
     image: mariadb:11.8
     command:

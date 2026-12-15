@@ -1,0 +1,33 @@
+name: CI
+
+# The server tests (MrPondi/woocommerce_conduit's shared app-tests.yml, at the versions its versions.yml names). A push to
+# develop whose tests pass starts prestige_garden's Integration, given the secret INTEGRATION_TOKEN.
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+
+  tests:
+    needs: versions
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+    with:
+      versions: ${{ needs.versions.outputs.json }}
+      app: polish_shipping
+      # erpnext_shipping with the shipping_providers hook, which the providers of this app register with
+      apps: |
+        erpnext_shipping https://github.com/MrPondi/erpnext-shipping develop
+    secrets:
+      INTEGRATION_TOKEN: ${{ secrets.INTEGRATION_TOKEN }}

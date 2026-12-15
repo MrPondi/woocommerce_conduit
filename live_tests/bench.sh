@@ -3,7 +3,7 @@
 # the site (set up like the shop's company), and runs each live test module against the shop. Exits non-zero
 # when a module fails.
 set -euo pipefail
-: "${FRAPPE_VERSION:?run.sh reads it from ci.yml}" "${ERPNEXT_VERSION:?run.sh reads it from ci.yml}"
+: "${FRAPPE_VERSION:?app-live.yml passes it to run.sh}" "${ERPNEXT_VERSION:?app-live.yml passes it to run.sh}"
 
 SITE=live.test
 
