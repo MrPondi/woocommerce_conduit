@@ -1126,7 +1126,14 @@ class TestPushingStatus(IntegrationTestCase):
 
 	def test_processing_is_not_pushed_back_over_an_order_that_went_further(self):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
-			for wc_status in ("completed", "failed", "refunded", "cancelled", "ready-pickup", "checkout-draft"):
+			for wc_status in (
+				"completed",
+				"failed",
+				"refunded",
+				"cancelled",
+				"ready-pickup",
+				"checkout-draft",
+			):
 				sales_order = self.make_sales_order(status="To Deliver", woocommerce_status=wc_status)
 				self.assertIsNone(get_status_to_push(sales_order), wc_status)
 
