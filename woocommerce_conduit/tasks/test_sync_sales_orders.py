@@ -773,6 +773,8 @@ class TestStatusMap(IntegrationTestCase):
 		self.assertEqual(ticked(rows["cancelled"]), {ACTION_CANCEL})
 		self.assertEqual(ticked(rows["refunded"]), {ACTION_CLOSE})
 		self.assertEqual(rows["completed"]["push_from_erpnext_status"], "Completed")
+		# Billed, as an invoice is made once the order is paid
+		self.assertEqual(rows["processing"]["push_from_erpnext_status"], "To Deliver")
 		self.assertEqual(rows["cancelled"]["push_from_erpnext_status"], "Cancelled")
 
 	def test_statuses_of_the_shop_are_added(self):
@@ -816,7 +818,8 @@ class TestStatusMap(IntegrationTestCase):
 		self.assertEqual(server.get_order_status_row("wc-on-hold").get_actions(), SUBMIT_HOLD)
 		self.assertIsNone(server.get_order_status_row("quote-sent"))
 		self.assertEqual(server.get_push_row("Completed").woocommerce_status, "completed")
-		self.assertIsNone(server.get_push_row("To Deliver"))
+		self.assertEqual(server.get_push_row("To Deliver").woocommerce_status, "processing")
+		self.assertIsNone(server.get_push_row("To Bill"))
 		self.assertIsNone(server.get_push_row(None))
 
 	def test_default_map_is_valid(self):
@@ -864,10 +867,15 @@ class TestStatusMap(IntegrationTestCase):
 			make_server(rows).validate_so_status_map()
 
 	def test_statuses_of_the_gateway_are_not_pushed(self):
-		for status in ("pending", "failed", "on-hold", "processing", "checkout-draft"):
+		for status in ("pending", "failed", "on-hold", "checkout-draft"):
 			rows = [{"woocommerce_status": status, ACTION_SKIP: 1, "push_from_erpnext_status": "To Bill"}]
 			with self.assertRaises(frappe.ValidationError, msg=status):
 				make_server(rows).validate_so_status_map()
+
+	def test_processing_can_be_pushed_from_any_sales_order_status(self):
+		rows = [{"woocommerce_status": "processing", ACTION_SUBMIT: 1, "push_from_erpnext_status": "To Bill"}]
+		make_server(rows).validate_so_status_map()
+		make_server().validate_so_status_map()
 
 
 class TestCreatingOrders(IntegrationTestCase):
@@ -1104,11 +1112,18 @@ class TestPushingStatus(IntegrationTestCase):
 			# Already there
 			self.assertIsNone(get_status_to_push(self.make_sales_order(woocommerce_status="completed")))
 			# Not a status that is pushed
-			self.assertIsNone(get_status_to_push(self.make_sales_order(status="To Deliver")))
+			self.assertIsNone(get_status_to_push(self.make_sales_order(status="To Bill")))
 			# Not linked
 			self.assertIsNone(get_status_to_push(self.make_sales_order(woocommerce_id=None)))
 			# In the trash, or deleted: a status would take it out of the trash
 			self.assertIsNone(get_status_to_push(self.make_sales_order(woocommerce_status="trash")))
+
+	def test_a_billed_order_is_set_to_processing_over_any_status(self):
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			# A failed order that was paid after all, and the shop's own statuses, are overwritten too
+			for wc_status in ("pending", "on-hold", "failed", "przedsprzedaz"):
+				sales_order = self.make_sales_order(status="To Deliver", woocommerce_status=wc_status)
+				self.assertEqual(get_status_to_push(sales_order), "processing", wc_status)
 
 	def test_pushing_can_be_switched_off(self):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server(push=False)):
@@ -1244,7 +1259,7 @@ class TestPushingStatus(IntegrationTestCase):
 		self.assertEqual(enqueue.call_args.kwargs["sales_order_name"], "SAL-ORD-1")
 
 	def test_hook_ignores_changes_made_by_the_sync_and_drafts(self):
-		for values in ({"flags": _dict(created_by_sync=True)}, {"docstatus": 0}, {"status": "To Deliver"}):
+		for values in ({"flags": _dict(created_by_sync=True)}, {"docstatus": 0}, {"status": "To Bill"}):
 			doc = self.make_sales_order(**values)
 			doc.name = "SAL-ORD-1"
 			with (
@@ -1364,6 +1379,14 @@ class TestPushingStatus(IntegrationTestCase):
 		self.assertEqual(values["woocommerce_status"], "processing")
 		self.assertEqual(values["woocommerce_last_sync_hash"], datetime(2026, 10, 30, 10, 5, 0))
 		sync.sales_order.update_status.assert_called_once_with("Draft")
+
+	def test_a_billed_order_is_set_to_processing(self):
+		sync, pull = self.push(wc_status="pending", status="To Deliver", woocommerce_status="pending")
+
+		self.assertEqual(sync.woocommerce_order.status, "processing")
+		sync.woocommerce_order.save.assert_called_once()
+		pull.assert_not_called()
+		self.assertEqual(sync.sales_order.db_set.call_args.args[0]["woocommerce_status"], "processing")
 
 	def test_after_a_pull_nothing_else_is_pushed(self):
 		# WooCommerce wins: the Sales Order's own status isn't pushed over what the shop changed
