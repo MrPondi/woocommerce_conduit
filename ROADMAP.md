@@ -41,6 +41,12 @@ Points to settle:
 
 Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update_sales_order_items`), `WooCommerceServer.get_shipping_rule`.
 
+### A Customer that can't be made fails the sync out loud
+
+`create_sales_order` logs and returns quietly when `create_or_link_customer_and_address` finds no Customer (an account without an email), so Create Sales Order on the WooCommerce Order form ends without a Sales Order and without saying why. `retry_unsynced_orders` tries such an order again and tells the System Managers after an hour, and the Error Log has the reason, but the person who clicked doesn't see it. Raising instead would show it on the form, fail the job, and fail an Order Import's order as it does now (`OrderImport` throws when no Sales Order was made).
+
+Start at: `SynchroniseSalesOrder.create_sales_order` in `tasks/sync_sales_orders.py`, `create_or_link_customer_and_address` in `tasks/order_customer.py`.
+
 ## Configuration
 
 ### Roles beyond System Manager
@@ -69,8 +75,8 @@ The stack is done: `live_tests/` (see its README) runs a shop like kosiarkiluba.
 
 - **Factories:** variable products, orders (with the attribution meta the block checkout writes, and a reservation's line without a product as `rezerwacja-luba4` makes), customers and coupons, made with a plain `woocommerce.API`, not the code under test, named with the run's id and force-deleted after (`make`). Tests call the jobs (`run_sales_order_sync`, `push_to_products`, `import_products`) rather than the hooks that enqueue them.
 - **The latest WooCommerce:** a second run of the workflow with `WOOCOMMERCE_VERSION` set to it, which says what the shop's next update breaks.
-- **API contract tests,** one per assumption above, plus `load_records` over 100 ids, `orderby` modified/date/id both ways with `offset` and `x-wp-total`, `get_count` with filters, `Between` on dates in the shop's timezone, and `orders/batch` returning the `date_modified` `db_update` stores.
-- **Syncs end to end:** Import Products (simple, variable, linked by SKU, a field map row reading one meta key), the price push (a sale with dates) and stock push (a variation, and the batch path past `MAX_ITEMS_PUSHED_ALONE`), the hourly order sync through its cursor (coupon, shipping, fee, the custom statuses, trash, delete and restore, a push that finds the order changed), the Customer lookup by account, `fetch_shipping_methods` and `fetch_payment_methods`, and an Order Import of a completed order.
+- **API contract tests,** one per assumption above, plus `load_records` over 100 ids, `orderby` modified/date/id both ways with `offset` and `x-wp-total`, `get_count` with filters, `Between` on dates in the shop's timezone, `modified_after` with `dates_are_gmt` (the order sync's cursor, in UTC, on a shop whose timezone isn't UTC), and `orders/batch` returning the `date_modified` `db_update` stores.
+- **Syncs end to end:** Import Products (simple, variable, linked by SKU, a field map row reading one meta key), the price push (a sale with dates) and stock push (a variation, and the batch path past `MAX_ITEMS_PUSHED_ALONE`), the hourly order sync through its cursor (coupon, shipping, fee, the custom statuses, trash, delete and restore, a push that finds the order changed), `retry_unsynced_orders` making the Sales Order of an order whose first sync failed, the Customer lookup by account, `fetch_shipping_methods` and `fetch_payment_methods`, and an Order Import of a completed order.
 - **Webhooks,** once kosiarkiluba.pl has them (it has none yet, so orders come through the hourly sync): the test listens on a port the shop reaches (the `tests` container's name on the stack's network), and hands what the four order webhooks deliver to `endpoint.order_created` in-process. The test shop's mu-plugin then delivers synchronously (`woocommerce_webhook_deliver_async`) and to private hosts (`http_request_host_is_external`).
 
 Start at: `woocommerce_conduit/tests/live/`, `woocommerce/test_woocommerce_api.py` for what the mocks assume, Fusion's `tasks/test_integration_helpers.py`.

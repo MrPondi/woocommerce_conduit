@@ -5,6 +5,7 @@
  "engine": "InnoDB",
  "field_order": [
   "wc_last_sync_date_orders",
+  "unsynced_order_days",
   "duplicate_customers_section",
   "ignore_email_domains"
  ],
@@ -13,6 +14,14 @@
    "fieldname": "wc_last_sync_date_orders",
    "fieldtype": "Datetime",
    "label": "Last Orders Synchronisation Date"
+  },
+  {
+   "default": "7",
+   "description": "Every 15 minutes, the orders WooCommerce changed in this many days whose status makes a Sales Order, and that have none, are synced again. The System Managers are told of those whose sync keeps failing. 0 turns it off.",
+   "fieldname": "unsynced_order_days",
+   "fieldtype": "Int",
+   "label": "Retry Orders Without a Sales Order (Days)",
+   "non_negative": 1
   },
   {
    "fieldname": "duplicate_customers_section",
@@ -31,7 +40,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-12 12:00:00.000000",
+ "modified": "2026-12-15 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "WooCommerce",
  "name": "WooCommerce Settings",

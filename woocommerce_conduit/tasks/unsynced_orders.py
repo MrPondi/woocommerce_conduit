@@ -1,0 +1,175 @@
+"""
+The orders that should have a Sales Order and have none. The webhook and the hourly sync each enqueue an order's
+sync once, when it changes, and nothing tries again when that sync fails (a Customer that can't be made, a
+missing Fiscal Year, a job that is lost): the hourly sync's cursor has moved on by then. So every 15 minutes the
+recent orders of the statuses whose row of the Order Status Map ticks Submit are listed, and those without a
+Sales Order synced again. A person is told of those whose sync keeps failing.
+"""
+
+from datetime import datetime, timedelta
+from urllib.parse import quote
+
+import frappe
+from frappe import _
+from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
+from frappe.utils import cint, cstr, escape_html, get_datetime, now_datetime
+from frappe.utils.background_jobs import is_job_enqueued
+
+from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
+from woocommerce_conduit.tasks.sync_sales_orders import (
+	MAX_ORDERS_PER_SYNC,
+	enqueue_sales_order_sync,
+	get_order_sync_job_id,
+	is_order_sync_paused,
+)
+from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
+from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
+	ACTION_SUBMIT,
+)
+from woocommerce_conduit.woocommerce.woocommerce_api import (
+	get_domain_and_id_from_woocommerce_record_name,
+	system_time_to_utc,
+	to_wc_datetime,
+)
+
+# An order still without a Sales Order this long after a pass first found it without one is one whose sync
+# keeps failing: the webhook, the hourly sync and four passes have had their go
+NOTIFY_AFTER = timedelta(hours=1)
+# Then it is tried about once an hour rather than at every pass, as each failure writes an Error Log. A little
+# less than an hour, so a pass that runs a little early doesn't put it off by another 15 minutes.
+STUCK_RETRY_INTERVAL = timedelta(minutes=55)
+# What a pass knows of an order without a Sales Order, by its name
+STATE_KEY = "woocommerce_unsynced_order::{}"
+MAX_ORDERS_NAMED = 20
+
+
+def retry_unsynced_orders() -> None:
+	"""
+	Scheduler, every 15 minutes: sync again the orders of each enabled shop that should have a Sales Order and
+	have none. A paused shop is left out, as its orders wait for the pause to end (sync_paused_orders). A shop
+	that can't be read is logged and the others go on.
+	"""
+	days = cint(frappe.db.get_single_value("WooCommerce Settings", "unsynced_order_days"))
+	if days <= 0:
+		return
+	since = now_datetime() - timedelta(days=days)
+	for woocommerce_server in frappe.get_all("WooCommerce Server", filters={"enabled": 1}, pluck="name"):
+		if is_order_sync_paused(woocommerce_server):
+			continue
+		try:
+			retry_unsynced_orders_of_server(woocommerce_server, since, days)
+		except Exception:
+			frappe.log_error(
+				"WooCommerce Error", f"{frappe.get_traceback()}\n\nWooCommerce Server: {woocommerce_server}"
+			)
+
+
+def get_submit_statuses(woocommerce_server: str) -> list[str]:
+	"""
+	The WooCommerce statuses whose row of the server's Order Status Map ticks Submit: an order of one of them
+	gets a Sales Order
+	"""
+	server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	return [
+		row.woocommerce_status for row in server.sales_order_status_map if ACTION_SUBMIT in row.get_actions()
+	]
+
+
+def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, days: int) -> None:
+	"""
+	Sync again the orders of the shop modified after `since`, of ERPNext's clock, that have a status of a Sales
+	Order and no Sales Order. An order whose sync is queued or running is left to it.
+	"""
+	statuses = get_submit_statuses(woocommerce_server)
+	if not statuses:
+		return
+	records = WooCommerceOrder.get_list_of_records(
+		{
+			"doctype": "WooCommerce Order",
+			"filters": [
+				["WooCommerce Order", "date_modified_gmt", ">", to_wc_datetime(system_time_to_utc(since))],
+				["WooCommerce Order", "status", "in", statuses],
+			],
+			"fields": ["name", "number"],
+			"page_length": MAX_ORDERS_PER_SYNC,
+			"servers": [woocommerce_server],
+			"strict": True,
+		}
+	)
+	if not records:
+		return
+
+	# Imported here, as the import imports the order sync, and the order sync this module
+	from woocommerce_conduit.tasks.order_import import leave_out_imported
+
+	# A cancelled Sales Order counts: the sync knows what to do with its order (find_sales_order)
+	without = set(leave_out_imported(woocommerce_server, [record["name"] for record in records]))
+	stuck = []
+	for record in records:
+		if record["name"] in without and retry_order(record["name"], days):
+			stuck.append(record)
+	if stuck:
+		send_unsynced_orders_notification(woocommerce_server, stuck)
+
+
+def retry_order(woocommerce_order_name: str, days: int) -> bool:
+	"""
+	Enqueue the sync of an order without a Sales Order, unless its sync is queued or running already. Once it has
+	been without one for NOTIFY_AFTER, it is tried about once an hour. Returns whether a person is to be told of
+	it now: once, the first time it is found without one after NOTIFY_AFTER.
+
+	What a pass knows of the order is kept in the cache for as long as the order can be listed. If the cache is
+	lost, the order is counted from the next pass again, and a person may be told of it twice.
+	"""
+	if is_job_enqueued(get_order_sync_job_id(woocommerce_order_name)):
+		return False
+
+	now = now_datetime()
+	key = STATE_KEY.format(woocommerce_order_name)
+	state = frappe.cache.get_value(key, expires=True) or {"first_missed": now}
+	stuck = now - get_datetime(state["first_missed"]) >= NOTIFY_AFTER
+	notify = stuck and not state.get("notified")
+	if notify:
+		state["notified"] = True
+
+	tried = state.get("tried")
+	if not (stuck and tried and now - get_datetime(tried) < STUCK_RETRY_INTERVAL):
+		enqueue_sales_order_sync(woocommerce_order_name=woocommerce_order_name)
+		state["tried"] = now
+
+	frappe.cache.set_value(key, state, expires_in_sec=int(timedelta(days=days + 1).total_seconds()))
+	return notify
+
+
+def send_unsynced_orders_notification(woocommerce_server: str, records: list[dict]) -> None:
+	"""
+	A notification in the desk's bell, without an email, naming the orders whose sync keeps failing. It leads to
+	the order, whose form syncs it and shows the error, or to the shop's orders when there are several.
+	"""
+	numbers = [
+		cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
+		for record in records
+	]
+	named = ", ".join(f"#{escape_html(number)}" for number in numbers[:MAX_ORDERS_NAMED])
+	if len(numbers) > MAX_ORDERS_NAMED:
+		named += " " + _("and {0} more").format(len(numbers) - MAX_ORDERS_NAMED)
+	if len(records) == 1:
+		link = f"/app/woocommerce-order/{quote(records[0]['name'])}"
+	else:
+		link = f"/app/woocommerce-order?woocommerce_server={quote(woocommerce_server)}"
+	enqueue_create_notification(
+		get_notified_users(),
+		{
+			"type": NOTIFICATION_TYPE,
+			"document_type": "WooCommerce Server",
+			"document_name": woocommerce_server,
+			"link": link,
+			"subject": _("Orders of {0} without a Sales Order: {1}").format(
+				escape_html(woocommerce_server), named
+			),
+			"email_content": _(
+				"Their status makes a Sales Order, but their sync keeps failing. The Error Log says why. The sync"
+				" tries them again every hour, and Create Sales Order on a WooCommerce Order tries it at once."
+			),
+		},
+	)

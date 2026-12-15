@@ -1,7 +1,7 @@
 import json
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import frappe
 import frappe.utils
@@ -38,10 +38,16 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_settings.woocommerce_se
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
 	get_domain_and_id_from_woocommerce_record_name,
+	system_time_to_utc,
+	to_wc_datetime,
 )
 
 # The most orders one sync looks at, fetched 100 per request
 MAX_ORDERS_PER_SYNC = 10_000
+# How far before its cursor a sync reads the orders again, so an order that the clocks of ERPNext and the shop,
+# or a slow request, put on the edge of the last run's window isn't skipped. Reading an order again costs
+# nothing, as its Sales Order's sync hash leaves it out (get_changed_order_names).
+ORDER_SYNC_OVERLAP = timedelta(minutes=10)
 # The field the title of the payment method is stored in is this long
 PAYMENT_METHOD_LENGTH = 140
 # The order attribution WooCommerce keeps in an order's meta (WooCommerce 8.5 and later), by the tracker of
@@ -79,6 +85,13 @@ class SyncedOrder(SalesOrder):
 		items: DF.Table[SyncedOrderItem]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+def get_order_sync_job_id(woocommerce_order_name: str) -> str:
+	"""
+	The id of the job that syncs an order, one at a time
+	"""
+	return f"woocommerce_order_sync::{woocommerce_order_name}"
+
+
 def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	"""
 	Sync an order in the background. The job gets names and loads the documents itself. A job that is
@@ -91,7 +104,7 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 		run_sales_order_sync,
 		queue="long",
 		timeout=300,
-		job_id=f"woocommerce_order_sync::{woocommerce_order_name}",
+		job_id=get_order_sync_job_id(woocommerce_order_name),
 		deduplicate=True,
 		enqueue_after_commit=True,
 		woocommerce_order_name=woocommerce_order_name,
@@ -100,7 +113,9 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 
 def sync_woocommerce_orders_modified_since(date_time_from=None):
 	"""
-	Sync the WooCommerce orders modified since date_time_from (by default since the last run)
+	Sync the WooCommerce orders modified since date_time_from (by default since the last run). The cursor moves
+	once the orders are listed and their jobs enqueued, not once they are synced: an order whose sync fails is
+	tried again by retry_unsynced_orders.
 	"""
 	settings: WooCommerceSettings = frappe.get_cached_doc("WooCommerce Settings")  # type: ignore
 
@@ -677,18 +692,18 @@ def get_names_of_wc_orders(
 	out. The completed ones among them that have no Sales Order wait for a WooCommerce Order Import, as the sync
 	makes none for them, and are brought up.
 
+	`date_time_from` is of ERPNext's clock (the cursor, when a sync was paused), so it is sent in UTC, which
+	WooCommerce compares with `date_modified_gmt`: the shop's timezone may not be ERPNext's. The orders are read
+	from ORDER_SYNC_OVERLAP before it.
+
 	Raises when WooCommerce can't be reached, so an unreachable shop isn't taken for one without orders.
 	"""
 	filters = []
+	since = None
 	if date_time_from:
-		# WooCommerce takes the date without microseconds
+		since = system_time_to_utc(date_time_from)
 		filters.append(
-			[
-				"WooCommerce Order",
-				"date_modified",
-				">",
-				get_datetime(date_time_from).strftime("%Y-%m-%dT%H:%M:%S"),
-			]
+			["WooCommerce Order", "date_modified_gmt", ">", to_wc_datetime(since - ORDER_SYNC_OVERLAP)]
 		)
 	if status:
 		filters.append(["WooCommerce Order", "status", "in", status])
@@ -699,13 +714,24 @@ def get_names_of_wc_orders(
 			"filters": filters,
 			# The status and number tell the orders that wait for an import
 			"fields": ["name", "status", "number"],
+			# Tells the orders of the overlap from those modified since
+			"extra_wc_fields": ["date_modified_gmt"],
 			"page_length": MAX_ORDERS_PER_SYNC,
 			"servers": servers,
 			"strict": True,
 		}
 	)
-	bring_up_orders_to_import(records)
+	# The last run brought up those of the overlap already
+	bring_up_orders_to_import([record for record in records if modified_since(record, since)])
 	return get_changed_order_names(records)
+
+
+def modified_since(record: dict, since: datetime | None) -> bool:
+	"""
+	Whether WooCommerce modified an order after `since`, in UTC. One without its `date_modified_gmt` counts.
+	"""
+	modified = record.get("date_modified_gmt")
+	return not (since and modified) or get_datetime(modified) > since
 
 
 def bring_up_orders_to_import(records: list[dict]) -> None:
