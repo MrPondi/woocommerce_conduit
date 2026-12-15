@@ -819,7 +819,8 @@ class TestStatusMap(IntegrationTestCase):
 		self.assertEqual(server.get_order_status_row("wc-on-hold").get_actions(), SUBMIT_HOLD)
 		self.assertIsNone(server.get_order_status_row("quote-sent"))
 		self.assertEqual(server.get_push_row("Completed").woocommerce_status, "completed")
-		self.assertIsNone(server.get_push_row("To Deliver"))
+		self.assertEqual(server.get_push_row("To Deliver").woocommerce_status, "processing")
+		self.assertIsNone(server.get_push_row("To Bill"))
 		self.assertIsNone(server.get_push_row(None))
 
 	def test_default_map_is_valid(self):
