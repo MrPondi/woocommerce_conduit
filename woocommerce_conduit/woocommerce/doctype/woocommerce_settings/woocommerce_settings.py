@@ -15,6 +15,7 @@ class WooCommerceSettings(Document):
 		from frappe.types import DF
 
 		ignore_email_domains: DF.SmallText | None
+		unsynced_order_days: DF.Int
 		wc_last_sync_date_orders: DF.Datetime | None
 	# end: auto-generated types
 

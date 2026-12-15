@@ -9,6 +9,7 @@ from itertools import count
 from time import monotonic, sleep
 from typing import NoReturn, Self
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import frappe
 import frappe.utils
@@ -21,6 +22,7 @@ from frappe.model.document import Document
 from frappe.types.filter import Filters
 from frappe.utils import add_days, cint, create_batch, cstr, get_datetime, getdate
 from frappe.utils.caching import request_cache
+from frappe.utils.data import get_system_timezone
 from frappe.utils.password import get_decrypted_password
 from woocommerce import API
 
@@ -1142,7 +1144,12 @@ DATE_FILTER_PARAMS = {
 	"date_modified": ("modified_after", "modified_before"),
 	"woocommerce_date_modified": ("modified_after", "modified_before"),
 	"modified": ("modified_after", "modified_before"),
+	# The same in UTC. WooCommerce reads the dates of a request in the shop's timezone, unless `dates_are_gmt`
+	# says they are in UTC, which applies to all of them, so the two kinds can't be mixed.
+	"date_created_gmt": ("after", "before"),
+	"date_modified_gmt": ("modified_after", "modified_before"),
 }
+GMT_DATE_FIELDS = ("date_created_gmt", "date_modified_gmt")
 
 
 def normalise_filters(filters, doctype: str | None = None) -> list:
@@ -1168,6 +1175,17 @@ def to_wc_datetime(value) -> str:
 	A date as WooCommerce takes it in a filter: ISO 8601, without microseconds
 	"""
 	return get_datetime(value).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def system_time_to_utc(value) -> datetime:
+	"""
+	A date and time of ERPNext's clock, which Frappe keeps in the system timezone without saying so, in UTC
+	(and without a timezone too), as WooCommerce's `date_modified_gmt` and the like have it
+	"""
+	moment = get_datetime(value)
+	if moment.tzinfo is None:
+		moment = moment.replace(tzinfo=ZoneInfo(get_system_timezone()))
+	return moment.astimezone(UTC).replace(tzinfo=None)
 
 
 def get_record_id(name) -> str:
@@ -1214,11 +1232,14 @@ def map_frappe_filters_to_wc_params(filters, doctype: str | None = None):
 	return unrelated records. A filter on the server picks the servers instead, see get_servers_from_filters.
 	"""
 	params = {}
+	date_fields = set()
 	for f in normalise_filters(filters, doctype):
 		field, operator, value = f.fieldname, f.operator.lower(), f.value
 
 		if field == "woocommerce_server" and operator in ("=", "in"):
 			continue
+		if field in DATE_FILTER_PARAMS:
+			date_fields.add(field)
 		if field in DATE_FILTER_PARAMS and operator in (">", "<"):
 			after, before = DATE_FILTER_PARAMS[field]
 			params[after if operator == ">" else before] = to_wc_datetime(value)
@@ -1244,4 +1265,11 @@ def map_frappe_filters_to_wc_params(filters, doctype: str | None = None):
 		else:
 			frappe.throw(f"Unsupported operator '{f.operator}' for field '{field}'")
 
+	if gmt := date_fields & set(GMT_DATE_FIELDS):
+		if gmt != date_fields:
+			frappe.throw(
+				f"Dates in UTC can't be filtered together with dates in the shop's timezone: {date_fields}"
+			)
+		# A boolean as WordPress reads it, also in a signed query
+		params["dates_are_gmt"] = "true"
 	return params

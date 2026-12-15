@@ -107,6 +107,12 @@ scheduler_events = {
 	"hourly_long": [
 		"woocommerce_conduit.tasks.sync_sales_orders.sync_woocommerce_orders_modified_since",
 	],
+	"cron": {
+		# The orders that should have a Sales Order and have none, as their sync failed
+		"*/15 * * * *": [
+			"woocommerce_conduit.tasks.unsynced_orders.retry_unsynced_orders",
+		],
+	},
 }
 
 # Automatically update python controller files with type annotations for this app.

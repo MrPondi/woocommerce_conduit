@@ -57,6 +57,7 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 	wc_order_changed,
 )
 from woocommerce_conduit.tasks.test_sync import read_item_price_writes, tick_item_price_writes
+from woocommerce_conduit.woocommerce import woocommerce_api
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
@@ -153,6 +154,26 @@ class TestFilterMapping(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			map_frappe_filters_to_wc_params([["WooCommerce Order", "customer_id", "=", 1]])
 
+	def test_dates_in_utc_say_so(self):
+		filters = [["WooCommerce Order", "date_modified_gmt", ">", "2026-10-30T09:00:00"]]
+		self.assertEqual(
+			map_frappe_filters_to_wc_params(filters),
+			{"modified_after": "2026-10-30T09:00:00", "dates_are_gmt": "true"},
+		)
+
+	def test_dates_in_the_shops_timezone_send_no_gmt_flag(self):
+		filters = [["WooCommerce Order", "date_modified", ">", "2026-10-30T09:00:00"]]
+		self.assertNotIn("dates_are_gmt", map_frappe_filters_to_wc_params(filters))
+
+	def test_dates_in_utc_and_in_the_shops_timezone_do_not_mix(self):
+		# dates_are_gmt applies to every date of the request
+		filters = [
+			["WooCommerce Order", "date_modified_gmt", ">", "2026-10-30T09:00:00"],
+			["WooCommerce Order", "date_created", ">", "2026-10-01"],
+		]
+		with self.assertRaises(frappe.ValidationError):
+			map_frappe_filters_to_wc_params(filters)
+
 
 class TestStrictFetching(IntegrationTestCase):
 	def fetch(self, **args):
@@ -180,19 +201,64 @@ class TestStrictFetching(IntegrationTestCase):
 
 
 class TestGetNamesOfOrders(IntegrationTestCase):
-	def test_asks_for_the_modified_orders_with_a_status(self):
+	def list_since(self, date_time_from, timezone="Europe/Warsaw", records=None):
 		with (
+			patch.object(woocommerce_api, "get_system_timezone", return_value=timezone),
 			patch.object(
-				WooCommerceOrder, "get_list_of_records", return_value=[{"name": "a~1"}, {"name": "b~2"}]
+				WooCommerceOrder,
+				"get_list_of_records",
+				return_value=[{"name": "a~1"}, {"name": "b~2"}] if records is None else records,
 			) as get_list_of_records,
+			patch.object(order_import, "notify_orders_to_import") as notify_orders_to_import,
 		):
-			names = get_names_of_wc_orders("2026-10-30 10:00:00.123456", ["pending", "processing"])
+			names = get_names_of_wc_orders(date_time_from, ["pending", "processing"])
+		self.notify_orders_to_import = notify_orders_to_import
+		return names, get_list_of_records.call_args.args[0]
+
+	def test_asks_for_the_modified_orders_with_a_status(self):
+		names, args = self.list_since("2026-10-30 10:00:00.123456")
 
 		self.assertEqual(names, ["a~1", "b~2"])
-		args = get_list_of_records.call_args.args[0]
 		self.assertTrue(args["strict"])
-		self.assertIn(["WooCommerce Order", "date_modified", ">", "2026-10-30T10:00:00"], args["filters"])
 		self.assertIn(["WooCommerce Order", "status", "in", ["pending", "processing"]], args["filters"])
+
+	def test_the_cursor_is_sent_in_utc_with_an_overlap(self):
+		# ERPNext's clock, in Warsaw: CET in the winter, 10 minutes read again before it
+		_names, args = self.list_since("2026-10-30 10:00:00.123456")
+		date_filters = [f for f in args["filters"] if f[1].startswith("date_")]
+		self.assertEqual(
+			date_filters, [["WooCommerce Order", "date_modified_gmt", ">", "2026-10-30T08:50:00"]]
+		)
+		# Which WooCommerce is told are in UTC
+		self.assertEqual(
+			map_frappe_filters_to_wc_params(date_filters),
+			{"modified_after": "2026-10-30T08:50:00", "dates_are_gmt": "true"},
+		)
+
+	def test_the_cursor_follows_daylight_saving_time(self):
+		_names, args = self.list_since("2026-07-01 12:00:00")
+		self.assertIn(["WooCommerce Order", "date_modified_gmt", ">", "2026-07-01T09:50:00"], args["filters"])
+
+	def test_a_cursor_in_utc_is_only_moved_back_by_the_overlap(self):
+		_names, args = self.list_since("2026-07-01 12:00:00", timezone="UTC")
+		self.assertIn(["WooCommerce Order", "date_modified_gmt", ">", "2026-07-01T11:50:00"], args["filters"])
+
+	def test_the_orders_of_the_overlap_are_synced_but_not_brought_up_again(self):
+		records = [
+			# Seen by the last run already
+			{"name": "a~1", "status": "completed", "date_modified_gmt": "2026-10-30T08:55:00"},
+			{"name": "a~2", "status": "completed", "date_modified_gmt": "2026-10-30T09:05:00"},
+		]
+		names, args = self.list_since("2026-10-30 10:00:00", records=records)
+
+		self.assertEqual(names, ["a~1", "a~2"])
+		self.notify_orders_to_import.assert_called_once_with([records[1]])
+		self.assertEqual(args["extra_wc_fields"], ["date_modified_gmt"])
+
+	def test_without_a_cursor_every_order_is_listed(self):
+		names, args = self.list_since(None)
+		self.assertEqual(names, ["a~1", "b~2"])
+		self.assertFalse([f for f in args["filters"] if f[1].startswith("date_")])
 
 	def test_asks_only_the_servers_given(self):
 		with (
