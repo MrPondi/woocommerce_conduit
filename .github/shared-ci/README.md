@@ -17,7 +17,7 @@ woocommerce_conduit is the largest app.
 | `ci.yml`, `linter.yml`, `live.yml` | This app's own callers. They use `./` paths, so a pull request here tests its own changes to the shared workflows on this app. |
 
 `callers/<app>/` holds the other apps' new workflows. They call
-`MrPondi/woocommerce_conduit/.github/workflows/<file>@develop`.
+`MrPondi/woocommerce_conduit/.github/workflows/<file>@version-16`.
 
 prestige_garden keeps **Integration** (`.github/workflows/integration.yml` there), because it reads that
 repository's `docker/apps.json`, the image's apps. It installs every app on one site in that file's order and
@@ -37,12 +37,12 @@ upstream changed something an app depends on. You see it before a bench update o
 
 To bump, edit `versions.yml` in a pull request here, when production moves.
 - This app's CI tests the new versions in that pull request.
-- Once the pull request merges to `develop`, every app's next run uses them. This app's push also starts
+- Once the pull request merges to `version-16`, every app's next run uses them. This app's push also starts
   Integration, given the INTEGRATION_TOKEN secret, so all the apps are tested together right away.
 
-## Every app depends on `develop` here
+## Every app depends on `version-16` here
 
-The other apps call these workflows at `develop`, so a broken commit to them here breaks every app's CI.
+The other apps call these workflows at `version-16`, so a broken commit to them here breaks every app's CI.
 Changes to `.github/workflows/` here go through a pull request, where this app's CI tests them on this app. If
 that ever isn't enough, tag a release here (e.g. `ci-v1`) and point the callers at the tag.
 
@@ -56,7 +56,7 @@ For polish_payments, polish_shipping, ksef_bridge and posnet_connector:
 
 prestige_garden's own `ci.yml` and `linter.yml` already call these workflows.
 
-The callers work only once these workflows are on `develop` here.
+The callers work only once these workflows are on `version-16` here.
 
 ## Settings
 

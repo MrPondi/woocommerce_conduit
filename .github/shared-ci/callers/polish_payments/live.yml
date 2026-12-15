@@ -22,17 +22,17 @@ permissions:
 
 jobs:
   versions:
-    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@version-16
 
   live:
     needs: versions
-    uses: MrPondi/woocommerce_conduit/.github/workflows/app-live.yml@develop
+    uses: MrPondi/woocommerce_conduit/.github/workflows/app-live.yml@version-16
     # The secrets of the environment "live" reach a reusable workflow only this way
     secrets: inherit
     with:
       versions: ${{ needs.versions.outputs.json }}
       app: polish_payments
       apps: |
-        woocommerce_conduit https://github.com/MrPondi/woocommerce_conduit develop
+        woocommerce_conduit https://github.com/MrPondi/woocommerce_conduit version-16
       setup-site: woocommerce_conduit.tests.live.site.setup_site
       secrets: P24_SANDBOX_MERCHANT_ID P24_SANDBOX_POS_ID P24_SANDBOX_REPORT_KEY P24_SANDBOX_CRC

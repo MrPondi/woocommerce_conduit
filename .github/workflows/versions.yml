@@ -4,17 +4,17 @@ name: Versions
 # production runs. This and the app-*.yml workflows beside it are the CI every custom app shares
 # (.github/shared-ci/README.md); they live here, in a public repository, as public repositories can call only
 # public reusable workflows. Bumping a version is one edit here: this app's CI tests the bump in its pull request;
-# once it is on develop, every app's next run, and prestige_garden's Integration, use it.
+# once it is on version-16, every app's next run, and prestige_garden's Integration, use it.
 #
 # Every caller (an app's ci.yml, linter.yml, live.yml, and prestige_garden's Integration) calls this first and
 # hands its `json` output to the reusable workflow as the input `versions`:
 #
 #   jobs:
 #     versions:
-#       uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@develop
+#       uses: MrPondi/woocommerce_conduit/.github/workflows/versions.yml@version-16
 #     tests:
 #       needs: versions
-#       uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@develop
+#       uses: MrPondi/woocommerce_conduit/.github/workflows/app-tests.yml@version-16
 #       with:
 #         versions: ${{ needs.versions.outputs.json }}
 #
