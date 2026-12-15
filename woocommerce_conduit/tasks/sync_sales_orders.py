@@ -22,6 +22,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_paid_release,
 	get_status_to_push,
 	get_statuses_to_sync,
+	may_push,
 )
 from woocommerce_conduit.tasks.sync import unescape_text, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
@@ -431,6 +432,9 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		# Pushed over the gateway's on-hold only while the shop has the order on hold
 		released = status == get_paid_release(self.sales_order)
 		if released and normalise_status(self.woocommerce_order.status) != PAID_RELEASE_FROM:
+			return
+		# Processing only over a status the shop has now that waits for the payment
+		if not may_push(status, self.woocommerce_order.status):
 			return
 		# Otherwise what WooCommerce changed wins
 		if pulled and not released:

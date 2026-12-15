@@ -23,6 +23,7 @@ from woocommerce_conduit.tasks.sync import get_price_update_warning, item_price_
 from woocommerce_conduit.tasks.taxes import get_vat_rows, normalise_tax_class
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTIONS,
+	PAID_STATUS,
 	PAYMENT_OWNED_STATUSES,
 	SOLE_ACTIONS,
 	get_default_status_rows,
@@ -338,7 +339,8 @@ class WooCommerceServer(Document):
 				)
 			seen_pushes.add(row.push_from_erpnext_status)
 
-			if row.woocommerce_status in PAYMENT_OWNED_STATUSES:
+			# Processing, which the push only sets over an order waiting for its payment, is the exception
+			if row.woocommerce_status in PAYMENT_OWNED_STATUSES and row.woocommerce_status != PAID_STATUS:
 				frappe.throw(
 					_(
 						"Row {0}: {1} is set by the payment gateway of the shop, ERPNext can't push a Sales Order status as that"

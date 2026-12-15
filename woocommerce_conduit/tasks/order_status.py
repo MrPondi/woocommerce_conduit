@@ -14,6 +14,8 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 	ENDING_ACTIONS,
 	PAID_RELEASE_FROM,
 	PAID_RELEASE_TO,
+	PAID_STATUS,
+	PAYMENT_WAITING_STATUSES,
 	TRASH_STATUS,
 	normalise_status,
 )
@@ -110,8 +112,8 @@ def get_statuses_to_sync() -> list[str]:
 def get_status_to_push(sales_order) -> str | None:
 	"""
 	The WooCommerce status to set for the status the Sales Order has now. None when the server doesn't push
-	status changes, doesn't map this status, or the WooCommerce Order has that status already. A paid order on
-	hold is released (get_paid_release).
+	status changes, doesn't map this status, the WooCommerce Order has that status already, or it isn't one to
+	push it over (may_push). A paid order on hold is released (get_paid_release).
 	"""
 	if not (sales_order.woocommerce_server and sales_order.woocommerce_id):
 		return None
@@ -129,7 +131,19 @@ def get_status_to_push(sales_order) -> str | None:
 	row = server.get_push_row(sales_order.status)
 	if not row or row.woocommerce_status == normalise_status(sales_order.woocommerce_status):
 		return None
+	if not may_push(row.woocommerce_status, sales_order.woocommerce_status):
+		return None
 	return row.woocommerce_status
+
+
+def may_push(status: str, woocommerce_status: str | None) -> bool:
+	"""
+	Whether `status` may be pushed over the order's status in the shop, `woocommerce_status`. Processing
+	(PAID_STATUS), which the gateway sets on a paid order, only over an order that still waits for its payment
+	(PAYMENT_WAITING_STATUSES): an order that went further, say completed, or one that failed, isn't set back
+	to it. The map has no other status of the gateway to push.
+	"""
+	return status != PAID_STATUS or normalise_status(woocommerce_status) in PAYMENT_WAITING_STATUSES
 
 
 def get_paid_release(sales_order) -> str | None:
