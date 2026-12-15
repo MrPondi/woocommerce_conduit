@@ -13,6 +13,7 @@ from frappe.utils.data import map_trackers, now
 from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
+from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
 from woocommerce_conduit.tasks.order_status import (
@@ -100,6 +101,9 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	"""
 	# Picked up again when the sync is unpaused
 	if is_order_sync_paused(get_domain_and_id_from_woocommerce_record_name(woocommerce_order_name)[0]):
+		return
+	# A person deleted its Sales Order, which stays deleted: whatever the shop does with the order
+	if is_deleted_order(woocommerce_order_name):
 		return
 	frappe.enqueue(
 		run_sales_order_sync,
@@ -354,6 +358,16 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			# completed is for a WooCommerce Order Import.
 			if ACTION_SUBMIT not in actions:
 				return
+			# A person deleted its Sales Order, which stays deleted until they undo it
+			if is_deleted_order(self.woocommerce_order.name):
+				if frappe.request:
+					frappe.throw(
+						_(
+							"The Sales Order of this order was deleted, so the sync doesn't make it again. Make Sales"
+							" Order Again on its WooCommerce Deleted Order undoes it."
+						)
+					)
+				return
 			self.create_sales_order(actions)
 		# WooCommerce only wins when it changed since the last pull or push
 		elif wc_order_changed(
@@ -440,6 +454,10 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		# Order, which would validate it again and keep a Version of every pull
 		self.sales_order.flags.created_by_sync = True
 		self.sales_order.db_set(values, update_modified=False)
+
+		# A tax ID added, changed or taken away in the shop: the Customer stays, for a person to decide
+		if issue := self.get_tax_id_change(self.sales_order):
+			self.flag_sync_issue(issue)
 
 		if came_back and self.sales_order.status == "Closed":
 			self.run_flagged(

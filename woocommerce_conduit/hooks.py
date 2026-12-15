@@ -39,15 +39,23 @@ after_migrate = "woocommerce_conduit.install.after_migrate"
 
 doc_events = {
 	# The Customers that may be the same buyer, and what a merge keeps, also one made with Rename
+	# A tax ID given or merged in never puts orders placed without it on a company's Customer
 	"Customer": {
 		"onload": "woocommerce_conduit.tasks.customer_duplicates.add_possible_duplicates",
-		"before_rename": "woocommerce_conduit.tasks.customer_duplicates.remember_kept_customer_name",
+		"validate": "woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
+		"before_rename": [
+			"woocommerce_conduit.tasks.customer_tax_id.validate_merge",
+			"woocommerce_conduit.tasks.customer_duplicates.remember_kept_customer_name",
+		],
 		"after_rename": "woocommerce_conduit.tasks.customer_duplicates.record_merge",
 	},
 	"Sales Order": {
 		"on_submit": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 		"on_cancel": "woocommerce_conduit.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 		"on_change": "woocommerce_conduit.tasks.order_status.enqueue_status_push_from_hook",
+		# A Sales Order a person deletes stays deleted: the sync doesn't make it again
+		"after_insert": "woocommerce_conduit.tasks.deleted_orders.forget_deleted_order",
+		"on_trash": "woocommerce_conduit.tasks.deleted_orders.record_deleted_sales_order",
 	},
 	"Item": {
 		"validate": "woocommerce_conduit.tasks.sync_items.validate_primary_connection",
@@ -108,9 +116,9 @@ scheduler_events = {
 		"woocommerce_conduit.tasks.sync_sales_orders.sync_woocommerce_orders_modified_since",
 	],
 	"cron": {
-		# The orders that should have a Sales Order and have none, as their sync failed
+		# The orders that should have a Sales Order and have none, as their sync failed, on the long queue
 		"*/15 * * * *": [
-			"woocommerce_conduit.tasks.unsynced_orders.retry_unsynced_orders",
+			"woocommerce_conduit.tasks.unsynced_orders.enqueue_unsynced_order_retry",
 		],
 	},
 }

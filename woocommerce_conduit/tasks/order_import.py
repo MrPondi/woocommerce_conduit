@@ -22,6 +22,7 @@ from frappe.query_builder.functions import Count
 from frappe.utils import add_days, cstr, escape_html, flt, get_datetime, getdate, strip_html
 from rq.timeouts import JobTimeoutException
 
+from woocommerce_conduit.tasks.deleted_orders import get_deleted_order_ids, is_deleted_order
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
 from woocommerce_conduit.tasks.order_lines import get_json_lines, get_line_name
 from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
@@ -505,11 +506,12 @@ def get_date_filters(created_from, created_to) -> list[list]:
 def leave_out_imported(woocommerce_server: str, names: list[str]) -> list[str]:
 	"""
 	The orders that have no Sales Order, whatever its status: a cancelled one counts, as the sync knows what to
-	do when its order comes back
+	do when its order comes back. One whose Sales Order a person deleted counts too, as deleted stays deleted
+	(tasks/deleted_orders.py).
 	"""
 	ids = {name: cstr(get_domain_and_id_from_woocommerce_record_name(name)[1]) for name in names}
 	order_ids = list(ids.values())
-	imported = set()
+	imported = get_deleted_order_ids(woocommerce_server, order_ids)
 	for start in range(0, len(order_ids), LOOKUP_BATCH_SIZE):
 		imported.update(
 			frappe.get_all(
@@ -567,6 +569,10 @@ class OrderImport(SynchroniseSalesOrder):
 			return self.skip(_("The shop no longer has the order"))
 		if self.sales_order:
 			return self.skip(_("It has Sales Order {0} by now").format(self.sales_order.name))
+		if is_deleted_order(wc_order.name):
+			return self.skip(
+				_("Its Sales Order was deleted in ERPNext, which WooCommerce Deleted Orders undoes")
+			)
 		if normalise_status(wc_order.status) != IMPORTED_STATUS:
 			return self.skip(_("It is {0} now, not completed").format(wc_order.status))
 

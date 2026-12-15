@@ -1,0 +1,601 @@
+# Copyright (c) 2026, Karol Parzonka and Contributors
+# See license.txt
+
+from unittest.mock import MagicMock, patch
+
+import frappe
+from frappe import _dict
+from frappe.tests import IntegrationTestCase
+from frappe.utils import add_days, nowdate
+
+from woocommerce_conduit.patches.v1 import fill_order_tax_id
+from woocommerce_conduit.tasks import sync_sales_orders
+from woocommerce_conduit.tasks.customer_tax_id import (
+	get_linked_documents,
+	move_sales_order,
+	validate_merge,
+)
+from woocommerce_conduit.tasks.order_customer import clean_tax_id, normalise_tax_id
+from woocommerce_conduit.tasks.test_sync_sales_orders import SERVER, TAX_ID_ROW, make_server, make_sync, nip
+from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
+
+# A NIP with its check digit right, which the tests' companies have
+NIP = "1234567883"
+OTHER_NIP = "5260250995"
+
+
+def make_wc_order(order_id="31", **values) -> _dict:
+	"""
+	An order Ann Smith placed as a guest, as the sync loads it whole
+	"""
+	order = _dict(
+		{
+			"name": f"{SERVER}~{order_id}",
+			"woocommerce_server": SERVER,
+			"woocommerce_id": order_id,
+			"customer_id": 0,
+			"billing_first_name": "Ann",
+			"billing_last_name": "Smith",
+			"billing_company": "",
+			"billing_email": "ann@example.com",
+			"billing_phone": "555-0100",
+			"billing_address_1": "Order Street 1",
+			"billing_city": "Kraków",
+			"billing_postcode": "30-001",
+			"billing_country": "PL",
+			"meta_data": "[]",
+			**values,
+		}
+	)
+	order.current_wc_api = MagicMock()
+	return order
+
+
+def insert_customer(name, tax_id=None, customer_type="Company", **values) -> str:
+	frappe.get_doc(
+		{
+			"doctype": "Customer",
+			"name": name,
+			"customer_name": name,
+			"customer_type": customer_type,
+			"tax_id": tax_id,
+			**values,
+		}
+	).db_insert()
+	return name
+
+
+def insert_sales_order(name, customer, woocommerce_id, **values) -> str:
+	"""
+	A submitted Sales Order of a shop order, written as it is, without the lines a real one has
+	"""
+	frappe.get_doc(
+		{
+			"doctype": "Sales Order",
+			"name": name,
+			"customer": customer,
+			"docstatus": 1,
+			"status": "To Deliver and Bill",
+			"per_billed": 0,
+			"woocommerce_server": SERVER,
+			"woocommerce_id": woocommerce_id,
+			**values,
+		}
+	).db_insert()
+	return name
+
+
+class TaxIdCase(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		# Frappe rolls back once a class is done, and each test finds Customers by what the others left
+		frappe.db.savepoint("test_customer_tax_id")
+		self.addCleanup(frappe.db.rollback, save_point="test_customer_tax_id")
+		server = make_server(customer_field_map=[TAX_ID_ROW])
+		server.db_insert()
+		for row in server.customer_field_map:
+			row.db_insert()
+		frappe.clear_document_cache("WooCommerce Server", SERVER)
+		self.addCleanup(frappe.clear_document_cache, "WooCommerce Server", SERVER)
+
+
+class TestCleanTaxId(IntegrationTestCase):
+	def test_a_nip_is_kept_as_its_ten_digits_however_it_was_typed(self):
+		for typed in (
+			NIP,
+			"PL1234567883",
+			"pl 123-456-78-83",
+			"123 456 78 83",
+			"NIP: 123-456-78-83",
+			"PL-123.456.78.83",
+		):
+			with self.subTest(typed=typed):
+				self.assertEqual(clean_tax_id(typed), NIP)
+
+	def test_a_nip_with_a_wrong_check_digit_is_none(self):
+		# 1234567890 has the check digit 10, which no NIP has; a NIP never starts with 0
+		for typed in ("1234567890", "1234567884", "PL1234567880", "0123456789", "12345678831", "123456788"):
+			with self.subTest(typed=typed):
+				self.assertEqual(clean_tax_id(typed), "")
+
+	def test_the_vat_numbers_of_the_other_eu_states_keep_their_country_code(self):
+		for typed, kept in (
+			("DE 123 456 789", "DE123456789"),
+			("ATU12345678", "ATU12345678"),
+			("FR 12 345678901", "FR12345678901"),
+			("NL123456789B01", "NL123456789B01"),
+			("el123456789", "EL123456789"),
+			("CZ 12345678", "CZ12345678"),
+			("ESX1234567X", "ESX1234567X"),
+		):
+			with self.subTest(typed=typed):
+				self.assertEqual(clean_tax_id(typed), kept)
+
+	def test_what_is_not_a_tax_id_is_none(self):
+		for typed in (
+			None,
+			"",
+			" ",
+			"-",
+			"brak",
+			"nie dotyczy",
+			"123",
+			"DE12345678",
+			"US123456789",
+			"XX1234567883",
+		):
+			with self.subTest(typed=typed):
+				self.assertEqual(clean_tax_id(typed), "")
+
+	def test_a_nip_written_after_nip_is_compared_as_the_nip(self):
+		self.assertEqual(normalise_tax_id("NIP 123-456-78-83"), NIP)
+
+
+class TestTaxIdChange(TaxIdCase):
+	"""
+	A tax ID added, changed or taken away in the shop after the Sales Order was made: flagged, the Customer kept
+	"""
+
+	def change(self, made_with, meta_data="[]", field_map=(TAX_ID_ROW,)):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~31")
+		sync.woocommerce_order = make_wc_order(meta_data=meta_data)
+		server = make_server(customer_field_map=list(field_map))
+		with patch.object(frappe, "get_cached_doc", return_value=server):
+			return sync.get_tax_id_change(_dict(woocommerce_tax_id=made_with, customer="Ann Smith"))
+
+	def test_a_tax_id_added_afterwards_is_flagged(self):
+		issue = self.change("", nip("PL 123-456-78-83"))
+		self.assertIn(f"The order's tax ID is now {NIP}, but the Sales Order was made with none", issue)
+		self.assertIn("Ann Smith", issue)
+
+	def test_a_tax_id_taken_away_or_changed_is_flagged(self):
+		self.assertIn("is now none, but the Sales Order was made with " + NIP, self.change(NIP))
+		self.assertIn(f"is now {OTHER_NIP}", self.change(NIP, nip(OTHER_NIP)))
+
+	def test_the_same_tax_id_however_written_is_not(self):
+		self.assertIsNone(self.change(NIP, nip("PL 123-456-78-83")))
+		self.assertIsNone(self.change(None))
+		# The Sales Orders made before the sync took only a valid one have it as it was typed
+		self.assertIsNone(self.change("PL 123-456-78-83", nip(NIP)))
+		self.assertIn("isn't a valid NIP", self.change("brak 1", nip("brak 1")))
+
+	def test_what_is_not_a_tax_id_is_flagged_as_such(self):
+		self.assertIn("isn't a valid NIP", self.change("", nip("123")))
+		self.assertIn("is now 1234567880", self.change(NIP, nip("1234567880")))
+
+	def test_a_shop_whose_map_reads_no_tax_id_never_knew_it(self):
+		self.assertIsNone(self.change(NIP, field_map=()))
+
+	def test_a_pull_flags_it_and_keeps_the_customer(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~31")
+		sync.sales_order = MagicMock(
+			docstatus=1,
+			customer="Ann Smith",
+			woocommerce_status="processing",
+			woocommerce_tax_id="",
+			woocommerce_sync_issue=None,
+			flags=_dict(),
+		)
+		sync.woocommerce_order = make_wc_order(
+			status="processing",
+			customer_note=None,
+			payment_method="bacs",
+			payment_method_title="Transfer",
+			woocommerce_date_modified="2026-10-30T10:00:00",
+			meta_data=nip(NIP),
+		)
+		server = make_server(customer_field_map=[TAX_ID_ROW])
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=server),
+			patch.object(sync, "update_sales_order_items"),
+		):
+			sync.update_sales_order(frozenset(), active=True)
+
+		flags = [
+			call.args[0]["woocommerce_sync_issue"]
+			for call in sync.sales_order.db_set.call_args_list
+			if "woocommerce_sync_issue" in call.args[0]
+		]
+		self.assertEqual(len(flags), 1)
+		self.assertIn(f"is now {NIP}", flags[0])
+		self.assertNotIn("customer", sync.sales_order.db_set.call_args_list[0].args[0])
+
+
+class TestCustomerGuards(TaxIdCase):
+	"""
+	A person can't put a shop order on a Customer of another tax ID than its order's by the Customer
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.ann = insert_customer("_Test WC Ann", customer_type="Individual")
+		self.firm = insert_customer("_Test WC Firm", tax_id=NIP)
+
+	def set_tax_id(self, customer, tax_id):
+		doc = frappe.get_doc("Customer", customer)
+		doc.tax_id = tax_id
+		doc.flags.ignore_mandatory = True
+		doc.save()
+
+	def test_a_tax_id_is_not_given_to_a_customer_with_orders_placed_without_one(self):
+		insert_sales_order("_Test WC SO A", self.ann, "41", woocommerce_tax_id="")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "_Test WC SO A"):
+			self.set_tax_id(self.ann, NIP)
+
+	def test_nor_changed_or_taken_away_from_a_company_with_orders(self):
+		insert_sales_order("_Test WC SO F", self.firm, "42", woocommerce_tax_id=f"PL{NIP}")
+
+		for tax_id in (OTHER_NIP, ""):
+			with self.subTest(tax_id=tax_id), self.assertRaisesRegex(frappe.ValidationError, "_Test WC SO F"):
+				self.set_tax_id(self.firm, tax_id)
+		# Written otherwise, it is the same
+		self.set_tax_id(self.firm, "PL 123-456-78-83")
+
+	def test_a_customer_without_shop_orders_or_with_cancelled_ones_takes_one(self):
+		insert_sales_order("_Test WC SO C", self.ann, "43", docstatus=2, woocommerce_tax_id="")
+		# Made by hand, not of the shop
+		insert_sales_order("_Test WC SO H", self.ann, "", woocommerce_server="")
+
+		self.set_tax_id(self.ann, NIP)
+
+		self.assertEqual(frappe.db.get_value("Customer", self.ann, "tax_id"), NIP)
+
+	def test_a_customer_with_a_company_order_on_it_takes_its_tax_id(self):
+		# The company's order on a person's Customer, made before: giving it the tax ID puts it right
+		insert_sales_order("_Test WC SO P", self.ann, "44", woocommerce_tax_id=NIP)
+
+		self.set_tax_id(self.ann, NIP)
+
+	def merge(self, old, new):
+		validate_merge(frappe.get_doc("Customer", old), "before_rename", old, new, True)
+
+	def test_a_persons_customer_is_not_merged_with_a_companys(self):
+		insert_sales_order("_Test WC SO A", self.ann, "41", woocommerce_tax_id="")
+
+		for old, new in ((self.ann, self.firm), (self.firm, self.ann)):
+			with self.subTest(old=old), self.assertRaisesRegex(frappe.ValidationError, "_Test WC SO A"):
+				self.merge(old, new)
+
+	def test_nor_two_companies(self):
+		other = insert_customer("_Test WC Other", tax_id=OTHER_NIP)
+		insert_sales_order("_Test WC SO O", other, "45", woocommerce_tax_id=OTHER_NIP)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "_Test WC SO O"):
+			self.merge(other, self.firm)
+
+	def test_customers_of_the_same_tax_id_or_without_shop_orders_merge(self):
+		same = insert_customer("_Test WC Same", tax_id=f"PL{NIP}")
+		insert_sales_order("_Test WC SO S", same, "46", woocommerce_tax_id=NIP)
+		ann_too = insert_customer("_Test WC Ann Too", customer_type="Individual")
+		insert_sales_order("_Test WC SO T", ann_too, "47", woocommerce_tax_id="")
+
+		self.merge(same, self.firm)
+		self.merge(ann_too, self.ann)
+		# A company's Customer without shop orders takes the person's, being without them
+		self.merge(insert_customer("_Test WC Empty", tax_id=OTHER_NIP), self.firm)
+
+	def test_the_hooks_are_in_place(self):
+		from woocommerce_conduit import hooks
+
+		self.assertIn(
+			"woocommerce_conduit.tasks.customer_tax_id.validate_merge",
+			hooks.doc_events["Customer"]["before_rename"],
+		)
+		self.assertEqual(
+			hooks.doc_events["Customer"]["validate"],
+			"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
+		)
+
+
+def get_company() -> str | None:
+	return frappe.db.get_value("Company", {}, "name", order_by="creation asc")
+
+
+class SalesOrderCase(TaxIdCase):
+	"""
+	Real Sales Orders, of the site's company, which a move cancels and amends
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.company = get_company()
+		if not self.company:
+			self.skipTest("The site has no company")
+		self.item = "_Test WC Move Item"
+		if not frappe.db.exists("Item", self.item):
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": self.item,
+					"item_group": frappe.db.get_value("Item Group", {"is_group": 0}, "name"),
+					"stock_uom": "Nos",
+					"is_stock_item": 0,
+				}
+			).insert()
+		self.firm = insert_customer("_Test WC Firm", tax_id=NIP)
+
+	def make_sales_order(self, customer, woocommerce_id="31", hold=False) -> str:
+		sales_order = frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"customer": customer,
+				"company": self.company,
+				"transaction_date": nowdate(),
+				"delivery_date": add_days(nowdate(), 7),
+				"po_no": "1031",
+				"woocommerce_server": SERVER,
+				"woocommerce_id": woocommerce_id,
+				"woocommerce_tax_id": "",
+				"woocommerce_status": "processing",
+				"items": [{"item_code": self.item, "qty": 1, "rate": 100}],
+			}
+		)
+		sales_order.flags.created_by_sync = True
+		sales_order.insert()
+		sales_order.submit()
+		if hold:
+			sales_order.update_status("On Hold")
+		return sales_order.name
+
+	def make_sync(self, **order_values):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~31")
+		sync.woocommerce_order = make_wc_order(**order_values)
+		return sync
+
+
+class TestMoveSalesOrder(SalesOrderCase):
+	def test_a_sales_order_is_amended_onto_its_orders_customer(self):
+		for hold in (False, True):
+			with self.subTest(hold=hold):
+				name = self.make_sales_order(self.firm, hold=hold)
+				sales_order = frappe.get_doc("Sales Order", name)
+
+				amendment = frappe.get_doc("Sales Order", move_sales_order(sales_order, self.make_sync()))
+
+				self.assertEqual(
+					frappe.db.get_value("Sales Order", name, ["docstatus", "customer"]), (2, self.firm)
+				)
+				self.assertEqual((amendment.amended_from, amendment.docstatus), (name, 1))
+				customer = frappe.db.get_value(
+					"Customer", amendment.customer, ["customer_name", "customer_type", "tax_id"], as_dict=True
+				)
+				self.assertEqual(
+					(customer.customer_name, customer.customer_type, customer.tax_id),
+					("Ann Smith", "Individual", None),
+				)
+				# ERPNext filled the Customer's details in again
+				self.assertEqual((amendment.customer_name, amendment.tax_id), ("Ann Smith", None))
+				self.assertEqual(amendment.contact_email, "ann@example.com")
+				self.assertIn("Order Street 1", amendment.address_display)
+				self.assertEqual(amendment.woocommerce_tax_id, "")
+				# What the shop knows it by stays
+				self.assertEqual(
+					(amendment.woocommerce_server, amendment.woocommerce_id, amendment.po_no),
+					(SERVER, "31", "1031"),
+				)
+				self.assertEqual(amendment.status, "On Hold" if hold else "To Deliver and Bill")
+				self.assertEqual(sales_order_comments(amendment.name), 1)
+				self.assertEqual(sync_sales_orders.find_sales_order(SERVER, "31"), amendment.name)
+				# Out of the way of the next one
+				frappe.db.set_value(
+					"Sales Order", amendment.name, {"woocommerce_id": "moved", "po_no": "moved"}
+				)
+
+	def test_what_links_to_a_sales_order_keeps_it_where_it_is(self):
+		name = self.make_sales_order(self.firm)
+		frappe.get_doc(
+			{
+				"doctype": "Payment Entry Reference",
+				"name": "_Test WC PER",
+				"parent": "_Test WC PE",
+				"parenttype": "Payment Entry",
+				"parentfield": "references",
+				"reference_doctype": "Sales Order",
+				"reference_name": name,
+				"docstatus": 0,
+			}
+		).db_insert()
+
+		self.assertEqual(get_linked_documents(name), ["Payment Entry _Test WC PE"])
+
+
+def sales_order_comments(name) -> int:
+	return frappe.db.count(
+		"Comment", {"reference_doctype": "Sales Order", "reference_name": name, "comment_type": "Comment"}
+	)
+
+
+class TestFillOrderTaxId(SalesOrderCase):
+	"""
+	The patch that puts every Sales Order of a shop order on a Customer of its order's tax ID
+	"""
+
+	def run_patch(self, listed=None, whole=None, error=None):
+		"""
+		The patch, with `listed` the orders the shop lists by id, and `whole` those it gives one by one
+		"""
+		whole = whole or {}
+
+		def load_wc_order(name):
+			if name not in whole:
+				raise frappe.DoesNotExistError
+			return whole[name]
+
+		with (
+			patch.object(
+				WooCommerceOrder, "load_records", return_value=listed or {}, side_effect=error
+			) as load,
+			patch.object(sync_sales_orders, "load_wc_order", side_effect=load_wc_order),
+		):
+			fill_order_tax_id.execute()
+		return load
+
+	def get(self, name, *fields):
+		return frappe.db.get_value("Sales Order", name, list(fields))
+
+	def test_a_sales_order_placed_with_its_customers_tax_id_gets_it(self):
+		name = insert_sales_order("_Test WC SO 1", self.firm, "21")
+
+		load = self.run_patch({"21": _dict(name=f"{SERVER}~21", meta_data=nip("PL 123-456-78-83"))})
+
+		args, kwargs = next(call for call in load.call_args_list if call.args[0] == SERVER)
+		self.assertEqual(args[1], {"21"})
+		self.assertEqual((kwargs["fields"], kwargs["meta_keys"]), (["meta_data"], ["_billing_nip"]))
+		self.assertEqual(
+			self.get(name, "woocommerce_tax_id", "docstatus", "woocommerce_sync_issue"), (NIP, 1, None)
+		)
+
+	def test_one_placed_without_it_is_moved_to_the_orders_customer(self):
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", None)
+
+		self.run_patch({"31": _dict(name=f"{SERVER}~31", meta_data="[]")}, {f"{SERVER}~31": make_wc_order()})
+
+		self.assertEqual(self.get(name, "docstatus", "woocommerce_tax_id"), (2, ""))
+		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
+		self.assertNotEqual(amendment, name)
+		customer = frappe.db.get_value("Sales Order", amendment, "customer")
+		self.assertEqual(
+			frappe.db.get_value("Customer", customer, ["customer_name", "tax_id"]), ("Ann Smith", None)
+		)
+		self.assertEqual(self.get(amendment, "woocommerce_tax_id", "woocommerce_sync_issue"), ("", None))
+
+	def test_one_placed_with_another_tax_id_goes_to_that_companys_customer(self):
+		other = insert_customer("_Test WC Other", tax_id=OTHER_NIP)
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", OTHER_NIP)
+
+		self.run_patch(
+			whole={f"{SERVER}~31": make_wc_order(billing_company="Other", meta_data=nip(OTHER_NIP))}
+		)
+
+		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
+		self.assertEqual(self.get(amendment, "customer", "woocommerce_tax_id"), (other, OTHER_NIP))
+
+	def test_what_was_typed_for_a_tax_id_on_a_customer_of_it_is_no_tax_id(self):
+		brak = insert_customer("_Test WC Brak", tax_id="brak")
+		name = self.make_sales_order(brak)
+		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", "brak")
+
+		self.run_patch(whole={f"{SERVER}~31": make_wc_order(meta_data=nip("brak"))})
+
+		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
+		customer = frappe.db.get_value("Sales Order", amendment, "customer")
+		self.assertNotEqual(customer, brak)
+		self.assertIsNone(frappe.db.get_value("Customer", customer, "tax_id"))
+
+	def test_one_that_something_links_to_or_pays_is_flagged_not_moved(self):
+		paid = insert_sales_order("_Test WC SO 2", self.firm, "22", advance_paid=100)
+		linked = insert_sales_order(
+			"_Test WC SO 3",
+			self.firm,
+			"23",
+			woocommerce_sync_issue="Totals differ",
+			woocommerce_sync_issue_checked_on="2026-12-01 10:00:00",
+		)
+		frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Item",
+				"name": "_Test WC SII",
+				"parent": "_Test WC SINV",
+				"parenttype": "Sales Invoice",
+				"parentfield": "items",
+				"sales_order": linked,
+				"docstatus": 1,
+			}
+		).db_insert()
+		listed = {
+			"22": _dict(name=f"{SERVER}~22", meta_data="[]"),
+			"23": _dict(name=f"{SERVER}~23", meta_data=nip(OTHER_NIP)),
+		}
+
+		self.run_patch(listed)
+		self.run_patch(listed)
+
+		self.assertEqual(self.get(paid, "docstatus", "woocommerce_tax_id"), (1, ""))
+		self.assertEqual(
+			self.get(paid, "woocommerce_sync_issue"),
+			fill_order_tax_id.UNMOVED_ISSUE.format(
+				"none", self.firm, NIP, "it is billed, delivered or paid in part"
+			),
+		)
+		flagged = frappe.db.get_value(
+			"Sales Order",
+			linked,
+			["woocommerce_tax_id", "woocommerce_sync_issue", "woocommerce_sync_issue_checked_on"],
+			as_dict=True,
+		)
+		self.assertEqual(flagged.woocommerce_tax_id, OTHER_NIP)
+		# Flagged once, after what it had, and to be looked at again
+		self.assertEqual(
+			flagged.woocommerce_sync_issue,
+			"Totals differ; "
+			+ fill_order_tax_id.UNMOVED_ISSUE.format(
+				OTHER_NIP, self.firm, NIP, "Sales Invoice _Test WC SINV link to it"
+			),
+		)
+		self.assertIsNone(flagged.woocommerce_sync_issue_checked_on)
+
+	def test_an_order_the_shop_deleted_is_flagged(self):
+		name = insert_sales_order("_Test WC SO 4", self.firm, "24")
+
+		self.run_patch()
+
+		self.assertEqual(
+			self.get(name, "woocommerce_sync_issue"),
+			fill_order_tax_id.UNREAD_TAX_ID_ISSUE.format("the shop has deleted the order", self.firm),
+		)
+
+	def test_an_order_in_the_trash_is_read_on_its_own(self):
+		name = insert_sales_order("_Test WC SO 5", self.firm, "25")
+
+		self.run_patch(whole={f"{SERVER}~25": _dict(name=f"{SERVER}~25", meta_data=nip(NIP))})
+
+		self.assertEqual(self.get(name, "woocommerce_tax_id", "woocommerce_sync_issue"), (NIP, None))
+
+	def test_a_shop_that_can_not_be_read_fails_the_migrate(self):
+		name = insert_sales_order("_Test WC SO 6", self.firm, "26")
+
+		with self.assertRaises(ConnectionError):
+			self.run_patch(error=ConnectionError("The shop is down"))
+
+		self.assertEqual(self.get(name, "woocommerce_tax_id", "woocommerce_sync_issue"), (None, None))
+
+	def test_a_disabled_shop_or_one_whose_map_reads_no_tax_id_is_flagged(self):
+		name = insert_sales_order("_Test WC SO 7", self.firm, "27")
+		frappe.db.set_value("WooCommerce Server", SERVER, "enabled", 0)
+
+		self.run_patch()
+
+		self.assertIn("is disabled", self.get(name, "woocommerce_sync_issue"))
+
+		frappe.db.set_value("WooCommerce Server", SERVER, "enabled", 1)
+		frappe.db.delete("WooCommerce Server Customer Field", {"parent": SERVER})
+		frappe.clear_document_cache("WooCommerce Server", SERVER)
+		frappe.db.set_value("Sales Order", name, "woocommerce_sync_issue", None)
+
+		load = self.run_patch()
+
+		self.assertIn("reads no tax ID", self.get(name, "woocommerce_sync_issue"))
+		self.assertFalse([call for call in load.call_args_list if call.args[0] == SERVER])

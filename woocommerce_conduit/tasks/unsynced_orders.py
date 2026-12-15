@@ -43,11 +43,35 @@ STATE_KEY = "woocommerce_unsynced_order::{}"
 MAX_ORDERS_NAMED = 20
 
 
+# The job of a pass, one at a time
+RETRY_JOB_ID = "woocommerce_unsynced_order_retry"
+# How long a pass may run: it reads up to MAX_ORDERS_PER_SYNC orders of each shop, 100 a request
+RETRY_JOB_TIMEOUT = 1500
+
+
+def enqueue_unsynced_order_retry() -> None:
+	"""
+	Scheduler, every 15 minutes: a pass of retry_unsynced_orders on the long queue, as it may read thousands of
+	orders, longer than a scheduled job of the default queue may run. A pass still queued or running is left
+	to finish.
+	"""
+	if cint(frappe.db.get_single_value("WooCommerce Settings", "unsynced_order_days")) <= 0:
+		return
+	frappe.enqueue(
+		retry_unsynced_orders,
+		queue="long",
+		timeout=RETRY_JOB_TIMEOUT,
+		job_id=RETRY_JOB_ID,
+		deduplicate=True,
+	)
+
+
 def retry_unsynced_orders() -> None:
 	"""
-	Scheduler, every 15 minutes: sync again the orders of each enabled shop that should have a Sales Order and
-	have none. A paused shop is left out, as its orders wait for the pause to end (sync_paused_orders). A shop
-	that can't be read is logged and the others go on.
+	Background job, every 15 minutes: sync again the orders of each enabled shop that should have a Sales Order
+	and have none. A paused shop is left out, as its orders wait for the pause to end (sync_paused_orders), and
+	so are the orders whose Sales Order a person deleted (leave_out_imported). A shop that can't be read is
+	logged and the others go on.
 	"""
 	days = cint(frappe.db.get_single_value("WooCommerce Settings", "unsynced_order_days"))
 	if days <= 0:
@@ -102,7 +126,8 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	# Imported here, as the import imports the order sync, and the order sync this module
 	from woocommerce_conduit.tasks.order_import import leave_out_imported
 
-	# A cancelled Sales Order counts: the sync knows what to do with its order (find_sales_order)
+	# A cancelled Sales Order counts: the sync knows what to do with its order (find_sales_order). So does one a
+	# person deleted, which stays deleted.
 	without = set(leave_out_imported(woocommerce_server, [record["name"] for record in records]))
 	stuck = []
 	for record in records:

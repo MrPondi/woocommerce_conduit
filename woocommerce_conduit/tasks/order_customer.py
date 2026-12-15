@@ -8,7 +8,11 @@ none is a Customer made for it.
 A Customer with a tax ID is a company's, and only an order that carries that tax ID goes to it: the account
 and the email never find it. So an order without a tax ID never goes to a company, which would put the
 company's tax ID on the invoice of a private purchase, and a person who also buys for their firm has two
-Customers. A company's Customer is known in the shop by its tax ID (TAX_ID_PREFIX), never by the account.
+Customers. An order with a tax ID goes to the Customer with it, else to a new one, never to the Customer of its
+account or email, which an order never gives a tax ID: that Customer's earlier orders were placed without one.
+A company's Customer is known in the shop by its tax ID (TAX_ID_PREFIX), never by the account. A tax ID is one
+when it is a Polish NIP (its check digit right) or another EU state's VAT number (clean_tax_id): anything else
+the buyer typed in its field is no tax ID, and flagged.
 
 A Customer's rows (Customer WooCommerce Server) are the shops it buys in, each with how the shop knows it: an
 account's username, which finds it for the account's orders, or how the shop's first order found it. A Customer
@@ -34,7 +38,7 @@ from frappe.contacts.doctype.contact.contact import Contact
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, validate_phone_number
 
-from woocommerce_conduit.tasks.field_map import get_mapped_values
+from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import (
 	WooCommerceOrder,
 	get_address_data,
@@ -67,6 +71,42 @@ ADDRESS_KEY_FIELDS = ("address_line1", "address_line2", "city", "state", "pincod
 REFUSED_PHONE_CHARACTERS = re.compile(r"[^0-9 +_\-,.*#()]")
 # What a cleaned phone number doesn't start or end with
 PHONE_NUMBER_ENDS = " .,-_"
+# What a tax ID is written with besides its letters and digits, left out
+TAX_ID_SEPARATORS = re.compile(r"[\s\-./:,]")
+# The weights of a NIP's first nine digits, whose sum modulo 11 is its tenth
+NIP_WEIGHTS = (6, 5, 7, 2, 3, 4, 5, 6, 7)
+# The VAT numbers of the other EU states, by the code they are written with, as VIES takes them: the pattern of
+# what follows the code. Greece's is EL, though GR is typed too, and XI is Northern Ireland's.
+EU_VAT_NUMBERS = {
+	"AT": r"U\d{8}",
+	"BE": r"[01]\d{9}",
+	"BG": r"\d{9,10}",
+	"CY": r"\d{8}[A-Z]",
+	"CZ": r"\d{8,10}",
+	"DE": r"\d{9}",
+	"DK": r"\d{8}",
+	"EE": r"\d{9}",
+	"EL": r"\d{9}",
+	"GR": r"\d{9}",
+	"ES": r"[A-Z0-9]\d{7}[A-Z0-9]",
+	"FI": r"\d{8}",
+	"FR": r"[A-HJ-NP-Z0-9]{2}\d{9}",
+	"HR": r"\d{11}",
+	"HU": r"\d{8}",
+	"IE": r"\d{7}[A-W][A-I]?|\d[A-Z+*]\d{5}[A-W]",
+	"IT": r"\d{11}",
+	"LT": r"\d{9}|\d{12}",
+	"LU": r"\d{8}",
+	"LV": r"\d{11}",
+	"MT": r"\d{8}",
+	"NL": r"\d{9}B\d{2}",
+	"PT": r"\d{9}",
+	"RO": r"\d{2,10}",
+	"SE": r"\d{12}",
+	"SI": r"\d{8}",
+	"SK": r"\d{10}",
+	"XI": r"\d{9}|\d{12}|GD\d{3}|HA\d{3}",
+}
 
 
 class WooCustomer(Customer):
@@ -86,11 +126,56 @@ def same_name(name, other_name) -> bool:
 
 def normalise_tax_id(tax_id) -> str:
 	"""
-	A tax ID as it is compared: its letters and digits in capitals, without a country prefix. So
-	`PL 679-100-38-01` and `6791003801` are the same.
+	A tax ID as it is compared: its letters and digits in capitals, without a `NIP` before it or a country
+	prefix. So `PL 679-100-38-01`, `NIP: 679-100-38-01` and `6791003801` are the same.
 	"""
-	key = re.sub(r"[^0-9A-Z]", "", cstr(tax_id).upper())
+	key = re.sub(r"[^0-9A-Z]", "", cstr(tax_id).upper()).removeprefix("NIP")
 	return re.sub(r"^[A-Z]{2}(?=\d)", "", key)
+
+
+def is_valid_nip(digits: str) -> bool:
+	"""
+	Whether ten digits are a Polish NIP: the first isn't 0 (a tax office's code), and the last is the check
+	digit of the others
+	"""
+	if not re.fullmatch(r"[1-9]\d{9}", digits):
+		return False
+	check = sum(int(digit) * weight for digit, weight in zip(digits, NIP_WEIGHTS, strict=False)) % 11
+	return check == int(digits[9])
+
+
+def clean_tax_id(tax_id) -> str:
+	"""
+	A tax ID an order gave, as it is kept: a Polish NIP as its ten digits, as KSeF writes it, however it was
+	typed (`PL 679-100-38-01`, `NIP: 6791003801`), and another EU state's VAT number with its country code,
+	without spaces or dashes (`DE123456789`). Empty when it is neither: a NIP with a wrong check digit, a
+	`brak` ("none"), a `-`, or a number without its country code that isn't a NIP.
+	"""
+	text = TAX_ID_SEPARATORS.sub("", cstr(tax_id).upper()).removeprefix("NIP")
+	if is_valid_nip(text):
+		return text
+	if text.startswith("PL"):
+		return text[2:] if is_valid_nip(text[2:]) else ""
+	pattern = EU_VAT_NUMBERS.get(text[:2])
+	return text if pattern and re.fullmatch(pattern, text[2:]) else ""
+
+
+def is_refused_tax_id(tax_id) -> bool:
+	"""
+	Whether the buyer typed something in the tax ID's field that isn't a tax ID (clean_tax_id) but may have been
+	meant for one: it has a digit. A `brak` ("none") or a `-` says there is none.
+	"""
+	return bool(re.search(r"\d", cstr(tax_id))) and not clean_tax_id(tax_id)
+
+
+def get_tax_id_issue(tax_id) -> str:
+	"""
+	What a Sales Order is flagged with when the buyer typed something in the tax ID's field that isn't one
+	"""
+	return _(
+		"The buyer gave {0} as the tax ID, which isn't a valid NIP or EU VAT number, so the order was taken as a"
+		" private purchase: check it before invoicing"
+	).format(cstr(tax_id).strip())
 
 
 def normalise_phone(phone) -> str:
@@ -331,24 +416,6 @@ def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | 
 	return get_shop_first(list(dict.fromkeys(names)), woocommerce_server)
 
 
-def takes_tax_id(customer_name: str, buyer) -> bool:
-	"""
-	Whether the Customer of an order's account or email is the company of the order's tax ID: a company without
-	a tax ID yet, with the company's name, made for an order of the company that didn't give it, say. A person's
-	Customer never is, though a sole trader's firm may bear their name: their private orders went to it, and
-	would become the firm's.
-	"""
-	customer = frappe.db.get_value(
-		"Customer", customer_name, ["customer_name", "customer_type", "tax_id"], as_dict=True
-	)
-	return (
-		bool(customer)
-		and customer.customer_type == "Company"
-		and not customer.tax_id
-		and same_name(customer.customer_name, buyer.name)
-	)
-
-
 def has_address(data: dict) -> bool:
 	"""
 	Whether an address of the order says where, rather than being left empty
@@ -517,12 +584,14 @@ class SalesOrderCustomerMixin:
 		- else a new one
 		The tax ID and the email find any Customer, of another shop or made by hand, those of the order's shop
 		first. The account and the email never find a Customer with a tax ID, which is a company's, so an order
-		without one never goes to a company. An order with a tax ID goes to the Customer of its account or email
-		only when that is the company without its tax ID yet (takes_tax_id), else to a new Customer, known in the
-		shop by its tax ID, so the account's later orders without one still go to the person's Customer.
-		A Customer that is found keeps its name and details and only gets what it lacks, the row of the shop or
-		the account among them. Its Sales Order is flagged when it bears another name than the order, as the
-		order may be someone else's, and it then gets nothing.
+		without one never goes to a company. An order with a tax ID is never put on the Customer of its account or
+		email, which would take the tax ID along with the orders placed without it before: without the Customer of
+		its tax ID it gets a new one, known in the shop by its tax ID, so the account's later orders without one
+		still go to the person's Customer. What the buyer typed in the tax ID's field that isn't a tax ID
+		(clean_tax_id) makes the order a private purchase, flagged.
+		A Customer that is found keeps its name and details, its tax ID always, and only gets what it lacks, the
+		row of the shop or the account among them. Its Sales Order is flagged when it bears another name than the
+		order, as the order may be someone else's, and it then gets nothing.
 		"""
 		self.customer_issues = []
 		self.phone_issues = []
@@ -534,9 +603,11 @@ class SalesOrderCustomerMixin:
 		order = self.woocommerce_order
 		billing = get_address_data(order, "billing")
 		shipping = get_address_data(order, "shipping")
-		values = self.get_customer_field_values()
+		values, typed_tax_id = self.get_customer_values()
 		buyer = get_buyer(billing, values.get("tax_id"), self.get_phone_region(billing.get("country")))
 		self.order_tax_id = buyer.tax_id
+		if is_refused_tax_id(typed_tax_id):
+			self.customer_issues.append(get_tax_id_issue(typed_tax_id))
 
 		identifier, avatar_url = None, None
 		if cint(order.customer_id) > 0:
@@ -554,25 +625,22 @@ class SalesOrderCustomerMixin:
 				avatar_url = (account or {}).get("avatar_url")
 
 		server = order.woocommerce_server
-		name = find_customer_by_tax_id(server, buyer.tax_id)
-		found_by_tax_id = bool(name)
 		# An account no row names, whose Customer is found by email and then gets the account's row
 		account_by_email = False
-		if not name:
-			if identifier:
-				name = find_customer_by_account(server, identifier)
+		if buyer.tax_id:
+			# An order with a tax ID is a company's, and goes to the Customer with it or to a new one. Never to
+			# the Customer of its account or email, though it may bear the company's name (a sole trader's, or a
+			# company's that ordered without its tax ID before): its orders without a tax ID would be the
+			# company's. The company's Customer is known in the shop by its tax ID, never by the account, whose
+			# identifier and picture are the person's: the account's orders without one go to the person's.
+			name = find_customer_by_tax_id(server, buyer.tax_id)
+			identifier, avatar_url = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id), None
+		else:
+			name = find_customer_by_account(server, identifier) if identifier else None
 			if not name:
 				name = find_customer_by_email(server, buyer.email)
 				account_by_email = bool(name and identifier)
-			# An order with a tax ID is a company's. The Customer of its account or email is that company only
-			# while it has no tax ID and the company's name: a person who also buys for their firm gets two.
-			if name and buyer.tax_id and not takes_tax_id(name, buyer):
-				name = None
-		if buyer.tax_id:
-			# The company's Customer is known in the shop by its tax ID, never by the account, whose identifier
-			# and picture are the person's: the account's orders without a tax ID go to the person's Customer
-			identifier, avatar_url = TAX_ID_PREFIX + normalise_tax_id(buyer.tax_id), None
-			account_by_email = False
+		found_by_tax_id = bool(name and buyer.tax_id)
 
 		updates, rows = {}, []
 		if name:
@@ -586,10 +654,12 @@ class SalesOrderCustomerMixin:
 				)
 			# What the Customer lacks, from an order that is surely its own
 			else:
+				# Never a tax ID: the Customer found by its tax ID has it, and one found otherwise is a person's,
+				# whose orders were placed without one
 				updates = {
 					fieldname: value
 					for fieldname, value in values.items()
-					if value not in (None, "") and not self.customer.get(fieldname)
+					if fieldname != "tax_id" and value not in (None, "") and not self.customer.get(fieldname)
 				}
 				rows = self.get_missing_rows(buyer, identifier if account_by_email else None)
 		else:
@@ -630,6 +700,46 @@ class SalesOrderCustomerMixin:
 		else:
 			identifier = f"{GUEST_PREFIX}{order.woocommerce_id}"
 		return [{"woocommerce_server": server, "woocommerce_identifier": identifier}]
+
+	def get_customer_values(self) -> tuple[dict, str]:
+		"""
+		What the Customer Field Map takes from the order (get_customer_field_values), with its tax ID as it is
+		kept (clean_tax_id), or without one when the buyer typed something else in its field, and the tax ID as
+		the buyer typed it
+		"""
+		values = self.get_customer_field_values()
+		typed = cstr(values.pop("tax_id", None)).strip()
+		if tax_id := clean_tax_id(typed):
+			values["tax_id"] = tax_id
+		return values, typed
+
+	def get_tax_id_change(self, sales_order) -> str | None:
+		"""
+		What to flag on the Sales Order of an order seen before, when the tax ID the order gives now isn't the one
+		its Sales Order was made with (woocommerce_tax_id): the buyer asked for a company's invoice after placing
+		it, say, and the shop's staff added its tax ID, or took it away. The Sales Order keeps its Customer, as
+		whose order it is for a person to say, so it is flagged for them. None when it is the same, or when the
+		server's Customer Field Map reads no tax ID, as then the sync never knew it. A tax ID the buyer typed
+		that isn't one (clean_tax_id) is flagged as when the Sales Order was made.
+		"""
+		order = self.woocommerce_order
+		wc_server = frappe.get_cached_doc("WooCommerce Server", order.woocommerce_server)
+		if not any(
+			get_target_fieldname(row) == "tax_id" for row in wc_server.get("customer_field_map") or []
+		):
+			return None
+		values, typed = self.get_customer_values()
+		tax_id = cstr(values.get("tax_id"))
+		made_with = cstr(sales_order.get("woocommerce_tax_id")).strip()
+		# Kept as it was typed before the sync took only a valid one
+		if normalise_tax_id(tax_id) != normalise_tax_id(clean_tax_id(made_with)):
+			return _(
+				"The order's tax ID is now {0}, but the Sales Order was made with {1} for Customer {2}: check who"
+				" to invoice, and make the Sales Order again for the right Customer if need be"
+			).format(tax_id or typed or _("none"), made_with or _("none"), sales_order.customer)
+		if is_refused_tax_id(typed):
+			return get_tax_id_issue(typed)
+		return None
 
 	def get_customer_field_values(self) -> dict:
 		"""
