@@ -231,6 +231,20 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"module": MODULE,
 			},
 			{
+				# The tax ID the order was placed with (the Customer Field Map's tax_id row), empty when it has
+				# none, for the apps that invoice it: an order without one is a private purchase, whatever the
+				# Customer. The sync never puts such an order on a Customer with a tax ID (order_customer.py).
+				"fieldname": "woocommerce_tax_id",
+				"label": _("WooCommerce Tax ID"),
+				"fieldtype": "Data",
+				"description": _("The tax ID the order was placed with, empty when it has none"),
+				"read_only": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"insert_after": "woocommerce_payment_method_id",
+				"module": MODULE,
+			},
+			{
 				"fieldname": "woocommerce_last_sync_hash",
 				"label": _("WooCommerce Last Sync Hash"),
 				"fieldtype": "Datetime",

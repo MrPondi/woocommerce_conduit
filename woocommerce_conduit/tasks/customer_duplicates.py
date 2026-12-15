@@ -234,6 +234,8 @@ def get_duplicate_review(customer: str, other_customer: str) -> dict:
 		"keep": keep.name,
 		# Two companies, as like as not
 		"tax_ids_differ": all(tax_ids) and tax_ids[0] != tax_ids[1],
+		# A company and a person who orders for it, as like as not: the order sync keeps them apart
+		"one_tax_id": bool(tax_ids[0]) != bool(tax_ids[1]),
 	}
 
 
@@ -287,7 +289,8 @@ def record_merge(doc, method, old, new, merge=False):
 	merged Customer, its decisions among them, point at `doc` already, but the rows of the shops it buys in
 	don't: Frappe deletes a merged document's child rows with it.
 	- `doc` keeps its name, and gets what it lacks of the merged Customer: its tax ID, and the rows of its shops,
-	  so the orders of its accounts find `doc` (find_customer_by_account).
+	  so the orders of its accounts find `doc` (find_customer_by_account), unless it has a tax ID: a company's
+	  Customer is found by its tax ID only, and the account's orders without one make the person's.
 	- The merge is kept as a decision.
 	- Decisions that now pair `doc` with itself are dropped.
 	"""

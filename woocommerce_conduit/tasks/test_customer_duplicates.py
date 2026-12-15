@@ -193,6 +193,7 @@ class TestCustomerDuplicates(IntegrationTestCase):
 		self.assertEqual(review["keep"], bob)
 		self.assertEqual(review["reasons"], ["email"])
 		self.assertTrue(review["tax_ids_differ"])
+		self.assertFalse(review["one_tax_id"])
 		ann_summary, bob_summary = review["customers"]
 		self.assertEqual(
 			(ann_summary.emails, bob_summary.orders, bob_summary.ordered),
@@ -203,6 +204,16 @@ class TestCustomerDuplicates(IntegrationTestCase):
 			(ann_summary.shops, bob_summary.shops),
 			([], [f"{SERVER} · bob", "two.example.com · Guest-7"]),
 		)
+
+	def test_the_review_warns_of_a_company_and_a_person(self):
+		# A sole trader's firm and their own Customer, which the order sync keeps apart
+		firm = self.make_customer("Ann Firm", "shared@duplicates.example", tax_id="PL0001112233")
+		ann = self.make_customer("Ann", "shared@duplicates.example")
+
+		review = get_duplicate_review(ann, firm)
+
+		self.assertTrue(review["one_tax_id"])
+		self.assertFalse(review["tax_ids_differ"])
 
 	def test_a_merge_keeps_what_was_decided_and_what_the_merged_customer_was(self):
 		# A shop's Customer, and one made by hand for an offline sale, whose ID isn't its name
@@ -224,9 +235,10 @@ class TestCustomerDuplicates(IntegrationTestCase):
 		# ERPNext would have named it "_Test WC Ann"
 		self.assertEqual(kept.customer_name, "Ann Smith")
 		self.assertEqual(kept.tax_id, "PL0001112233")
-		# The account's orders find the kept Customer by the row it took
+		# It takes the row, but with the tax ID it is the company's, which the account no longer finds: the
+		# account's orders without a tax ID go to a Customer of the person (order_customer.py)
 		self.assertEqual(self.get_shops(hand), [(SERVER, "ann")])
-		self.assertEqual(find_customer_by_account(SERVER, "ann"), hand)
+		self.assertIsNone(find_customer_by_account(SERVER, "ann"))
 		self.assertEqual(
 			frappe.get_all(
 				DECISION,
