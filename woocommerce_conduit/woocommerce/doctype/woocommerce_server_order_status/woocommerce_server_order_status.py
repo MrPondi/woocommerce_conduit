@@ -37,10 +37,9 @@ INACTIVE_ACTIONS = frozenset({ACTION_CANCEL, ACTION_CLOSE, ACTION_SKIP})
 
 # The payment gateway decides on these, so ERPNext must not push them over the gateway's
 PAYMENT_OWNED_STATUSES = ("checkout-draft", "pending", "failed", "on-hold", "processing")
-# The one of them ERPNext may push, as a gateway sets a paid order: processing, and only over an order that
-# waits for its payment (PAYMENT_WAITING_STATUSES), never back from one that went further, say completed
+# The one of them ERPNext may push, as a gateway sets a paid order: processing, over whatever status the shop
+# has, as an order that failed or is in a status of the shop's own is paid all the same
 PAID_STATUS = "processing"
-PAYMENT_WAITING_STATUSES = ("pending", "on-hold")
 # It is pushed by the map, from the Sales Order status of its row (To Deliver by default: billed, as an invoice
 # is only made once the order is paid), and for an order on hold, which waits for a bank transfer that the
 # shop never sees, as soon as its Sales Order is paid in full in ERPNext (get_paid_release), before it is billed
@@ -56,7 +55,6 @@ DEFAULT_STATUSES = (
 	("pending", "Pending payment", (ACTION_SUBMIT,), ""),
 	("failed", "Failed", (ACTION_CANCEL,), ""),
 	("on-hold", "On hold", (ACTION_SUBMIT, ACTION_HOLD), ""),
-	# Pushed only over pending and on-hold (PAYMENT_WAITING_STATUSES)
 	("processing", "Processing", (ACTION_SUBMIT,), "To Deliver"),
 	# An order ERPNext first meets completed is for a WooCommerce Order Import, which books its payment
 	("completed", "Completed", (), "Completed"),

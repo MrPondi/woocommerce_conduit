@@ -47,7 +47,6 @@ from woocommerce_conduit.tasks.order_status import (
 	get_statuses_to_sync,
 	is_paid_in_full,
 	mark_sync_issue_checked,
-	may_push,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	SynchroniseSalesOrder,
@@ -1119,33 +1118,12 @@ class TestPushingStatus(IntegrationTestCase):
 			# In the trash, or deleted: a status would take it out of the trash
 			self.assertIsNone(get_status_to_push(self.make_sales_order(woocommerce_status="trash")))
 
-	def test_a_billed_order_waiting_for_its_payment_is_set_to_processing(self):
+	def test_a_billed_order_is_set_to_processing_over_any_status(self):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
-			for wc_status in ("pending", "on-hold", "wc-pending"):
+			# A failed order that was paid after all, and the shop's own statuses, are overwritten too
+			for wc_status in ("pending", "on-hold", "failed", "przedsprzedaz"):
 				sales_order = self.make_sales_order(status="To Deliver", woocommerce_status=wc_status)
 				self.assertEqual(get_status_to_push(sales_order), "processing", wc_status)
-
-	def test_processing_is_not_pushed_back_over_an_order_that_went_further(self):
-		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
-			for wc_status in (
-				"completed",
-				"failed",
-				"refunded",
-				"cancelled",
-				"ready-pickup",
-				"checkout-draft",
-			):
-				sales_order = self.make_sales_order(status="To Deliver", woocommerce_status=wc_status)
-				self.assertIsNone(get_status_to_push(sales_order), wc_status)
-
-	def test_may_push(self):
-		self.assertTrue(may_push("processing", "pending"))
-		self.assertTrue(may_push("processing", "wc-on-hold"))
-		self.assertFalse(may_push("processing", "completed"))
-		self.assertFalse(may_push("processing", None))
-		# Every other status the map pushes goes over any
-		self.assertTrue(may_push("completed", "pending"))
-		self.assertTrue(may_push("cancelled", "processing"))
 
 	def test_pushing_can_be_switched_off(self):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server(push=False)):
@@ -1409,14 +1387,6 @@ class TestPushingStatus(IntegrationTestCase):
 		sync.woocommerce_order.save.assert_called_once()
 		pull.assert_not_called()
 		self.assertEqual(sync.sales_order.db_set.call_args.args[0]["woocommerce_status"], "processing")
-
-	def test_processing_is_not_pushed_over_a_status_the_shop_has_now(self):
-		# Completed in wp-admin without a change dated after the last pull: the push reads the shop's status
-		sync, pull = self.push(wc_status="completed", status="To Deliver", woocommerce_status="pending")
-
-		sync.woocommerce_order.save.assert_not_called()
-		sync.sales_order.db_set.assert_not_called()
-		pull.assert_not_called()
 
 	def test_after_a_pull_nothing_else_is_pushed(self):
 		# WooCommerce wins: the Sales Order's own status isn't pushed over what the shop changed
