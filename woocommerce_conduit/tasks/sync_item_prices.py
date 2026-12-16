@@ -67,6 +67,17 @@ def item_wide_price_conditions(ip) -> list:
 	]
 
 
+def get_templates(connections: list) -> dict[str, str]:
+	"""
+	The templates of the variants among these Items, by the variant's code
+	"""
+	return {
+		connection.item_code: connection.variant_of
+		for connection in connections
+		if connection.get("variant_of")
+	}
+
+
 def price_sync_is_enabled() -> bool:
 	"""
 	Whether any WooCommerce Server has its price sync switched on
@@ -147,14 +158,17 @@ def sync_item_price_to_woocommerce(item_code: str):
 
 def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | None = None) -> PushResult:
 	"""
-	Push the prices of one Item (the Item Price hook, the Item form) or of a list of them (a job of the
-	daily push), their products read and written in batches. A product that fails is logged, and the
-	others go on.
+	Push the prices of one Item (the Item Price hook, the Item form), with its variants when it is a template,
+	whose price they take when they have none, or of a list of them (a job of the daily push), their products
+	read and written in batches. A product that fails is logged, and the others go on.
 	"""
 	# A job queued before the switch went off. The Item form checked it already.
 	if skip_while_off("the price push"):
 		return PushResult()
-	sync = SynchroniseItemPrice(item_codes=[item_code] if item_code else item_codes)
+	if item_code:
+		# A template's price is that of its variants without one of their own
+		item_codes = [item_code, *frappe.get_all("Item", filters={"variant_of": item_code}, pluck="name")]
+	sync = SynchroniseItemPrice(item_codes=item_codes)
 	sync.run()
 	return sync.result
 
@@ -242,9 +256,11 @@ class SynchroniseItemPrice:
 	def get_erpnext_item_prices(self) -> None:
 		"""
 		The Items linked to products of the server, each with its price in the server's Price List: the Item
-		Price that ERPNext would charge today (valid today, for anyone, the newest). In the stock UOM, or in
-		the Item's Sales UOM when the server syncs in it, as a Sales Order line in that UOM would be priced.
-		A price of 0 or less counts as none, and its Item is one without a price.
+		Price that ERPNext would charge today (valid today, for anyone, the newest), which is its template's
+		for a variant without one of its own. In the stock UOM, or in the Item's Sales UOM when the server
+		syncs in it, as a Sales Order line in that UOM would be priced: a price of another unit goes times the
+		conversion factor, unless the Price List is "Price Not UOM Dependent". A price of 0 or less counts as
+		none, and its Item is one without a price.
 		"""
 		self.item_price_list = []
 		self.sales_units = {}
@@ -258,22 +274,37 @@ class SynchroniseItemPrice:
 		if server.get("sync_in_sales_uom"):
 			self.sales_units = get_sales_units(item_codes)
 
+		templates = get_templates(connections)
 		pctx = {"price_list": server.price_list, "transaction_date": today()}
-		prices = get_item_prices_for_stock_uom(
-			pctx, [item_code for item_code in item_codes if item_code not in self.sales_units]
-		)
+		in_stock_uom = [item_code for item_code in item_codes if item_code not in self.sales_units]
+		prices = get_item_prices_for_stock_uom(pctx, in_stock_uom)
 		rates = {item_code: price.price_list_rate for item_code, price in prices.items()}
-		for item_code, unit in self.sales_units.items():
-			rate = get_price_list_rate_for(
-				{
-					**pctx,
-					"uom": unit.uom,
-					"stock_uom": unit.stock_uom,
-					"conversion_factor": unit.factor,
-					"qty": 1,
-				},
-				item_code,
+		# A variant without a price of its own is charged its template's, as ERPNext prices a line
+		# (get_price_list_rate)
+		if without := [
+			item_code for item_code in in_stock_uom if item_code not in rates and item_code in templates
+		]:
+			template_prices = get_item_prices_for_stock_uom(
+				pctx, list(dict.fromkeys(templates[item_code] for item_code in without))
 			)
+			for item_code in without:
+				if price := template_prices.get(templates[item_code]):
+					rates[item_code] = price.price_list_rate
+
+		uom_dependant = frappe.get_cached_value("Price List", server.price_list, "price_not_uom_dependent")
+		for item_code, unit in self.sales_units.items():
+			ctx = {
+				**pctx,
+				"uom": unit.uom,
+				"stock_uom": unit.stock_uom,
+				"conversion_factor": unit.factor,
+				"qty": 1,
+				# ERPNext's name for a Price List's "Price Not UOM Dependent" (get_price_list_rate)
+				"price_list_uom_dependant": uom_dependant,
+			}
+			rate = get_price_list_rate_for(ctx, item_code)
+			if rate is None and (template := templates.get(item_code)):
+				rate = get_price_list_rate_for(ctx, template)
 			if rate is not None:
 				rates[item_code] = rate
 		# A price of 0 or less is none: WooCommerce would take the product off sale
@@ -317,7 +348,11 @@ class SynchroniseItemPrice:
 			.inner_join(item)
 			.on(item.name == iwc.parent)
 			.select(
-				iwc.parent.as_("item_code"), iwc.woocommerce_server, iwc.woocommerce_id, item.has_variants
+				iwc.parent.as_("item_code"),
+				iwc.woocommerce_server,
+				iwc.woocommerce_id,
+				item.has_variants,
+				item.variant_of,
 			)
 			.where(Criterion.all(conditions))
 			.run(as_dict=True)
@@ -326,7 +361,7 @@ class SynchroniseItemPrice:
 	def get_erpnext_sale_prices(self) -> None:
 		"""
 		Build a lookup map of woocommerce_id -> the sale (Item Price) of the server's Sales Price List to show,
-		see pick_sale
+		see pick_sale. A variant without a sale of its own takes its template's, as it does its regular price.
 		"""
 		self.sale_price_map = {}
 		server = self.wc_server
@@ -339,8 +374,16 @@ class SynchroniseItemPrice:
 		):
 			return
 
+		# The Items the regular prices go to, so both price queries agree on which (get_connections). A
+		# disabled Item that got a regular price but no sale would have its sale cleared as though the sale
+		# had been withdrawn.
+		connections = self.get_connections()
+		templates = get_templates(connections)
+		item_codes = {connection.item_code for connection in connections} | set(templates.values())
+		if not item_codes:
+			return
+
 		ip = qb.DocType("Item Price")
-		iwc = qb.DocType("Item WooCommerce Server")
 		item = qb.DocType("Item")
 		on_date = getdate(today())
 
@@ -349,26 +392,8 @@ class SynchroniseItemPrice:
 		if server.get("sync_in_sales_uom"):
 			in_unit |= ip.uom == item.sales_uom
 
-		and_conditions = [
-			ip.price_list == server.sales_price_list,
-			iwc.woocommerce_server == server.name,
-			# Same as the regular price query, see get_connections
-			iwc.enable_sync == 1,
-			iwc.woocommerce_id.isnotnull(),
-			*item_wide_price_conditions(ip),
-			in_unit,
-			# A sale that has ended doesn't count
-			IfNull(ip.valid_upto, "2500-12-31") >= on_date,
-		]
-		if not server.sync_prices_for_disabled_items:
-			and_conditions.append(item.disabled == 0)
-		if self.item_codes:
-			and_conditions.append(ip.item_code.isin(self.item_codes))
-
 		results = (  # pyright: ignore[reportCallIssue]
 			qb.from_(ip)
-			.inner_join(iwc)
-			.on(iwc.parent == ip.item_code)
 			.inner_join(item)
 			.on(item.name == ip.item_code)
 			.select(
@@ -378,18 +403,29 @@ class SynchroniseItemPrice:
 				ip.price_list_rate,
 				ip.valid_from,
 				ip.valid_upto,
-				iwc.woocommerce_id,
 			)
-			.where(Criterion.all(and_conditions))
+			.where(
+				Criterion.all(
+					[
+						ip.price_list == server.sales_price_list,
+						ip.item_code.isin(list(item_codes)),
+						*item_wide_price_conditions(ip),
+						in_unit,
+						# A sale that has ended doesn't count
+						IfNull(ip.valid_upto, "2500-12-31") >= on_date,
+					]
+				)
+			)
 			.run(as_dict=True)
 		)
 
 		sales = defaultdict(list)
 		for row in results:
-			sales[row.woocommerce_id].append(row)
-		self.sale_price_map = {
-			woocommerce_id: pick_sale(rows, on_date) for woocommerce_id, rows in sales.items()
-		}
+			sales[row.item_code].append(row)
+		for connection in connections:
+			rows = sales.get(connection.item_code) or sales.get(templates.get(connection.item_code))
+			if rows:
+				self.sale_price_map[connection.woocommerce_id] = pick_sale(rows, on_date)
 
 	def sync_items_with_woocommerce_products(self) -> None:
 		"""

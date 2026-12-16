@@ -429,12 +429,19 @@ def get_product_meta_keys(woocommerce_server: str) -> list[str] | None:
 	return get_meta_keys(frappe.get_cached_doc("WooCommerce Server", woocommerce_server).item_field_map)
 
 
-def has_item_price(item_code: str, price_list: str) -> bool:
+def has_item_price(item_code: str, price_list: str, or_template: bool = False) -> bool:
 	"""
 	Whether the Item has a price in the Price List, whatever its dates, unit or customer. The sync takes a
-	product's prices only into the price lists its Item has none in.
+	product's prices only into the price lists its Item has none in. With `or_template`, a variant's template
+	having one counts too, as ERPNext charges a variant without a price its template's, and the price push
+	sends it.
 	"""
-	return bool(frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}))
+	if frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}):
+		return True
+	template = or_template and frappe.db.get_value("Item", item_code, "variant_of")
+	return bool(
+		template and frappe.db.exists("Item Price", {"item_code": template, "price_list": price_list})
+	)
 
 
 def add_product_prices(item_code: str, product: WooCommerceProduct, wc_server: WooCommerceServer) -> None:

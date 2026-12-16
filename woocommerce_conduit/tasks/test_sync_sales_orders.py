@@ -3153,7 +3153,12 @@ class TestMissingPrices(IntegrationTestCase):
 		with (
 			patch.object(sync, "get_wc_server", return_value=self.server),
 			patch.object(order_lines, "find_item_code", side_effect=lambda _server, pid: item_codes.get(pid)),
-			patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code in priced),
+			patch.object(
+				order_lines,
+				"has_item_price",
+				# A variant priced on its template counts as priced (has_item_price)
+				side_effect=lambda code, _list, or_template=False: code in priced and or_template,
+			),
 			patch.object(
 				order_lines,
 				"load_wc_product",
@@ -3244,7 +3249,11 @@ class TestMissingPrices(IntegrationTestCase):
 			{"item_code": order_lines.PLACEHOLDER_ITEM},
 		]
 		server = _dict(price_list="Shop")
-		with patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code == "CUP"):
+		with patch.object(
+			order_lines,
+			"has_item_price",
+			side_effect=lambda code, _list, or_template=False: code == "CUP" and or_template,
+		):
 			issues = order_lines.get_price_issues(rows, server, "Shop")
 
 		# Once each, and not the placeholder, whose line is flagged already
