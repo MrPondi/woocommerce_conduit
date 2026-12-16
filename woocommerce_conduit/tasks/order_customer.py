@@ -286,8 +286,9 @@ def get_shop_first(names: list[str], woocommerce_server: str) -> str | None:
 
 def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | None:
 	"""
-	The Customer without a tax ID whose row names the account in the shop: its username, or its email when the
-	shop no longer has the account. A merge moves the merged Customer's rows to the one it keeps, so the
+	The enabled Customer without a tax ID whose row names the account in the shop: its username, or its email
+	when the shop no longer has the account. A disabled one is passed over, as ERPNext refuses a Sales Order for
+	it: the order then goes to the Customer of its email, or a new one. A merge moves the merged Customer's rows to the one it keeps, so the
 	account's orders go there rather than to a new one. A Customer with a tax ID is a company's, which only the
 	tax ID finds, though it may have the account's row: made by an order of the account before the sync kept them
 	apart, or by a merge.
@@ -302,6 +303,7 @@ def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | 
 		.where(row.parenttype == "Customer")
 		.where(row.woocommerce_server == woocommerce_server)
 		.where(row.woocommerce_identifier == identifier)
+		.where(customer.disabled == 0)
 		.where(Coalesce(customer.tax_id, "") == "")
 		.orderby(row.creation)
 		.limit(1)

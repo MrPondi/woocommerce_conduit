@@ -3856,6 +3856,21 @@ class TestCustomer(IntegrationTestCase):
 		self.assertEqual(name, ann)
 		self.assertEqual(len(self.get_shops(ann)), 2)
 
+	def test_a_disabled_customer_is_not_found_by_account(self):
+		# ERPNext refuses a Sales Order for a disabled Customer, so the order would fail on every retry
+		disabled = self.make_customer("Ann Disabled", "Ann Smith", "ann", disabled=1)
+		ann = self.make_customer("Ann", "Ann Smith", "Guest-5", creation="2026-02-01 10:00:00")
+		self.make_contact(ann, "Ann", "Smith", "ann@example.com")
+		account = {"username": "ann", "role": "customer"}
+
+		sync, name = self.run_step(customer_id=7, account=account)
+
+		# The order goes to the Customer of its email, which takes the account's row
+		self.assertEqual(name, ann)
+		self.assertEqual(sync.customer_issues, [])
+		self.assertEqual(self.get_shops(ann), [(SERVER, "Guest-5"), (SERVER, "ann")])
+		self.assertEqual(self.get_shops(disabled), [(SERVER, "ann")])
+
 	def test_an_account_of_a_merged_customer_goes_to_the_one_it_was_merged_into(self):
 		# A merge moves the merged Customer's rows to the one it keeps (record_merge)
 		kept = self.make_customer("Kept", "Ann Smith", shops=[(SERVER, "Guest-5"), (SERVER, "ann")])
