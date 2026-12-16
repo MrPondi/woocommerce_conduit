@@ -49,6 +49,10 @@ NOTIFY_AFTER = timedelta(hours=1)
 # Then it is tried about once an hour rather than at every pass, as each failure writes an Error Log. A little
 # less than an hour, so a pass that runs a little early doesn't put it off by another 15 minutes.
 STUCK_RETRY_INTERVAL = timedelta(minutes=55)
+# How often an order back in the shop whose cancelled Sales Order the sync couldn't amend is tried again, after
+# the first try of the pass that finds it: its pull flagged it on the Sales Order already, and each failure
+# writes an Error Log
+CAME_BACK_RETRY_INTERVAL = timedelta(days=1)
 # What a pass knows of an order without a Sales Order, by its name
 STATE_KEY = "woocommerce_unsynced_order::{}"
 MAX_ORDERS_NAMED = 20
@@ -161,19 +165,23 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	submitting = [
 		record["name"] for record in records if normalise_status(record.get("status")) in submit_statuses
 	]
-	to_retry = set(leave_out_imported(woocommerce_server, submitting))
-	to_retry |= find_came_back_orders(
-		woocommerce_server, [record["name"] for record in records if record["name"] not in to_retry]
+	missing = set(leave_out_imported(woocommerce_server, submitting))
+	came_back = find_came_back_orders(
+		woocommerce_server, [record["name"] for record in records if record["name"] not in missing]
 	)
-	stuck = []
+	to_retry = missing | came_back
+	stuck, stuck_back = [], []
 	for record in records:
-		if record["name"] in to_retry and retry_order(record["name"], days):
-			stuck.append(record)
+		name = record["name"]
+		if name in to_retry and retry_order(name, days, came_back=name in came_back):
+			(stuck_back if name in came_back else stuck).append(record)
 	# A listing cut off at its limit may have left out orders that still fail
 	if len(records) < MAX_ORDERS_PER_SYNC:
 		forget_orders_not_listed(woocommerce_server, to_retry)
 	if stuck:
 		send_unsynced_orders_notification(woocommerce_server, stuck)
+	if stuck_back:
+		send_unsynced_orders_notification(woocommerce_server, stuck_back, came_back=True)
 
 
 def find_came_back_orders(woocommerce_server: str, names: list[str]) -> set[str]:
@@ -229,11 +237,13 @@ def forget_orders_not_listed(woocommerce_server: str, listed: set[str]) -> None:
 		frappe.cache.delete_value(forgotten)
 
 
-def retry_order(woocommerce_order_name: str, days: int) -> bool:
+def retry_order(woocommerce_order_name: str, days: int, came_back: bool = False) -> bool:
 	"""
 	Enqueue the sync of an order without a Sales Order, unless its sync is queued or running already. Once it has
-	been without one for NOTIFY_AFTER, it is tried about once an hour. Returns whether a person is to be told of
-	it now: once, the first time it is found without one after NOTIFY_AFTER.
+	been without one for NOTIFY_AFTER, it is tried about once an hour. One back in the shop whose cancelled Sales
+	Order the sync couldn't amend (`came_back`, find_came_back_orders) is tried when a pass first finds it, then
+	once in CAME_BACK_RETRY_INTERVAL. Returns whether a person is to be told of it now: once, the first time it
+	is found without one after NOTIFY_AFTER.
 
 	What a pass knows of the order is kept in the cache while the passes find it without a Sales Order
 	(forget_orders_not_listed), and at most for as long as it can be listed. If the cache is lost, the order is
@@ -251,7 +261,11 @@ def retry_order(woocommerce_order_name: str, days: int) -> bool:
 		state["notified"] = True
 
 	tried = state.get("tried")
-	if not (stuck and tried and now - get_datetime(tried) < STUCK_RETRY_INTERVAL):
+	if came_back:
+		wait = tried and now - get_datetime(tried) < CAME_BACK_RETRY_INTERVAL
+	else:
+		wait = stuck and tried and now - get_datetime(tried) < STUCK_RETRY_INTERVAL
+	if not wait:
 		enqueue_sales_order_sync(woocommerce_order_name=woocommerce_order_name)
 		state["tried"] = now
 
@@ -259,10 +273,13 @@ def retry_order(woocommerce_order_name: str, days: int) -> bool:
 	return notify
 
 
-def send_unsynced_orders_notification(woocommerce_server: str, records: list[dict]) -> None:
+def send_unsynced_orders_notification(
+	woocommerce_server: str, records: list[dict], came_back: bool = False
+) -> None:
 	"""
 	A notification in the desk's bell, without an email, naming the orders whose sync keeps failing. It leads to
-	the order, whose form syncs it and shows the error, or to the shop's orders when there are several.
+	the order, whose form syncs it and shows the error, or to the shop's orders when there are several. Those
+	`came_back` are back in the shop, and their Sales Order is cancelled, which the sync couldn't amend.
 	"""
 	numbers = [
 		cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
@@ -282,12 +299,32 @@ def send_unsynced_orders_notification(woocommerce_server: str, records: list[dic
 			"document_type": "WooCommerce Server",
 			"document_name": woocommerce_server,
 			"link": link,
-			"subject": _("Orders of {0} without a Sales Order: {1}").format(
+			**get_notice_text(woocommerce_server, named, came_back),
+		},
+	)
+
+
+def get_notice_text(woocommerce_server: str, named: str, came_back: bool) -> dict:
+	"""
+	The subject and text of send_unsynced_orders_notification
+	"""
+	if came_back:
+		return {
+			"subject": _("Orders of {0} back in the shop, whose Sales Order is cancelled: {1}").format(
 				escape_html(woocommerce_server), named
 			),
 			"email_content": _(
-				"Their status makes a Sales Order, but their sync keeps failing. The Error Log says why. The sync"
-				" tries them again every hour, and Create Sales Order on a WooCommerce Order tries it at once."
+				"They are going on in the shop again, but the sync couldn't amend their cancelled Sales Order,"
+				" which is flagged with why. The sync tries again once a day, and Sync with Sales Order on the"
+				" WooCommerce Order tries it at once."
 			),
-		},
-	)
+		}
+	return {
+		"subject": _("Orders of {0} without a Sales Order: {1}").format(
+			escape_html(woocommerce_server), named
+		),
+		"email_content": _(
+			"Their status makes a Sales Order, but their sync keeps failing. The Error Log says why. The sync"
+			" tries them again every hour, and Create Sales Order on a WooCommerce Order tries it at once."
+		),
+	}

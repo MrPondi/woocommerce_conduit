@@ -57,6 +57,8 @@ class Shop:
 		self.enqueued: list[str] = []
 		self.cache: dict = {}
 		self.notified: list[list[str]] = []
+		# Those of the notices of orders back in the shop, whose Sales Order is cancelled
+		self.notified_back: list[list[str]] = []
 		self.now = START
 
 	def run_jobs(self, succeed=()):
@@ -121,7 +123,9 @@ class Shop:
 			patch.object(
 				unsynced_orders,
 				"send_unsynced_orders_notification",
-				side_effect=lambda server, records: self.notified.append([r["name"] for r in records]),
+				side_effect=lambda server, records, came_back=False: (
+					self.notified_back if came_back else self.notified
+				).append([r["name"] for r in records]),
 			),
 		):
 			retry_unsynced_orders_of_server(SERVER, self.now - timedelta(days=7), 7)
@@ -221,12 +225,28 @@ class TestRetryingOrders(IntegrationTestCase):
 
 		self.assertEqual(shop.pass_at(0), [f"{SERVER}~2"])
 		shop.run_jobs()
-		shop.pass_at(60)
-		self.assertEqual(shop.notified, [[f"{SERVER}~2"]])
+		# Its pull flagged it already, and each try writes an Error Log: tried once a day
+		self.assertEqual(shop.pass_at(15), [])
+		self.assertEqual(shop.pass_at(60), [])
+		# Named once, as an order whose Sales Order is cancelled
+		self.assertEqual((shop.notified, shop.notified_back), ([], [[f"{SERVER}~2"]]))
+		self.assertEqual(shop.pass_at(75), [])
+		self.assertEqual(shop.notified_back, [[f"{SERVER}~2"]])
+		self.assertEqual(shop.pass_at(24 * 60), [f"{SERVER}~2"])
+		shop.run_jobs()
 		# Amended at last
 		shop.came_back.clear()
-		shop.pass_at(75)
+		shop.pass_at(24 * 60 + 15)
 		self.assertEqual(shop.cache, {})
+
+	def test_the_notice_of_an_order_back_says_its_sales_order_is_cancelled(self):
+		with patch.object(unsynced_orders, "enqueue_create_notification") as notify:
+			unsynced_orders.send_unsynced_orders_notification(
+				SERVER, [{"name": f"{SERVER}~2", "number": "2"}], came_back=True
+			)
+		notice = notify.call_args.args[1]
+		self.assertIn("back in the shop, whose Sales Order is cancelled: #2", notice["subject"])
+		self.assertIn("once a day", notice["email_content"])
 
 	def test_an_order_the_shop_no_longer_lists_is_forgotten(self):
 		# Both fail for an hour, then the shop cancels the second, which no longer makes a Sales Order
