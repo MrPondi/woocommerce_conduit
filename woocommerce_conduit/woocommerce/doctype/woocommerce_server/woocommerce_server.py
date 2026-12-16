@@ -23,6 +23,7 @@ from woocommerce_conduit.tasks.sync import get_price_update_warning, item_price_
 from woocommerce_conduit.tasks.taxes import get_vat_rows, normalise_tax_class
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTIONS,
+	HELD_STATUS,
 	PAID_STATUS,
 	PAYMENT_OWNED_STATUSES,
 	SOLE_ACTIONS,
@@ -312,7 +313,8 @@ class WooCommerceServer(Document):
 	def validate_so_status_map(self):
 		"""
 		Validate the Sales Order Status Map: one row per WooCommerce status, actions that go together, one
-		status to push per ERPNext status, and nothing pushed over a status that the payment gateway sets
+		status to push per ERPNext status, and no push of a status that the payment gateway sets or of a
+		person's on-hold
 		"""
 		seen_statuses, seen_pushes = set(), set()
 		for row in self.sales_order_status_map:
@@ -339,7 +341,13 @@ class WooCommerceServer(Document):
 				)
 			seen_pushes.add(row.push_from_erpnext_status)
 
-			# Processing, which the push only sets over an order waiting for its payment, is the exception
+			if row.woocommerce_status == HELD_STATUS:
+				frappe.throw(
+					_(
+						"Row {0}: {1} is set by people in the shop to stop an order, ERPNext can't push a Sales Order status as that"
+					).format(row.idx, frappe.bold(row.woocommerce_status))
+				)
+			# Processing, which a gateway sets on a paid order, is the exception
 			if row.woocommerce_status in PAYMENT_OWNED_STATUSES and row.woocommerce_status != PAID_STATUS:
 				frappe.throw(
 					_(

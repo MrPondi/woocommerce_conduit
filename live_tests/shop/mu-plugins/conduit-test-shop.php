@@ -37,3 +37,23 @@ add_filter(
 		return array_merge( $statuses, CONDUIT_TEST_STATUSES );
 	}
 );
+
+// kosiarkiluba.pl's bank transfers wait for their money in pending, as on-hold is a person's stop there.
+// WooCommerce's BACS gateway puts them on hold.
+add_filter(
+	'woocommerce_bacs_process_payment_order_status',
+	function () {
+		return 'pending';
+	}
+);
+
+// And WooCommerce doesn't cancel them, nor a cash on delivery order, once "Hold stock (minutes)" have passed,
+// as it does a checkout's unpaid pending order
+add_filter(
+	'woocommerce_cancel_unpaid_order',
+	function ( $cancel, $order ) {
+		return $cancel && ! in_array( $order->get_payment_method(), array( 'bacs', 'cod' ), true );
+	},
+	10,
+	2
+);

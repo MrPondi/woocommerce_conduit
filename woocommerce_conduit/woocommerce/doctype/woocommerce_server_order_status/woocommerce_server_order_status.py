@@ -36,15 +36,17 @@ ENDING_ACTIONS = frozenset({ACTION_CANCEL, ACTION_CLOSE})
 INACTIVE_ACTIONS = frozenset({ACTION_CANCEL, ACTION_CLOSE, ACTION_SKIP})
 
 # The payment gateway decides on these, so ERPNext must not push them over the gateway's
-PAYMENT_OWNED_STATUSES = ("checkout-draft", "pending", "failed", "on-hold", "processing")
-# The one of them ERPNext may push, as a gateway sets a paid order: processing, over whatever status the shop
-# has, as an order that failed or is in a status of the shop's own is paid all the same
+PAYMENT_OWNED_STATUSES = ("checkout-draft", "pending", "failed", "processing")
+# The one of them ERPNext may push, as a gateway sets a paid order: processing, by the map, from the Sales Order
+# status of its row (To Deliver by default: billed, as an invoice is only made once the order is paid). It is
+# pushed over whatever status the shop has, as an order that failed or is in a status of the shop's own is paid
+# all the same, but on-hold.
 PAID_STATUS = "processing"
-# It is pushed by the map, from the Sales Order status of its row (To Deliver by default: billed, as an invoice
-# is only made once the order is paid), and for an order on hold, which waits for a bank transfer that the
-# shop never sees, as soon as its Sales Order is paid in full in ERPNext (get_paid_release), before it is billed
-PAID_RELEASE_FROM = "on-hold"
-PAID_RELEASE_TO = PAID_STATUS
+# A person's stop: nothing in the shop sets it by itself (unpaid orders, bank transfers included, wait in
+# pending), and people put an order on hold in wp-admin so it isn't processed. ERPNext never pushes a status
+# over it, nor pushes it, as a hold put on a Sales Order in ERPNext doesn't stop the shop's order without a
+# person. The order stays held until the shop gives it another status.
+HELD_STATUS = "on-hold"
 # The status of an order in the trash. An order that the shop deleted for good is taken for one in the trash,
 # which it usually went through.
 TRASH_STATUS = "trash"
@@ -52,8 +54,11 @@ TRASH_STATUS = "trash"
 # (slug, label, actions, the Sales Order status that is pushed as this status)
 DEFAULT_STATUSES = (
 	("checkout-draft", "Draft", (ACTION_SKIP,), ""),
+	# An unpaid order, a bank transfer's included, which reserves its goods while it waits for the money
 	("pending", "Pending payment", (ACTION_SUBMIT,), ""),
 	("failed", "Failed", (ACTION_CANCEL,), ""),
+	# A person's stop (HELD_STATUS): the Sales Order is held, so it reserves nothing and isn't invoiced, until
+	# the shop gives the order another active status
 	("on-hold", "On hold", (ACTION_SUBMIT, ACTION_HOLD), ""),
 	("processing", "Processing", (ACTION_SUBMIT,), "To Deliver"),
 	# An order ERPNext first meets completed is for a WooCommerce Order Import, which books its payment

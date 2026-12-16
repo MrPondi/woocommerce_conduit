@@ -19,7 +19,6 @@ from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
 from woocommerce_conduit.tasks.order_status import (
 	SalesOrderStatusMixin,
-	get_paid_release,
 	get_status_to_push,
 	get_statuses_to_sync,
 )
@@ -32,7 +31,6 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 	ACTION_HOLD,
 	ACTION_SUBMIT,
 	ENDING_ACTIONS,
-	PAID_RELEASE_FROM,
 	is_active_status,
 	normalise_status,
 )
@@ -405,10 +403,6 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		Set the WooCommerce Order to the status that the server maps the status of its Sales Order to. If
 		WooCommerce changed the order in the meantime, say a payment came in, it wins and the order is
 		pulled instead. Otherwise that payment would be undone with a stale status.
-
-		The one exception is the paid release (`get_paid_release`): a Sales Order paid in full in ERPNext whose
-		order the shop still has on hold is pushed `processing` after that pull too, as nothing would push it
-		later: the pull's own save of the Sales Order is the sync's, which pushes nothing.
 		"""
 		# Deleting the order is the change WooCommerce made, and there is nothing to push it to
 		if self.deleted_in_woocommerce:
@@ -417,23 +411,15 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if not (self.sales_order and self.woocommerce_order):
 			return
 
-		pulled = wc_order_changed(
+		# What WooCommerce changed wins
+		if wc_order_changed(
 			self.woocommerce_order.woocommerce_date_modified, self.sales_order.woocommerce_last_sync_hash
-		)
-		if pulled:
+		):
 			self.sync_wc_order_with_erpnext_order()
-			if not self.sales_order:
-				return
+			return
 
 		status = get_status_to_push(self.sales_order)
 		if not status:
-			return
-		# Pushed over the gateway's on-hold only while the shop has the order on hold
-		released = status == get_paid_release(self.sales_order)
-		if released and normalise_status(self.woocommerce_order.status) != PAID_RELEASE_FROM:
-			return
-		# Otherwise what WooCommerce changed wins
-		if pulled and not released:
 			return
 
 		if normalise_status(self.woocommerce_order.status) != status:
@@ -451,20 +437,6 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			},
 			update_modified=False,
 		)
-		if released:
-			# What a pull of the new status would do: lift the hold, so the paid Sales Order can be invoiced
-			self.apply_new_status(status)
-
-	def apply_new_status(self, status: str) -> None:
-		"""
-		Do to the Sales Order what the row of the status map for its order's new status ticks, as a pull does
-		when the status changes
-		"""
-		wc_server: WooCommerceServer = frappe.get_cached_doc(
-			"WooCommerce Server", self.sales_order.woocommerce_server
-		)  # type: ignore
-		row = wc_server.get_order_status_row(status)
-		self.apply_status_actions(row.get_actions() if row else frozenset(), active=is_active_status(row))
 
 	def insert_sales_order(self, new_sales_order: SyncedOrder, name: str | None) -> None:
 		"""
