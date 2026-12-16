@@ -675,6 +675,8 @@ class TestImportingAnOrder(IntegrationTestCase):
 				flag = sales_order.db_set.call_args.args[0]["woocommerce_sync_issue"]
 				self.assertIn("without an invoice", flag)
 				self.assertIn("Re-open", flag)
+				# The money is a person's to settle
+				self.assertEqual(sales_order.db_set.call_args.args[0]["woocommerce_finance_issue"], 1)
 
 	def test_a_method_paid_on_completion_needs_the_completion_date(self):
 		doc = make_import()

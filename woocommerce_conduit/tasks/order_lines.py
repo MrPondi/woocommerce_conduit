@@ -500,7 +500,8 @@ class SalesOrderLinesMixin:
 			self.flag_sync_issue(
 				_(
 					"The lines changed in WooCommerce after the order was delivered or invoiced. Update them by hand."
-				)
+				),
+				finance=True,
 			)
 			return
 
@@ -533,9 +534,15 @@ class SalesOrderLinesMixin:
 		sales_order.reload()
 		self.link_new_rows(wanted)
 
-		issues += get_price_issues(wanted, wc_server, sales_order.selling_price_list)
-		if issue := (issues and "; ".join(issues)) or self.check_totals(sales_order):
-			self.flag_sync_issue(issue)
+		# A line without an Item, or totals that differ, may make the invoice wrong. An Item without a price
+		# doesn't, as the line has the rate the shop charged.
+		price_issues = get_price_issues(wanted, wc_server, sales_order.selling_price_list)
+		if issues:
+			self.flag_sync_issue("; ".join(issues + price_issues), finance=True)
+		elif issue := self.check_totals(sales_order):
+			self.flag_sync_issue("; ".join([*price_issues, issue]), finance=True)
+		elif price_issues:
+			self.flag_sync_issue("; ".join(price_issues), finance=False)
 
 	def lines_match(self, wanted: list[dict]) -> bool:
 		rows = {cstr(row.get("woocommerce_line_item_id")): row for row in self.sales_order.items}

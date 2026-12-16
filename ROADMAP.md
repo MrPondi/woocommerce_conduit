@@ -68,6 +68,12 @@ A tax ID added, changed or taken away in the shop after the Sales Order was made
 
 Start at: `move_sales_order` and `get_unmovable_reason` in `tasks/customer_tax_id.py`, `public/js/sales_order.js`.
 
+### A finance flag raised again after it was dealt with
+
+A flag whose text the Sales Order has already is added again by nothing (`add_issue`), so it doesn't clear a person's mark or hold the invoice again (`has_open_finance_issue`). That is right for the conditions a pull finds again on every pull, a tax ID that changed (`get_tax_id_change`) or lines changed after delivery: once a person dealt with them, they stay dealt with. But some flags are raised once per change of the order's status, so the same text is a new occurrence: an order reopened a second time ("Back in WooCommerce as processing, so it was reopened"), or cancelled after it was invoiced a second time. Today polish_payments' own checks mostly cover these (such an order is invoiced, closed, or not paid in full). Those call sites could pass that the flag is new, so it opens again.
+
+Start at: `add_issue` and `get_flag_values` in `tasks/order_status.py`, `reopen_sales_order`, `cancel_sales_order`.
+
 ### EU VAT numbers checked in VIES
 
 **Low priority for kosiarkiluba.pl:** The shop sells in Poland, and a foreign company's order is rare.

@@ -701,7 +701,8 @@ class OrderImport(SynchroniseSalesOrder):
 			message = _("Imported by {0} without an invoice: {1}.").format(self.order_import.name, reason)
 		if closed:
 			message += " " + _("Re-open it to invoice it.")
-		self.flag_sync_issue(message)
+		# Refunds, no payment date or nothing paid: the money is for a person to settle
+		self.flag_sync_issue(message, finance=True)
 
 	def make_invoice(self, paid_at: datetime):
 		"""

@@ -1,20 +1,24 @@
 # Copyright (c) 2025, Karol Parzonka and Contributors
 # See license.txt
 
+import ast
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import logging
+import re
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import frappe
 from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
-from frappe.utils import get_datetime
+from frappe.utils import cstr, get_datetime
 from rq.job import JobStatus
 from rq.timeouts import JobTimeoutException
 
@@ -129,6 +133,15 @@ def flagged_issue(sales_order: MagicMock) -> str:
 	assert values["woocommerce_sync_issue_checked_by"] is None
 	assert values["woocommerce_sync_issue_checked_on"] is None
 	return values["woocommerce_sync_issue"]
+
+
+def flagged_as_finance(sales_order: MagicMock) -> bool:
+	"""
+	Whether the last db_set of a mocked Sales Order flagged an issue that holds its invoice
+	(has_open_finance_issue)
+	"""
+	(values,) = sales_order.db_set.call_args.args
+	return bool(values.get("woocommerce_finance_issue"))
 
 
 def invoice_row(name="ACC-SINV-1", docstatus=1, **values):
@@ -1098,6 +1111,7 @@ class TestStatusActions(IntegrationTestCase):
 				sync.sales_order.update_status.assert_called_once_with("Closed")
 				sync.sales_order.db_set.assert_called_once()
 				self.assertTrue(flagged_issue(sync.sales_order))
+				self.assertTrue(flagged_as_finance(sync.sales_order))
 
 	def test_a_closed_order_stays_closed(self):
 		# ERPNext won't cancel a closed Sales Order
@@ -1107,6 +1121,7 @@ class TestStatusActions(IntegrationTestCase):
 		sync.sales_order.cancel.assert_not_called()
 		sync.sales_order.update_status.assert_not_called()
 		self.assertTrue(flagged_issue(sync.sales_order))
+		self.assertTrue(flagged_as_finance(sync.sales_order))
 
 
 class TestPushingStatus(IntegrationTestCase):
@@ -1219,8 +1234,9 @@ class TestPushingStatus(IntegrationTestCase):
 			flag_amendment_of_cancelled_order(doc)
 			self.assertIn("Totals differ; Its order is cancelled in WooCommerce", doc.woocommerce_sync_issue)
 			self.assertIn("set the order's status in the shop", doc.woocommerce_sync_issue)
-			# A person has to see it
+			# A person has to see it, and the shop may have given the money back
 			self.assertIsNone(doc.woocommerce_sync_issue_checked_on)
+			self.assertEqual(doc.woocommerce_finance_issue, 1)
 
 			for values in (
 				# The sync's own, of an order that came back, takes the order's status at once
@@ -1233,6 +1249,7 @@ class TestPushingStatus(IntegrationTestCase):
 				doc = amendment(**values)
 				flag_amendment_of_cancelled_order(doc)
 				self.assertEqual(doc.woocommerce_sync_issue, "Totals differ", values)
+				self.assertIsNone(doc.get("woocommerce_finance_issue"), values)
 			# A Sales Order made, not amended
 			doc = amendment()
 			doc.amended_from = None
@@ -1672,6 +1689,7 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 				"woocommerce_server": SERVER,
 				"woocommerce_id": "12",
 				"woocommerce_sync_issue": "Totals differ",
+				"woocommerce_finance_issue": 1,
 			}
 		).db_insert()
 
@@ -1682,13 +1700,22 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 			["woocommerce_sync_issue_checked_by", "woocommerce_sync_issue_checked_on"],
 		)
 
-	def flag(self, message):
+	def mark(self):
+		"""Mark the flag dealt with from a form that shows what is stored"""
+		return mark_sync_issue_checked(
+			self.name, cstr(frappe.db.get_value("Sales Order", self.name, "woocommerce_sync_issue"))
+		)
+
+	def flag(self, message, finance=True):
 		sync = SalesOrderStatusMixin()
 		sync.sales_order = frappe.get_doc("Sales Order", self.name)
-		sync.flag_sync_issue(message)
+		sync.flag_sync_issue(message, finance=finance)
+
+	def holds_invoice(self) -> bool:
+		return order_status.has_open_finance_issue(frappe.get_doc("Sales Order", self.name))
 
 	def test_a_person_marks_the_flag_as_dealt_with(self):
-		mark = mark_sync_issue_checked(self.name)
+		mark = self.mark()
 
 		checked_by, checked_on = self.get_mark()
 		self.assertEqual(checked_by, "Administrator")
@@ -1714,22 +1741,22 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 				"woocommerce_sync_issue_checked_on": "2026-11-01 10:00:00",
 			},
 		)
-		mark_sync_issue_checked(self.name)
+		self.mark()
 		self.assertEqual(self.get_mark(), ("Guest", datetime(2026, 11, 1, 10, 0, 0)))
 
 	def test_a_sales_order_without_a_flag_cant_be_marked(self):
 		frappe.db.set_value("Sales Order", self.name, "woocommerce_sync_issue", None)
 		with self.assertRaises(frappe.ValidationError):
-			mark_sync_issue_checked(self.name)
+			self.mark()
 		self.assertEqual(self.get_mark(), (None, None))
 
 	def test_marking_needs_write_permission(self):
 		with self.set_user("Guest"), self.assertRaises(frappe.PermissionError):
-			mark_sync_issue_checked(self.name)
+			self.mark()
 		self.assertEqual(self.get_mark(), (None, None))
 
 	def test_a_new_flag_clears_the_mark(self):
-		mark_sync_issue_checked(self.name)
+		self.mark()
 		self.flag("Customer bears another name")
 
 		self.assertEqual(self.get_mark(), (None, None))
@@ -1739,9 +1766,139 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 		)
 
 	def test_an_issue_flagged_already_keeps_the_mark(self):
-		mark_sync_issue_checked(self.name)
+		self.mark()
 		self.flag("Totals differ")
 		self.assertEqual(self.get_mark()[0], "Administrator")
+		self.assertFalse(self.holds_invoice())
+
+	def test_a_flag_raised_since_the_form_was_opened_cant_be_marked(self):
+		# The form showed the phone note; the sync has added a finance flag since, without changing `modified`
+		frappe.db.set_value(
+			"Sales Order",
+			self.name,
+			{
+				"woocommerce_sync_issue": "The billing phone 1 / 2 isn't a number ERPNext takes",
+				"woocommerce_finance_issue": 0,
+			},
+		)
+		shown = "The billing phone 1 / 2 isn't a number ERPNext takes"
+		self.flag("Placed as Ann Smith, but its Customer is Bob Smith", finance=True)
+
+		with self.assertRaises(frappe.TimestampMismatchError):
+			mark_sync_issue_checked(self.name, shown)
+		self.assertEqual(self.get_mark(), (None, None))
+		self.assertTrue(self.holds_invoice())
+
+	def test_the_sync_issue_fields_are_only_the_apps_to_write(self):
+		# A form opened before the flag, saved after it, writes its old values back without the guard
+		stale = frappe.get_doc("Sales Order", self.name)
+		self.flag("Placed as Ann Smith, but its Customer is Bob Smith", finance=True)
+		stale._doc_before_save = frappe.get_doc("Sales Order", self.name)
+
+		order_status.keep_sync_issue(stale)
+
+		self.assertEqual(
+			stale.woocommerce_sync_issue, "Totals differ; Placed as Ann Smith, but its Customer is Bob Smith"
+		)
+		self.assertTrue(order_status.has_open_finance_issue(stale))
+
+		# The sync's own save, which flags a new Sales Order before its submit, keeps what it set
+		mine = frappe.get_doc("Sales Order", self.name)
+		mine._doc_before_save = frappe.get_doc("Sales Order", self.name)
+		mine.flags.created_by_sync = True
+		mine.woocommerce_sync_issue = "New"
+		order_status.keep_sync_issue(mine)
+		self.assertEqual(mine.woocommerce_sync_issue, "New")
+
+		hooks = frappe.get_hooks("doc_events")["Sales Order"]
+		for event in ("validate", "before_update_after_submit"):
+			self.assertIn("woocommerce_conduit.tasks.order_status.keep_sync_issue", hooks[event])
+
+	def test_a_finance_flag_holds_the_invoice_until_it_is_marked_dealt_with(self):
+		self.assertTrue(self.holds_invoice())
+		self.mark()
+		self.assertFalse(self.holds_invoice())
+		self.assertEqual(frappe.db.get_value("Sales Order", self.name, "woocommerce_finance_issue"), 0)
+
+	def test_a_later_flag_that_isnt_finance_holds_nothing_again(self):
+		self.mark()
+		self.flag("The billing phone 1 / 2 isn't a number ERPNext takes", finance=False)
+
+		# A person has to see it, but the invoice doesn't wait for it
+		self.assertEqual(self.get_mark(), (None, None))
+		self.assertFalse(self.holds_invoice())
+
+	def test_a_later_finance_flag_holds_the_invoice_again(self):
+		self.mark()
+		self.flag("Customer bears another name", finance=True)
+		self.assertTrue(self.holds_invoice())
+
+	def test_a_flag_that_isnt_finance_keeps_an_open_finance_flag(self):
+		self.flag("The billing phone 1 / 2 isn't a number ERPNext takes", finance=False)
+		self.assertTrue(self.holds_invoice())
+
+	def test_an_amendment_keeps_what_holds_the_invoice(self):
+		# Amend copies the no-copy fields, the flag and its kind among them
+		amendment = frappe.copy_doc(frappe.get_doc("Sales Order", self.name))
+		self.assertTrue(order_status.has_open_finance_issue(amendment))
+
+	def test_every_flag_says_its_kind(self):
+		# No default, so a flag added later can't hold the invoice, or let it go, by accident
+		for function in (
+			order_status.flag_sales_order_issue,
+			order_status.get_flag_values,
+			SalesOrderStatusMixin.flag_sync_issue,
+			SalesOrderStatusMixin.run_flagged,
+		):
+			with self.subTest(function.__name__):
+				parameter = inspect.signature(function).parameters["finance"]
+				self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+				self.assertIs(parameter.default, inspect.Parameter.empty)
+
+	def test_every_function_that_writes_a_flag_writes_its_kind(self):
+		# A flag written without the helpers must say its kind as well, in the same function
+		app = Path(frappe.get_app_path("woocommerce_conduit"))
+		writes = re.compile(r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:)")
+		kind = re.compile(r"woocommerce_finance_issue|\bfinance=|get_flag_values\(")
+		writers = []
+		for path in app.rglob("*.py"):
+			if path.name.startswith("test_") or "tests" in path.parts or path.name == "custom_fields.py":
+				continue
+			source = path.read_text()
+			for node in ast.walk(ast.parse(source)):
+				if not isinstance(node, ast.FunctionDef):
+					continue
+				body = ast.get_source_segment(source, node)
+				if writes.search(body):
+					writers.append(node.name)
+					with self.subTest(f"{path.relative_to(app)}: {node.name}"):
+						self.assertRegex(body, kind)
+		# The check finds the writers it is meant for
+		self.assertIn("create_sales_order", writers)
+		self.assertIn("get_flag_values", writers)
+
+	def test_older_flags_not_dealt_with_hold_the_invoice(self):
+		from woocommerce_conduit.patches.v1 import classify_sync_issues
+
+		frappe.db.set_value("Sales Order", self.name, "woocommerce_finance_issue", 0)
+		checked = "WC-TEST-FLAGGED-2"
+		frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"name": checked,
+				"docstatus": 1,
+				"woocommerce_server": SERVER,
+				"woocommerce_id": "13",
+				"woocommerce_sync_issue": "Totals differ",
+				"woocommerce_sync_issue_checked_on": "2026-11-01 10:00:00",
+			}
+		).db_insert()
+
+		with patch.object(classify_sync_issues, "create_custom_fields"):
+			classify_sync_issues.execute()
+
+		self.assertTrue(self.holds_invoice())
+		self.assertEqual(frappe.db.get_value("Sales Order", checked, "woocommerce_finance_issue"), 0)
 
 
 class TestComebacks(IntegrationTestCase):
@@ -1828,6 +1985,7 @@ class TestComebacks(IntegrationTestCase):
 		self.assertIs(sync.sales_order, self.cancelled)
 		self.log_error.assert_called_once()
 		self.assertIn("Item MUG is disabled", flagged_issue(self.cancelled))
+		self.assertTrue(flagged_as_finance(self.cancelled))
 		# Flagged without its status being pushed back
 		self.assertTrue(self.cancelled.flags.created_by_sync)
 		self.apply_status_actions.assert_not_called()
@@ -1840,6 +1998,8 @@ class TestComebacks(IntegrationTestCase):
 		self.assertEqual(
 			flagged_issue(sync.sales_order), "Back in WooCommerce as processing, so it was reopened"
 		)
+		# It was paid, invoiced, delivered or refunded before it was closed
+		self.assertTrue(flagged_as_finance(sync.sales_order))
 		self.apply_status_actions.assert_called_once_with(SUBMIT, True)
 
 	def test_an_order_whose_status_did_not_end_its_sales_order_is_left(self):
@@ -2653,6 +2813,7 @@ class TestLines(IntegrationTestCase):
 
 			self.assertIsNone(trans_items)
 			self.assertTrue(flagged_issue(sync.sales_order))
+			self.assertTrue(flagged_as_finance(sync.sales_order))
 
 	def test_rows_without_a_line_are_flagged(self):
 		# Made before the rows were linked to their line
@@ -2689,6 +2850,46 @@ class TestLines(IntegrationTestCase):
 		self.assertEqual(len(trans_items), 2)
 		self.assertEqual(get_price_issues.call_args.args[2], sync.sales_order.selling_price_list)
 		self.assertIn(note, flagged_issue(sync.sales_order))
+		# The line has the rate the shop charged, so the invoice is right without the price
+		self.assertFalse(flagged_as_finance(sync.sales_order))
+
+	def test_changed_lines_with_an_item_without_a_price_still_have_their_totals_checked(self):
+		sync = self.make([line(1, 10, 2, 18), line(3, 12, 1, 4)], items=[self.row(1, "MUG", 2, 9, "SOI-1")])
+		sync.sales_order.grand_total = 30
+		note = "Item PLATE has no price in Price List Shop"
+		with (
+			patch.object(sync, "add_missing_prices"),
+			patch.object(order_lines, "get_price_issues", return_value=[note]),
+		):
+			self.update(sync, [self.wanted(1, "MUG", 2, 9), self.wanted(3, "PLATE", 1, 4)])
+
+		issue = flagged_issue(sync.sales_order)
+		self.assertIn(note, issue)
+		self.assertIn("The Sales Order totals 30.0 while WooCommerce has 22.0", issue)
+		self.assertTrue(flagged_as_finance(sync.sales_order))
+
+	def test_changed_lines_without_an_item_hold_the_invoice(self):
+		sync = self.make([line(1, 10, 2, 18), line(3, 12, 1, 4)], items=[self.row(1, "MUG", 2, 9, "SOI-1")])
+		with (
+			patch.object(sync, "add_missing_prices"),
+			patch.object(order_lines, "get_price_issues", return_value=[]),
+			patch.object(
+				sync,
+				"build_item_rows",
+				return_value=(
+					[self.wanted(1, "MUG", 2, 9), self.wanted(3, "PLATE", 1, 4)],
+					["Line 3 has no Item"],
+				),
+			),
+			patch.object(sync, "get_wc_server", return_value=_dict(name=SERVER)),
+			patch.object(sync, "create_missing_items"),
+			patch.object(order_lines, "update_child_qty_rate"),
+			patch.object(frappe.db, "set_value"),
+		):
+			sync.update_sales_order_items()
+
+		self.assertEqual(flagged_issue(sync.sales_order), "Line 3 has no Item")
+		self.assertTrue(flagged_as_finance(sync.sales_order))
 
 
 class TestMissingPrices(IntegrationTestCase):
@@ -4047,7 +4248,9 @@ class TestCustomer(IntegrationTestCase):
 			("Ann Smith", "ann@example.com", "555-0100"),
 		)
 
-	def create_sales_order(self, sync, customer_issues=(), phone_issues=(), line_issues=(), price_issues=()):
+	def create_sales_order(
+		self, sync, customer_issues=(), phone_issues=(), line_issues=(), price_issues=(), totals_issue=None
+	):
 		"""
 		The Sales Order that `sync` makes of an order whose customer step and lines found these issues, and what
 		it was flagged with when it was submitted
@@ -4062,7 +4265,7 @@ class TestCustomer(IntegrationTestCase):
 		)
 		sync.line_issues = list(line_issues)
 		sync.price_issues = list(price_issues)
-		sales_order = MagicMock(flags=_dict(), woocommerce_sync_issue=None)
+		sales_order = MagicMock(flags=_dict(), woocommerce_sync_issue=None, woocommerce_finance_issue=0)
 		flagged_at_submit = []
 		sales_order.submit.side_effect = lambda: flagged_at_submit.append(sales_order.woocommerce_sync_issue)
 
@@ -4077,7 +4280,7 @@ class TestCustomer(IntegrationTestCase):
 			patch.object(sync, "add_missing_prices"),
 			patch.object(sync, "set_customer_in_sales_order"),
 			patch.object(sync, "set_items_in_sales_order"),
-			patch.object(sync, "check_totals", return_value=None),
+			patch.object(sync, "check_totals", return_value=totals_issue),
 			patch.object(frappe, "new_doc", return_value=sales_order),
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
 		):
@@ -4143,6 +4346,33 @@ class TestCustomer(IntegrationTestCase):
 
 		self.assertEqual(flagged_at_submit, [f"{note}; Line 1 has no Item"])
 		sales_order.add_comment.assert_not_called()
+
+	def test_only_what_may_make_the_invoice_wrong_holds_it(self):
+		phone_note = "The billing phone 1 / 2 isn't a number ERPNext takes"
+		price_note = "Item MUG has no price in Price List Shop"
+		for issues, finance in (
+			({"customer_issues": ["Placed as Ann Smith, but its Customer is Bob Smith"]}, 1),
+			({"line_issues": ["Line 1 has no Item"]}, 1),
+			({"totals_issue": "The Sales Order totals 20 while WooCommerce has 18"}, 1),
+			(
+				{"phone_issues": [phone_note], "price_issues": [price_note], "totals_issue": "Totals differ"},
+				1,
+			),
+			# The courier's phone and an Item without a price leave the invoice right
+			({"phone_issues": [phone_note], "price_issues": [price_note]}, 0),
+		):
+			with self.subTest(issues):
+				sales_order, flagged_at_submit = self.create_sales_order(
+					make_sync(woocommerce_order_name=f"{SERVER}~12"), **issues
+				)
+				self.assertTrue(flagged_at_submit[0])
+				self.assertEqual(sales_order.woocommerce_finance_issue, finance)
+				self.assertEqual(
+					order_status.has_open_finance_issue(
+						_dict(woocommerce_finance_issue=sales_order.woocommerce_finance_issue)
+					),
+					bool(finance),
+				)
 
 	def test_an_import_tells_of_an_item_without_a_price_in_a_comment(self):
 		phone_note = "The billing phone 1 / 2 isn't a number ERPNext takes"

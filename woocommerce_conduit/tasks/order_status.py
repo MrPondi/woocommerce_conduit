@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt, now, now_datetime
+from frappe.utils import cint, cstr, flt, now, now_datetime
 
 from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, enqueue_unless_queued
@@ -32,17 +32,37 @@ STATUS_PUSH_METHOD = "woocommerce_conduit.tasks.sync_sales_orders.push_order_sta
 CANCELLED_PUSH_DELAY = timedelta(minutes=30)
 
 
+# The fields of a Sales Order's flag, which only the app writes (keep_sync_issue)
+SYNC_ISSUE_FIELDS = (
+	"woocommerce_sync_issue",
+	"woocommerce_finance_issue",
+	"woocommerce_sync_issue_checked_by",
+	"woocommerce_sync_issue_checked_on",
+)
+
+
 @frappe.whitelist(methods=["POST"])
-def mark_sync_issue_checked(sales_order: str) -> dict:
+def mark_sync_issue_checked(sales_order: str, sync_issue: str) -> dict:
 	"""
 	Mark the WooCommerce sync issue flagged on a Sales Order as dealt with, from its form, keeping who did it
 	and when. The flag stays, to read, but the counts of flagged Sales Orders leave it out until the sync
-	flags something new (flag_sync_issue), which clears the mark.
+	flags something new (flag_sync_issue), which clears the mark. Its finance flags are dealt with too, so a
+	later flag that isn't one doesn't hold the invoice again (has_open_finance_issue). `sync_issue` is the
+	flag as the person read it: one flagged since (a flag doesn't change `modified`, so an open form doesn't
+	know of it) is refused, so nobody marks a flag they haven't seen.
 	"""
 	doc = frappe.get_doc("Sales Order", sales_order)
 	doc.check_permission("write")
 	if not doc.woocommerce_sync_issue:
 		frappe.throw(_("Sales Order {0} has no WooCommerce sync issue").format(sales_order))
+	if cstr(sync_issue) != cstr(doc.woocommerce_sync_issue):
+		frappe.throw(
+			_(
+				"The WooCommerce sync issue of Sales Order {0} changed since you opened it. Reload it to read it"
+				" before you mark it as dealt with."
+			).format(sales_order),
+			frappe.TimestampMismatchError,
+		)
 
 	if not doc.woocommerce_sync_issue_checked_on:
 		# Modified, so a form opened before can't save the flag back unmarked
@@ -50,6 +70,7 @@ def mark_sync_issue_checked(sales_order: str) -> dict:
 			{
 				"woocommerce_sync_issue_checked_by": frappe.session.user,
 				"woocommerce_sync_issue_checked_on": now(),
+				"woocommerce_finance_issue": 0,
 			}
 		)
 		doc.add_comment("Info", _("Marked the WooCommerce sync issue as dealt with"))
@@ -57,6 +78,39 @@ def mark_sync_issue_checked(sales_order: str) -> dict:
 		"woocommerce_sync_issue_checked_by": doc.woocommerce_sync_issue_checked_by,
 		"woocommerce_sync_issue_checked_on": doc.woocommerce_sync_issue_checked_on,
 	}
+
+
+def has_open_finance_issue(sales_order) -> bool:
+	"""
+	Whether a Sales Order (a document, or a dict of its fields) has a flag that may make its invoice wrong, its
+	buyer, tax ID, lines, prices, VAT or totals, that no person has marked dealt with yet. Apps that invoice it
+	by themselves (polish_payments) wait for these, and not for the flags that don't touch the invoice, such as
+	a phone number the courier can't be given. A Sales Order flagged before the flags had a kind is read as
+	having one (the classify_sync_issues patch).
+	A dict must hold `woocommerce_finance_issue` and `woocommerce_sync_issue_checked_on`: without the first it
+	reads as no finance flag, so a caller that fetches only some fields fetches those.
+	"""
+	return bool(
+		cint(sales_order.get("woocommerce_finance_issue"))
+		and not sales_order.get("woocommerce_sync_issue_checked_on")
+	)
+
+
+def keep_sync_issue(doc, method=None) -> None:
+	"""
+	Intended to be triggered by the validate and before_update_after_submit of a Sales Order. Only the app
+	writes its flag, without a save and without changing `modified` (flag_sales_order_issue), so a form opened
+	before a flag would pass Frappe's check that it is the latest and write its old values back, the flag's
+	fields being allowed on submit: a finance flag would no longer hold the invoice. So a save keeps what is
+	stored, unless the sync makes it (created_by_sync), which flags a new Sales Order before its submit.
+	"""
+	if doc.flags.get("created_by_sync"):
+		return
+	stored = doc.get_doc_before_save()
+	if not stored:
+		return
+	for fieldname in SYNC_ISSUE_FIELDS:
+		doc.set(fieldname, stored.get(fieldname))
 
 
 def get_order_invoices(sales_order: str) -> list:
@@ -297,6 +351,8 @@ def flag_amendment_of_cancelled_order(doc, method=None) -> None:
 	)
 	if issues := add_issue(doc.get("woocommerce_sync_issue"), message):
 		doc.woocommerce_sync_issue = issues
+		# The shop may have given the money back, so the invoice waits for a person
+		doc.woocommerce_finance_issue = 1
 		doc.woocommerce_sync_issue_checked_by = None
 		doc.woocommerce_sync_issue_checked_on = None
 
@@ -311,23 +367,34 @@ def add_issue(flagged: str | None, message: str) -> str | None:
 	return f"{flagged}; {message}" if flagged else message
 
 
-def flag_sales_order_issue(sales_order, message: str) -> None:
+def get_flag_values(flagged: str | None, message: str, *, finance: bool) -> dict | None:
+	"""
+	The fields of a Sales Order flagged with a new issue, or None when it is flagged with it already. A new one
+	clears the mark of a person who dealt with the flag (mark_sync_issue_checked), as they haven't seen it. A
+	finance one, which may make the invoice wrong (has_open_finance_issue), holds the invoice; one that isn't
+	leaves the kind as it was, so it never holds the invoice for a finance flag a person dealt with. `finance`
+	has no default, so every flag says its kind.
+	"""
+	issues = add_issue(flagged, message)
+	if not issues:
+		return None
+	values = {
+		"woocommerce_sync_issue": issues,
+		"woocommerce_sync_issue_checked_by": None,
+		"woocommerce_sync_issue_checked_on": None,
+	}
+	if finance:
+		values["woocommerce_finance_issue"] = 1
+	return values
+
+
+def flag_sales_order_issue(sales_order, message: str, *, finance: bool) -> None:
 	"""
 	Add an issue to those flagged on a Sales Order before, so a later step doesn't hide one a person still has
-	to look at. A new one clears the mark of a person who dealt with the flag (mark_sync_issue_checked), as they
-	haven't seen it; one flagged already keeps it.
+	to look at (get_flag_values); one flagged already keeps the mark of who dealt with it.
 	"""
-	issues = add_issue(sales_order.woocommerce_sync_issue, message)
-	if not issues:
-		return
-	sales_order.db_set(
-		{
-			"woocommerce_sync_issue": issues,
-			"woocommerce_sync_issue_checked_by": None,
-			"woocommerce_sync_issue_checked_on": None,
-		},
-		update_modified=False,
-	)
+	if values := get_flag_values(sales_order.woocommerce_sync_issue, message, finance=finance):
+		sales_order.db_set(values, update_modified=False)
 
 
 class SalesOrderStatusMixin:
@@ -387,13 +454,14 @@ class SalesOrderStatusMixin:
 		row = wc_server.get_order_status_row(self.sales_order.woocommerce_status)
 		return bool(row and row.get_actions() & ENDING_ACTIONS)
 
-	def flag_sync_issue(self, message: str) -> None:
+	def flag_sync_issue(self, message: str, *, finance: bool) -> None:
 		"""
-		Add an issue to those flagged on the Sales Order before (flag_sales_order_issue)
+		Add an issue to those flagged on the Sales Order before (flag_sales_order_issue). `finance` says whether
+		it may make the invoice wrong (has_open_finance_issue).
 		"""
-		flag_sales_order_issue(self.sales_order, message)
+		flag_sales_order_issue(self.sales_order, message, finance=finance)
 
-	def run_flagged(self, step, message: str) -> None:
+	def run_flagged(self, step, message: str, *, finance: bool) -> None:
 		"""
 		Run a step that the Sales Order doesn't depend on. When it fails its changes are rolled back, and it
 		is logged and flagged on the Sales Order (`message` gets the error), instead of failing the sync and
@@ -409,7 +477,7 @@ class SalesOrderStatusMixin:
 				"WooCommerce Error",
 				f"{frappe.get_traceback()}\n\nSales Order: {self.sales_order.name}",
 			)
-			self.flag_sync_issue(message.format(error))
+			self.flag_sync_issue(message.format(error), finance=finance)
 
 	def hold_sales_order(self) -> None:
 		if self.sales_order.docstatus == 1 and self.sales_order.status not in ("On Hold", "Closed"):
@@ -430,7 +498,10 @@ class SalesOrderStatusMixin:
 		"""
 		if self.sales_order.docstatus == 1 and self.sales_order.status == "Closed":
 			self.sales_order.update_status("Draft")
-			self.flag_sync_issue(_("Back in WooCommerce as {0}, so it was reopened").format(status))
+			# An order is closed when it was paid, invoiced, delivered or refunded
+			self.flag_sync_issue(
+				_("Back in WooCommerce as {0}, so it was reopened").format(status), finance=True
+			)
 
 	def cancel_sales_order(self) -> None:
 		"""
@@ -445,7 +516,7 @@ class SalesOrderStatusMixin:
 			return
 		if sales_order.status == "Closed":
 			self.flag_sync_issue(
-				_("Cancelled in WooCommerce, but the Sales Order is closed. It stays closed.")
+				_("Cancelled in WooCommerce, but the Sales Order is closed. It stays closed."), finance=True
 			)
 			return
 
@@ -457,7 +528,8 @@ class SalesOrderStatusMixin:
 		):
 			self.close_sales_order()
 			self.flag_sync_issue(
-				_("Cancelled in WooCommerce, but it was already invoiced, paid or delivered. It is closed.")
+				_("Cancelled in WooCommerce, but it was already invoiced, paid or delivered. It is closed."),
+				finance=True,
 			)
 			return
 		sales_order.cancel()

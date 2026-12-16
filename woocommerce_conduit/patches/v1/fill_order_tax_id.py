@@ -15,6 +15,7 @@ from woocommerce_conduit.tasks.field_map import (
 	get_target_fieldname,
 )
 from woocommerce_conduit.tasks.order_customer import clean_tax_id, get_order_data, normalise_tax_id
+from woocommerce_conduit.tasks.order_status import get_flag_values
 
 # What a Sales Order on a Customer with a tax ID is flagged with when its order's tax ID can't be read, for good:
 # whether the order was placed with it is for a person to say
@@ -216,19 +217,9 @@ def move_or_flag(server: str, row, tax_id: str) -> None:
 
 def flag(sales_order: str, message: str) -> None:
 	"""
-	Add an issue to those flagged on the Sales Order. A new one clears the mark of a person who dealt with the
-	flag, as flag_sync_issue does.
+	Add an issue to those flagged on the Sales Order, as flag_sync_issue does. Whose order it is may make the
+	invoice wrong, so it holds the invoice.
 	"""
-	flagged = cstr(frappe.db.get_value("Sales Order", sales_order, "woocommerce_sync_issue"))
-	if message in flagged:
-		return
-	frappe.db.set_value(
-		"Sales Order",
-		sales_order,
-		{
-			"woocommerce_sync_issue": f"{flagged}; {message}" if flagged else message,
-			"woocommerce_sync_issue_checked_by": None,
-			"woocommerce_sync_issue_checked_on": None,
-		},
-		update_modified=False,
-	)
+	flagged = frappe.db.get_value("Sales Order", sales_order, "woocommerce_sync_issue")
+	if values := get_flag_values(flagged, message, finance=True):
+		frappe.db.set_value("Sales Order", sales_order, values, update_modified=False)

@@ -228,6 +228,8 @@ class TestStatusPushPass(IntegrationTestCase):
 			"could not be pushed to WooCommerce as processing",
 			frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_sync_issue"),
 		)
+		# The shop's status, which the invoice doesn't take
+		self.assertFalse(frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_finance_issue"))
 
 	def test_a_push_that_cant_be_tried_waits_and_isnt_given_up(self):
 		# Paused, disabled, its status push switched off, or integrations off: kept, and tried for as long once

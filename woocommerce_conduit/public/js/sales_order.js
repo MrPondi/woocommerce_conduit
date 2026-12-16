@@ -36,6 +36,8 @@ function add_sync_issue_checked_button(frm) {
 				frappe
 					.xcall("woocommerce_conduit.tasks.order_status.mark_sync_issue_checked", {
 						sales_order: frm.doc.name,
+						// The flag as shown: one flagged since is refused, for the person to read it first
+						sync_issue: frm.doc.woocommerce_sync_issue,
 					})
 					.then(() => frm.reload_doc())
 		)
