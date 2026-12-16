@@ -25,7 +25,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_statuses_to_sync,
 	pushes_statuses,
 )
-from woocommerce_conduit.tasks.sync import unescape_text, without_item_price_writes
+from woocommerce_conduit.tasks.sync import enqueue_unless_queued, unescape_text, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -93,6 +93,9 @@ class SyncedOrder(SalesOrder):
 		items: DF.Table[SyncedOrderItem]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+ORDER_SYNC_METHOD = "woocommerce_conduit.tasks.sync_sales_orders.run_sales_order_sync"
+
+
 def get_order_sync_job_id(woocommerce_order_name: str) -> str:
 	"""
 	The id of the job that syncs an order, one at a time
@@ -103,7 +106,10 @@ def get_order_sync_job_id(woocommerce_order_name: str) -> str:
 def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	"""
 	Sync an order in the background. The job gets names and loads the documents itself. A job that is
-	still waiting in the queue will pick up everything that changed, so a second one is dropped.
+	still waiting in the queue will pick up everything that changed, so a second one is dropped. One that has
+	started may have read the order before it changed (a payment seconds after the order was placed, say), so
+	another is queued behind it (enqueue_unless_queued): the order's lock runs them one after the other, and the
+	sync hash makes the second cheap when nothing changed.
 	"""
 	if skip_while_off("the order sync"):
 		return
@@ -113,12 +119,11 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	# A person deleted its Sales Order, which stays deleted: whatever the shop does with the order
 	if is_deleted_order(woocommerce_order_name):
 		return
-	frappe.enqueue(
-		run_sales_order_sync,
+	enqueue_unless_queued(
+		ORDER_SYNC_METHOD,
+		get_order_sync_job_id(woocommerce_order_name),
 		queue="long",
 		timeout=300,
-		job_id=get_order_sync_job_id(woocommerce_order_name),
-		deduplicate=True,
 		enqueue_after_commit=True,
 		woocommerce_order_name=woocommerce_order_name,
 	)

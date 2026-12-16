@@ -471,15 +471,38 @@ class TestOrderLookup(IntegrationTestCase):
 
 
 class TestJobs(IntegrationTestCase):
-	def test_jobs_get_names_and_are_deduplicated(self):
-		with patch.object(frappe, "enqueue") as enqueue:
+	def enqueue(self, status):
+		with (
+			patch.object(tasks_sync, "get_job_status", return_value=status) as get_job_status,
+			patch.object(frappe, "enqueue") as enqueue,
+		):
 			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+		get_job_status.assert_called_once_with(f"woocommerce_order_sync::{SERVER}~12")
+		return enqueue
 
+	def test_jobs_get_names_and_are_deduplicated(self):
+		enqueue = self.enqueue(None)
+
+		self.assertEqual(
+			enqueue.call_args.args, ("woocommerce_conduit.tasks.sync_sales_orders.run_sales_order_sync",)
+		)
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(kwargs["job_id"], f"woocommerce_order_sync::{SERVER}~12")
 		self.assertTrue(kwargs["deduplicate"])
 		self.assertTrue(kwargs["enqueue_after_commit"])
 		self.assertEqual(kwargs["woocommerce_order_name"], f"{SERVER}~12")
+
+	def test_a_waiting_job_picks_up_the_change(self):
+		self.enqueue(JobStatus.QUEUED).assert_not_called()
+
+	def test_a_started_job_doesnt_swallow_the_next_change(self):
+		# Say the order's payment came in while the job of its creation ran, which read it unpaid
+		enqueue = self.enqueue(JobStatus.STARTED)
+
+		enqueue.assert_called_once()
+		self.assertNotIn("job_id", enqueue.call_args.kwargs)
+		self.assertEqual(enqueue.call_args.kwargs["woocommerce_order_name"], f"{SERVER}~12")
+		self.assertTrue(enqueue.call_args.kwargs["enqueue_after_commit"])
 
 	def test_both_sides_of_an_order_share_a_lock(self):
 		from_woocommerce = make_sync(woocommerce_order_name=f"{SERVER}~12")
