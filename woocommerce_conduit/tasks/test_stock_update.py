@@ -226,20 +226,36 @@ class TestStockPush(IntegrationTestCase):
 			self.make_item(disabled=1), make_server(push_zero_stock_for_disabled_items=1)
 		)
 		self.assertEqual(
-			self.pushed_values(push_to_products), {"12": {"manage_stock": 1, "stock_quantity": 0}}
+			self.pushed_values(push_to_products),
+			{"12": {"manage_stock": 1, "stock_quantity": 0, "backorders": "no"}},
 		)
 
 	def test_the_values_adjusted_by_a_hook_are_pushed(self):
-		_returned, push_to_products = self.push(
-			self.make_item(disabled=1),
-			make_server(push_zero_stock_for_disabled_items=1),
-			hooks=["woocommerce_conduit.tasks.test_stock_update.add_backorders"],
-		)
+		hook = MagicMock(side_effect=lambda **kwargs: {**kwargs["stock_values"], "backorders": "notify"})
+		with patch("frappe.get_attr", return_value=hook):
+			_returned, push_to_products = self.push(
+				self.make_item(), make_server(), hooks=["supplier_app.stock.adjust_woocommerce_stock"]
+			)
 
 		self.assertEqual(
 			self.pushed_values(push_to_products),
-			{"12": {"manage_stock": 1, "stock_quantity": 0, "backorders": "notify"}},
+			{"12": {"manage_stock": 1, "stock_quantity": 7, "backorders": "notify"}},
 		)
+
+	def test_a_disabled_item_takes_no_backorders_whatever_a_hook_says(self):
+		hook = MagicMock(return_value={"manage_stock": 1, "stock_quantity": 5, "backorders": "yes"})
+		with patch("frappe.get_attr", return_value=hook):
+			_returned, push_to_products = self.push(
+				self.make_item(disabled=1),
+				make_server(push_zero_stock_for_disabled_items=1),
+				hooks=["supplier_app.stock.adjust_woocommerce_stock"],
+			)
+
+		self.assertEqual(
+			self.pushed_values(push_to_products),
+			{"12": {"manage_stock": 1, "stock_quantity": 0, "backorders": "no"}},
+		)
+		hook.assert_not_called()
 
 
 def sales_order(docstatus=1, status="To Deliver and Bill", lines=(("MUG-1", "Stores", 1),), before=None):
