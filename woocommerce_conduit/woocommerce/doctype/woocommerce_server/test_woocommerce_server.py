@@ -392,7 +392,27 @@ class TestWooCommerceServer(IntegrationTestCase):
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(kwargs["woocommerce_server"], "shop.example.com")
 		self.assertEqual(kwargs["since"], "2026-10-30 09:00:00")
-		self.assertIsNone(server.order_sync_paused_since)
+		self.assertEqual(kwargs["job_id"], "woocommerce_paused_orders::shop.example.com")
+		self.assertTrue(kwargs["enqueue_after_commit"])
+		# Kept until the job has listed the orders, so the hourly sync tries again when it fails
+		self.assertEqual(server.order_sync_paused_since, "2026-10-30 09:00:00")
+
+	def test_pausing_again_before_the_orders_were_listed_keeps_the_earlier_date(self):
+		server = new_server(pause_order_sync=1, order_sync_paused_since="2026-10-30 09:00:00")
+		with (
+			patch.object(type(server), "is_new", return_value=False),
+			patch.object(type(server), "has_value_changed", return_value=True),
+		):
+			server.track_order_sync_pause()
+		self.assertEqual(server.order_sync_paused_since, "2026-10-30 09:00:00")
+
+		server = new_server(pause_order_sync=1)
+		with (
+			patch.object(type(server), "is_new", return_value=False),
+			patch.object(type(server), "has_value_changed", return_value=True),
+		):
+			server.track_order_sync_pause()
+		self.assertTrue(server.order_sync_paused_since)
 
 	def test_unpausing_without_a_pause_date_syncs_nothing(self):
 		server = new_server(pause_order_sync=0)

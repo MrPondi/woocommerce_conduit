@@ -142,6 +142,8 @@ def sync_woocommerce_orders_modified_since(date_time_from=None):
 	if not date_time_from:
 		date_time_from = getattr(settings, "wc_last_sync_date_orders", None)
 
+	retry_paused_order_syncs()
+
 	# Taken before fetching, so an order that changes while this runs is found by the next run. If
 	# WooCommerce can't be reached this raises and the cursor stays where it was.
 	sync_started = now()
@@ -161,17 +163,68 @@ def is_order_sync_paused(woocommerce_server: str | None) -> bool:
 	)
 
 
-def sync_paused_orders(woocommerce_server: str, since):
+def get_paused_order_sync_job_id(woocommerce_server: str) -> str:
+	return f"woocommerce_paused_orders::{woocommerce_server}"
+
+
+def enqueue_paused_order_sync(woocommerce_server: str, since, after_commit: bool = False) -> None:
 	"""
-	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused.
+	Sync the orders of a server that changed since its order sync was paused, unless such a job is still
+	waiting in the queue
 	"""
+	enqueue_unless_queued(
+		"woocommerce_conduit.tasks.sync_sales_orders.sync_paused_orders",
+		get_paused_order_sync_job_id(woocommerce_server),
+		queue="long",
+		timeout=1500,
+		enqueue_after_commit=after_commit,
+		woocommerce_server=woocommerce_server,
+		since=since,
+	)
+
+
+def retry_paused_order_syncs() -> None:
+	"""
+	Enqueue again the sync of the orders changed while a server's order sync was paused, when the job its
+	unpausing enqueued hasn't listed them: it failed (the shop was slow or unreachable), or its worker stopped.
+	The server keeps the date of the pause until then.
+	"""
+	for server in frappe.get_all(
+		"WooCommerce Server",
+		filters={"enabled": 1, "pause_order_sync": 0, "order_sync_paused_since": ["is", "set"]},
+		fields=["name", "order_sync_paused_since"],
+	):
+		enqueue_paused_order_sync(server.name, server.order_sync_paused_since)
+
+
+def sync_paused_orders(woocommerce_server: str, since=None):
+	"""
+	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused, and
+	by the hourly sync until it has listed them: then the server's date of the pause is cleared.
+	"""
+	if skip_while_off("the sync of paused orders"):
+		return
+	# Paused again: the next unpausing lists them, from the date the server keeps
+	if is_order_sync_paused(woocommerce_server):
+		return
+	# The date the server keeps is the one still to list from. A job of an older version, which cleared the
+	# date when it was enqueued, has it only in `since`.
+	since = frappe.db.get_value("WooCommerce Server", woocommerce_server, "order_sync_paused_since") or since
 	# Without a date every order of the shop would be synced
-	if not since or skip_while_off("the sync of paused orders"):
+	if not since:
 		return
 	for order_name in get_names_of_wc_orders(
 		date_time_from=since, status=get_statuses_to_sync(), servers=[woocommerce_server]
 	):
 		enqueue_sales_order_sync(woocommerce_order_name=order_name)
+	# Only the date listed from: a pause since keeps its own
+	frappe.db.set_value(
+		"WooCommerce Server",
+		{"name": woocommerce_server, "pause_order_sync": 0, "order_sync_paused_since": since},
+		"order_sync_paused_since",
+		None,
+		update_modified=False,
+	)
 
 
 @frappe.whitelist(methods=["POST"])
