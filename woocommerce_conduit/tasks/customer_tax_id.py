@@ -231,6 +231,11 @@ def move_sales_order(sales_order, sync) -> str:
 		sync.set_customer_in_sales_order(amendment)
 		issues = [cstr(sales_order.woocommerce_sync_issue), *sync.customer_issues]
 		amendment.woocommerce_sync_issue = "; ".join(issue for issue in issues if issue) or None
+		# Whether the buyer is the Customer's may make the invoice wrong, and is new to whoever dealt with the flag
+		if sync.customer_issues:
+			amendment.woocommerce_finance_issue = 1
+			amendment.woocommerce_sync_issue_checked_by = None
+			amendment.woocommerce_sync_issue_checked_on = None
 		amendment.flags.ignore_mandatory = True
 		amendment.flags.created_by_sync = True
 		amendment.insert()

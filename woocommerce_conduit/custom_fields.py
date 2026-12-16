@@ -149,6 +149,21 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"insert_after": "woocommerce_customer_note",
 				"module": MODULE,
 			},
+			# Whether a flag that may make the invoice wrong (its buyer, tax ID, lines, prices, VAT or totals) was
+			# raised since a person last marked the flags dealt with: apps that invoice the Sales Order wait for
+			# those only (order_status.has_open_finance_issue). Every flag says its kind (flag_sales_order_issue).
+			{
+				"fieldname": "woocommerce_finance_issue",
+				"label": _("Sync Issue Holds the Invoice"),
+				"fieldtype": "Check",
+				"depends_on": "eval:doc.woocommerce_finance_issue",
+				"read_only": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"insert_after": "woocommerce_sync_issue",
+				"module": MODULE,
+			},
 			# Who marked the flag as dealt with, and when (mark_sync_issue_checked). A new flag clears them.
 			{
 				"fieldname": "woocommerce_sync_issue_checked_by",
@@ -160,7 +175,7 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"allow_on_submit": 1,
 				"no_copy": 1,
 				"print_hide": 1,
-				"insert_after": "woocommerce_sync_issue",
+				"insert_after": "woocommerce_finance_issue",
 				"module": MODULE,
 			},
 			{

@@ -86,6 +86,7 @@ class SyncedOrder(SalesOrder):
 		woocommerce_tax_id: DF.Data
 		woocommerce_recipient_contact: DF.Link | None
 		woocommerce_sync_issue: DF.SmallText
+		woocommerce_finance_issue: DF.Check
 		woocommerce_sync_issue_checked_by: DF.Link | None
 		woocommerce_sync_issue_checked_on: DF.Datetime | None
 		woocommerce_customer_note: DF.Data
@@ -508,6 +509,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			self.run_flagged(
 				self.amend_sales_order,
 				_("Back in WooCommerce, but the Sales Order could not be amended: {0}"),
+				finance=True,
 			)
 			if self.sales_order.docstatus == 2:
 				return
@@ -532,17 +534,20 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 
 		# A tax ID added, changed or taken away in the shop: the Customer stays, for a person to decide
 		if issue := self.get_tax_id_change(self.sales_order):
-			self.flag_sync_issue(issue)
+			self.flag_sync_issue(issue, finance=True)
 
 		if came_back and self.sales_order.status == "Closed":
 			self.run_flagged(
 				lambda: self.reopen_sales_order(wc_order_status),
 				_("Back in WooCommerce, but the Sales Order could not be reopened: {0}"),
+				finance=True,
 			)
 
 		# The lines of an order that is being cancelled or closed don't matter any more
 		if self.sales_order.docstatus == 1 and not (status_changed and actions & ENDING_ACTIONS):
-			self.run_flagged(self.update_sales_order_items, _("The lines could not be updated: {0}"))
+			self.run_flagged(
+				self.update_sales_order_items, _("The lines could not be updated: {0}"), finance=True
+			)
 			self.sales_order.reload()
 
 		# What a status means is done once, when it changes. Otherwise editing the note of an order would
@@ -610,13 +615,19 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		# name the Sales Orders made by hand too. None leaves it to the naming series.
 		self.insert_sales_order(new_sales_order, get_sales_order_name(wc_server, order_number))
 
-		# Kept, but flagged for a person to look at
+		# Kept, but flagged for a person to look at. The buyer, the lines and the totals may make the invoice
+		# wrong, so they hold it (has_open_finance_issue). The notes don't: the courier's phone, and an Item
+		# without a price, as the line has the rate the shop charged.
 		notes = [*self.phone_issues, *self.price_issues]
+		totals_issue = self.check_totals(new_sales_order)
 		issues = [*self.customer_issues, *(notes if self.flag_notes else []), *self.line_issues]
-		if issue := self.check_totals(new_sales_order):
-			issues.append(issue)
+		if totals_issue:
+			issues.append(totals_issue)
 		if issues:
 			new_sales_order.woocommerce_sync_issue = "; ".join(issues)
+			new_sales_order.woocommerce_finance_issue = int(
+				bool(self.customer_issues or self.line_issues or totals_issue)
+			)
 		new_sales_order.submit()
 
 		new_sales_order.reload()

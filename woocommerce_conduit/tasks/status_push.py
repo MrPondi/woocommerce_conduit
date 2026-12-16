@@ -135,5 +135,7 @@ def give_up_status_push(sales_order_name: str) -> None:
 			_("Its status could not be pushed to WooCommerce as {0} within {1} days").format(
 				status, STATUS_PUSH_DAYS
 			),
+			# The shop's status, which the invoice doesn't take
+			finance=False,
 		)
 	clear_status_push_due(sales_order)

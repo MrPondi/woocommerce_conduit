@@ -212,12 +212,14 @@ class TestTaxIdChange(TaxIdCase):
 			sync.update_sales_order(frozenset(), active=True)
 
 		flags = [
-			call.args[0]["woocommerce_sync_issue"]
+			call.args[0]
 			for call in sync.sales_order.db_set.call_args_list
 			if "woocommerce_sync_issue" in call.args[0]
 		]
 		self.assertEqual(len(flags), 1)
-		self.assertIn(f"is now {NIP}", flags[0])
+		self.assertIn(f"is now {NIP}", flags[0]["woocommerce_sync_issue"])
+		# Who to invoice is in question
+		self.assertEqual(flags[0]["woocommerce_finance_issue"], 1)
 		self.assertNotIn("customer", sync.sales_order.db_set.call_args_list[0].args[0])
 
 
@@ -505,6 +507,34 @@ class TestFillOrderTaxId(SalesOrderCase):
 		self.assertNotEqual(customer, brak)
 		self.assertIsNone(frappe.db.get_value("Customer", customer, "tax_id"))
 
+	def test_a_moved_sales_order_that_gets_a_customer_issue_holds_its_invoice(self):
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value(
+			"Sales Order",
+			name,
+			{
+				"woocommerce_tax_id": "12345",
+				"woocommerce_sync_issue": "Totals differ",
+				"woocommerce_sync_issue_checked_on": "2026-12-01 10:00:00",
+			},
+		)
+
+		self.run_patch(whole={f"{SERVER}~31": make_wc_order(meta_data=nip("12345"))})
+
+		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
+		self.assertNotEqual(amendment, name)
+		issue, finance, checked_on = self.get(
+			amendment,
+			"woocommerce_sync_issue",
+			"woocommerce_finance_issue",
+			"woocommerce_sync_issue_checked_on",
+		)
+		# What it had, and the tax ID that isn't one, which is new to whoever dealt with the flag
+		self.assertTrue(issue.startswith("Totals differ; "))
+		self.assertIn("12345", issue)
+		self.assertEqual(finance, 1)
+		self.assertIsNone(checked_on)
+
 	def test_one_that_something_links_to_or_pays_is_flagged_not_moved(self):
 		paid = insert_sales_order("_Test WC SO 2", self.firm, "22", advance_paid=100)
 		linked = insert_sales_order(
@@ -556,6 +586,9 @@ class TestFillOrderTaxId(SalesOrderCase):
 			),
 		)
 		self.assertIsNone(flagged.woocommerce_sync_issue_checked_on)
+		# Who to invoice is in question, for both
+		self.assertEqual(self.get(paid, "woocommerce_finance_issue"), 1)
+		self.assertEqual(self.get(linked, "woocommerce_finance_issue"), 1)
 
 	def test_an_order_the_shop_deleted_is_flagged(self):
 		name = insert_sales_order("_Test WC SO 4", self.firm, "24")
