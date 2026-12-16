@@ -340,6 +340,19 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"insert_after": "woocommerce_status_push_due_since",
 				"module": MODULE,
 			},
+			# A cancelled Sales Order whose order is back in the shop, which the sync couldn't amend, while the
+			# order stays back (update_sales_order): the Sync Issues card counts its flag then
+			{
+				"fieldname": "woocommerce_back_in_shop",
+				"label": _("Back in WooCommerce"),
+				"fieldtype": "Check",
+				"hidden": 1,
+				"read_only": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"insert_after": "woocommerce_tax_id_followed",
+				"module": MODULE,
+			},
 		],
 		# The product and the line of the WooCommerce order a row was made from, which only the sync writes
 		"Delivery Note": [

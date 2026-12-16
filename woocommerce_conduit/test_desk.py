@@ -67,6 +67,7 @@ class TestSyncIssuesCard(IntegrationTestCase):
 		checked_on: str | None = None,
 		woocommerce_id: str | None = None,
 		creation: str | None = None,
+		back_in_shop: int = 0,
 	) -> str:
 		# Only the row is needed, so nothing is validated
 		doc = frappe.get_doc(
@@ -80,6 +81,7 @@ class TestSyncIssuesCard(IntegrationTestCase):
 				"woocommerce_server": "one.example.com" if woocommerce_id else None,
 				"woocommerce_id": woocommerce_id,
 				"creation": creation,
+				"woocommerce_back_in_shop": back_in_shop,
 			}
 		)
 		doc.db_insert()
@@ -106,13 +108,22 @@ class TestSyncIssuesCard(IntegrationTestCase):
 		# The order came back, and its amendment failed, which is flagged on the cancelled Sales Order
 		before = self.count()["value"]
 		failed = self.add_sales_order(
-			2, "Back in WooCommerce, but the Sales Order could not be amended", woocommerce_id="7"
+			2,
+			"Back in WooCommerce, but the Sales Order could not be amended",
+			woocommerce_id="7",
+			back_in_shop=1,
 		)
 		# One amended since, and one the newer cancelled one replaced
-		self.add_sales_order(2, "Back in WooCommerce", woocommerce_id="8", creation="2026-12-01 10:00:00")
+		self.add_sales_order(
+			2, "Back in WooCommerce", woocommerce_id="8", creation="2026-12-01 10:00:00", back_in_shop=1
+		)
 		self.add_sales_order(1, None, woocommerce_id="8", creation="2026-12-02 10:00:00")
-		self.add_sales_order(2, "Cancelled", woocommerce_id="9", creation="2026-12-01 10:00:00")
+		self.add_sales_order(
+			2, "Cancelled", woocommerce_id="9", creation="2026-12-01 10:00:00", back_in_shop=1
+		)
 		self.add_sales_order(2, None, woocommerce_id="9", creation="2026-12-02 10:00:00")
+		# The shop cancelled its order too, and it keeps an old flag to read
+		self.add_sales_order(2, "Totals differ from WooCommerce", woocommerce_id="10")
 
 		result = self.count()
 

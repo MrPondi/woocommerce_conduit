@@ -104,13 +104,17 @@ def has_open_finance_issue(sales_order) -> bool:
 
 # The Number Card of the flags waiting for a person, which prestige_garden's Operations workspace reads by name
 SYNC_ISSUES_CARD = "WooCommerce Sync Issues"
+# Set on a cancelled Sales Order whose order is back in the shop and which the sync couldn't amend, while the
+# order stays back (update_sales_order): the card counts its flag then
+BACK_IN_SHOP_FIELD = "woocommerce_back_in_shop"
 
 
 def get_open_sync_issues() -> list[str]:
 	"""
 	The Sales Orders whose flag waits for a person (no woocommerce_sync_issue_checked_on): those not cancelled,
-	and a cancelled one that is the newest Sales Order of its order, as find_sales_order finds it: an order whose
-	amendment failed when it came back is flagged there, and has no other Sales Order to show it
+	and a cancelled one that is the newest Sales Order of its order, as find_sales_order finds it, while its order
+	is back in the shop and the sync couldn't amend it (BACK_IN_SHOP_FIELD): that is flagged there, and no other
+	Sales Order shows it. A cancelled one whose order the shop cancelled too keeps its old flags to read, uncounted.
 	"""
 	so = frappe.qb.DocType("Sales Order")
 	other = frappe.qb.DocType("Sales Order").as_("other")
@@ -123,6 +127,7 @@ def get_open_sync_issues() -> list[str]:
 	)
 	newest_cancelled = (
 		(so.docstatus == 2)
+		& (so[BACK_IN_SHOP_FIELD] == 1)
 		& (Coalesce(so.woocommerce_server, "") != "")
 		& (Coalesce(so.woocommerce_id, "") != "")
 		& ExistsCriterion(replaced).negate()
@@ -396,10 +401,12 @@ def clear_status_push_due(sales_order) -> None:
 def reset_status_push_due(doc, method=None) -> None:
 	"""
 	Intended to be triggered by the before_insert of a Sales Order. An amendment copies every field of the
-	Sales Order it amends, no-copy ones included, and owes none of its pushes.
+	Sales Order it amends, no-copy ones included, and owes none of its pushes, nor is it a cancelled Sales Order
+	whose order is back in the shop (BACK_IN_SHOP_FIELD).
 	"""
 	doc.woocommerce_status_push_due = 0
 	doc.woocommerce_status_push_due_since = None
+	doc.woocommerce_back_in_shop = 0
 
 
 def flag_amendment_of_cancelled_order(doc, method=None) -> None:

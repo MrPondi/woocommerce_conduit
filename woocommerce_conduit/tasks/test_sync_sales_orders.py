@@ -51,6 +51,7 @@ from woocommerce_conduit.tasks.order_lines import (
 	woocommerce_charged_tax,
 )
 from woocommerce_conduit.tasks.order_status import (
+	BACK_IN_SHOP_FIELD,
 	STATUS_PUSH_METHOD,
 	SalesOrderStatusMixin,
 	clear_status_push_due,
@@ -2300,11 +2301,35 @@ class TestComebacks(IntegrationTestCase):
 
 		self.assertIs(sync.sales_order, self.cancelled)
 		self.log_error.assert_called_once()
-		self.assertIn("Item MUG is disabled", flagged_issue(self.cancelled))
-		self.assertTrue(flagged_as_finance(self.cancelled))
+		(flag,) = [
+			call.args[0]
+			for call in self.cancelled.db_set.call_args_list
+			if isinstance(call.args[0], dict) and "woocommerce_sync_issue" in call.args[0]
+		]
+		self.assertIn("Item MUG is disabled", flag["woocommerce_sync_issue"])
+		self.assertEqual(flag["woocommerce_finance_issue"], 1)
+		# Counted by the Sync Issues card while the order is back (review R-08)
+		self.cancelled.db_set.assert_called_with(BACK_IN_SHOP_FIELD, 1, update_modified=False)
 		# Flagged without its status being pushed back
 		self.assertTrue(self.cancelled.flags.created_by_sync)
 		self.apply_status_actions.assert_not_called()
+
+	def test_a_cancelled_sales_order_whose_order_left_again_is_no_longer_counted(self):
+		# Back in the shop and not amended, then cancelled in the shop again
+		def get(fieldname, default=None):
+			return 1 if fieldname == BACK_IN_SHOP_FIELD else default
+
+		sync = self.pull("trash", "cancelled", docstatus=2, status="Cancelled", get=get)
+
+		self.copy_doc.assert_not_called()
+		sync.sales_order.db_set.assert_called_once_with(BACK_IN_SHOP_FIELD, 0, update_modified=False)
+		self.assertTrue(sync.sales_order.flags.created_by_sync)
+
+	def test_a_new_sales_order_is_not_back_in_the_shop(self):
+		# An amendment copies every field of the cancelled one, no-copy ones included
+		doc = _dict(woocommerce_back_in_shop=1)
+		reset_status_push_due(doc)
+		self.assertEqual(doc.woocommerce_back_in_shop, 0)
 
 	def test_a_closed_sales_order_is_reopened_and_flagged(self):
 		# Paid when it was trashed, so the trash closed it rather than cancel it

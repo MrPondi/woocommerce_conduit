@@ -20,6 +20,7 @@ from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
 from woocommerce_conduit.tasks.order_status import (
+	BACK_IN_SHOP_FIELD,
 	CANCELLED_PUSH_DELAY,
 	SalesOrderStatusMixin,
 	clear_status_push_due,
@@ -606,16 +607,21 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		# Asked before the new status is written over the one the Sales Order last saw
 		came_back = self.came_back(active)
 		if self.sales_order.docstatus == 2:
-			if not came_back:
-				return
 			# What is flagged on the cancelled Sales Order must not push its status back to WooCommerce
 			self.sales_order.flags.created_by_sync = True
+			if not came_back:
+				# Its order isn't back in the shop, or no longer
+				if self.sales_order.get(BACK_IN_SHOP_FIELD) == 1:
+					self.sales_order.db_set(BACK_IN_SHOP_FIELD, 0, update_modified=False)
+				return
 			self.run_flagged(
 				self.amend_sales_order,
 				_("Back in WooCommerce, but the Sales Order could not be amended: {0}"),
 				finance=True,
 			)
 			if self.sales_order.docstatus == 2:
+				# The Sync Issues card counts its flag while the order is back (get_open_sync_issues)
+				self.sales_order.db_set(BACK_IN_SHOP_FIELD, 1, update_modified=False)
 				return
 
 		wc_order_status = normalise_status(self.woocommerce_order.status)
