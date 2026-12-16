@@ -798,13 +798,8 @@ class OrderImport(SynchroniseSalesOrder):
 		sales_order.flags.created_by_sync = True
 		if flt(sales_order.per_delivered) >= 100:
 			return False
+		# With the reservations that ERPNext's auto-reserve made when the order was submitted
 		self.close_sales_order()
-		# Closing leaves the reservations that ERPNext's auto-reserve made when the order was submitted
-		if frappe.db.exists(
-			"Stock Reservation Entry",
-			{"voucher_type": "Sales Order", "voucher_no": sales_order.name, "docstatus": 1},
-		):
-			sales_order.cancel_stock_reservation_entries(notify=False)
 		return True
 
 

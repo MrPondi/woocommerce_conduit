@@ -12,7 +12,7 @@ import re
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import frappe
 from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
@@ -1178,8 +1178,54 @@ class TestStatusActions(IntegrationTestCase):
 
 	def test_close(self):
 		sync = self.make()
-		sync.apply_status_actions({ACTION_CLOSE})
+		with patch.object(order_status, "get_open_stock_reservations", return_value=[]):
+			sync.apply_status_actions({ACTION_CLOSE})
 		sync.sales_order.update_status.assert_called_once_with("Closed")
+		sync.sales_order.cancel_stock_reservation_entries.assert_not_called()
+
+	def test_a_sales_order_that_reserves_stock_is_unreserved_before_it_is_closed(self):
+		# ERPNext refuses to close it while it reserves stock
+		sync = self.make()
+		with patch.object(order_status, "get_open_stock_reservations", return_value=["MAT-SRE-1"]) as get:
+			sync.apply_status_actions({ACTION_CLOSE})
+
+		get.assert_called_once_with("SAL-ORD-1")
+		self.assertEqual(
+			[
+				c
+				for c in sync.sales_order.mock_calls
+				if c[0] in ("cancel_stock_reservation_entries", "update_status")
+			],
+			[
+				call.cancel_stock_reservation_entries(sre_list=["MAT-SRE-1"], notify=False),
+				call.update_status("Closed"),
+			],
+		)
+
+	def test_only_the_reservations_that_hold_stock_are_cancelled(self):
+		def reserve(name, voucher_no="SAL-ORD-SRE-1", docstatus=1, delivered=0):
+			frappe.get_doc(
+				{
+					"doctype": "Stock Reservation Entry",
+					"name": name,
+					"voucher_type": "Sales Order",
+					"voucher_no": voucher_no,
+					"reserved_qty": 5,
+					"delivered_qty": delivered,
+					"docstatus": docstatus,
+				}
+			).db_insert()
+
+		reserve("SRE-TEST-HOLDS")
+		reserve("SRE-TEST-PART", delivered=2)
+		reserve("SRE-TEST-DELIVERED", delivered=5)
+		reserve("SRE-TEST-CANCELLED", docstatus=2)
+		reserve("SRE-TEST-OTHER", voucher_no="SAL-ORD-SRE-2")
+
+		self.assertEqual(
+			sorted(order_status.get_open_stock_reservations("SAL-ORD-SRE-1")),
+			["SRE-TEST-HOLDS", "SRE-TEST-PART"],
+		)
 
 	def test_skip_and_unknown_statuses_leave_the_order(self):
 		# Skip isn't active, and an empty set without a row is a status the map doesn't know
@@ -1212,7 +1258,10 @@ class TestStatusActions(IntegrationTestCase):
 		):
 			with self.subTest(values):
 				sync = self.make(**values)
-				with patch.object(frappe, "get_doc") as get_doc:
+				with (
+					patch.object(frappe, "get_doc") as get_doc,
+					patch.object(order_status, "get_open_stock_reservations", return_value=[]),
+				):
 					sync.apply_status_actions({ACTION_CANCEL})
 
 				get_doc.assert_not_called()

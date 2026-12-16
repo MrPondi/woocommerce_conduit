@@ -397,6 +397,26 @@ def flag_sales_order_issue(sales_order, message: str, *, finance: bool) -> None:
 		sales_order.db_set(values, update_modified=False)
 
 
+def get_open_stock_reservations(sales_order_name: str) -> list[str]:
+	"""
+	The submitted Stock Reservation Entries of a Sales Order that still hold stock, which ERPNext won't close it
+	with (`validate_no_reserved_stock`). Those delivered in full are left as they are.
+	"""
+	sre = frappe.qb.DocType("Stock Reservation Entry")
+	return (
+		frappe.qb.from_(sre)
+		.select(sre.name)
+		.where(
+			(sre.docstatus == 1)
+			& (sre.voucher_type == "Sales Order")
+			& (sre.voucher_no == sales_order_name)
+			& (sre.delivered_qty + sre.transferred_qty + sre.consumed_qty < sre.reserved_qty)
+		)
+		.orderby(sre.creation)
+		.run(pluck=True)
+	)
+
+
 class SalesOrderStatusMixin:
 	"""
 	What a WooCommerce status does to the Sales Order of an order that was synced before
@@ -488,8 +508,16 @@ class SalesOrderStatusMixin:
 			self.sales_order.update_status("Draft")
 
 	def close_sales_order(self) -> None:
-		if self.sales_order.docstatus == 1 and self.sales_order.status != "Closed":
-			self.sales_order.update_status("Closed")
+		"""
+		Close the Sales Order, once its Stock Reservation Entries that still hold stock are cancelled: ERPNext
+		refuses to close one that reserves stock, and an order the shop is done with reserves none
+		"""
+		sales_order = self.sales_order
+		if sales_order.docstatus != 1 or sales_order.status == "Closed":
+			return
+		if reservations := get_open_stock_reservations(sales_order.name):
+			sales_order.cancel_stock_reservation_entries(sre_list=reservations, notify=False)
+		sales_order.update_status("Closed")
 
 	def reopen_sales_order(self, status: str) -> None:
 		"""
