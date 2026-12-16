@@ -12,6 +12,16 @@ bench get-app $URL_OF_THIS_REPO --branch version-16
 bench install-app woocommerce_conduit
 ```
 
+### Before going live
+
+The shop has to be changed before this app runs against it in production:
+
+- **Bank transfers arrive `pending`, not `on-hold`.** WooCommerce's bank transfer (BACS) gateway sets `on-hold` by default (filter `woocommerce_bacs_process_payment_order_status`). In this app `on-hold` is a person's stop: its Sales Order is held, a payment doesn't release it, and no status is pushed over it.
+- **Unpaid bank transfer and cash on delivery orders are not cancelled automatically.** WooCommerce cancels unpaid `pending` orders after "Hold stock (minutes)" (filter `woocommerce_cancel_unpaid_order`).
+- **The customer still gets the bank details.** WooCommerce sends them in the on-hold email, and a `pending` order sends none.
+- **Bank transfers held in the shop today are moved to `pending`.**
+- **The server's Order Status Map is checked by hand** against the shop's statuses.
+
 ### Roadmap
 
 What is still to be built is in [ROADMAP.md](ROADMAP.md).
