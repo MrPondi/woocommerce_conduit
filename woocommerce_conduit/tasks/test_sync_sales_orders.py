@@ -25,12 +25,19 @@ from rq.timeouts import JobTimeoutException
 from woocommerce_conduit import endpoint
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import SKIPPED_FLAG, IntegrationsOffError
-from woocommerce_conduit.tasks import order_import, order_lines, order_status, sync_sales_orders
+from woocommerce_conduit.tasks import (
+	order_customer,
+	order_import,
+	order_lines,
+	order_status,
+	sync_sales_orders,
+)
 from woocommerce_conduit.tasks import sync as tasks_sync
 from woocommerce_conduit.tasks.field_map import LOGGED_PROBLEMS_FLAG
 from woocommerce_conduit.tasks.order_customer import (
 	clean_phone,
 	get_addresses_linking_to,
+	get_buyer_lock_name,
 	international_phone,
 	normalise_tax_id,
 )
@@ -541,18 +548,20 @@ class TestLockedSync(IntegrationTestCase):
 	Two syncs of one order, say a webhook's job and the form's button, mustn't both make its Sales Order
 	"""
 
-	def run_locked(self, sync_step, commit=True, request=False):
+	def run_locked(self, sync_step, commit=True, request=False, sync=None):
 		events = []
 
 		@contextmanager
 		def filelock(name, timeout):
-			events.append("lock")
+			# The order's lock, else another the sync holds (hold_lock)
+			label = "" if name.startswith("woocommerce_order_") else f" {name}"
+			events.append(f"lock{label}")
 			try:
 				yield
 			finally:
-				events.append("unlock")
+				events.append(f"unlock{label}")
 
-		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sync = sync or make_sync(woocommerce_order_name=f"{SERVER}~12")
 		with (
 			patch.object(sync_sales_orders, "filelock", filelock),
 			patch.object(sync_sales_orders, "commit_order_sync", side_effect=lambda: events.append("commit")),
@@ -582,6 +591,62 @@ class TestLockedSync(IntegrationTestCase):
 
 	def test_a_caller_with_work_of_its_own_commits_it_itself(self):
 		self.assertEqual(self.run_locked(lambda: None, commit=False), ["lock", "load", "sync", "unlock"])
+
+	def test_a_buyers_lock_is_held_until_the_last_commit(self):
+		# So the sync of the buyer's other order, waiting for it, finds the Customer this one made. It commits
+		# once it holds it, to read what the sync that held it before made.
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: sync.hold_lock("buyer"), sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "commit", "unlock buyer", "unlock"],
+		)
+		self.assertIsNone(sync.held_locks)
+
+	def test_a_sync_that_fails_lets_the_buyers_lock_go(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+
+		def fail():
+			sync.hold_lock("buyer")
+			raise ValueError("broken")
+
+		self.assertEqual(
+			self.run_locked(fail, sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "unlock buyer", "unlock", "raised"],
+		)
+
+	def test_an_import_commits_nothing_when_it_takes_the_buyers_lock(self):
+		# It has made the order's Items by then, which go with the whole order or not at all
+		importer = order_import.OrderImport(MagicMock(), f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: importer.hold_lock("buyer"), sync=importer),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "unlock buyer", "unlock"],
+		)
+
+	def test_nothing_is_locked_outside_a_locked_run(self):
+		# The fill_order_tax_id patch, which runs alone
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		with patch.object(sync_sales_orders, "filelock") as filelock:
+			sync.hold_lock("buyer")
+		filelock.assert_not_called()
+
+	def test_a_buyers_lock_is_by_tax_id_else_account_else_email(self):
+		by_tax_id = get_buyer_lock_name(SERVER, "PL 123-456-78-83", "ann", "ann@example.com")
+		# Whatever the shop and how the buyer wrote it, as the tax ID finds the Customer of any shop
+		self.assertEqual(by_tax_id, get_buyer_lock_name("two.example.com", "1234567883", None, None))
+
+		by_account = get_buyer_lock_name(SERVER, "", "ann", "ann@example.com")
+		self.assertNotEqual(by_account, by_tax_id)
+		# Usernames repeat across shops
+		self.assertNotEqual(by_account, get_buyer_lock_name("two.example.com", "", "ann", "ann@example.com"))
+
+		by_email = get_buyer_lock_name(SERVER, "", None, " Ann@Example.com ")
+		self.assertEqual(by_email, get_buyer_lock_name("two.example.com", None, None, "ann@example.com"))
+		self.assertNotIn(by_email, (by_account, by_tax_id))
+
+		self.assertIsNone(get_buyer_lock_name(SERVER, "", None, ""))
+		# A file name without personal data
+		for name in (by_tax_id, by_account, by_email):
+			self.assertRegex(name, r"^woocommerce_buyer_[0-9a-f]{32}$")
 
 	def test_the_jobs_and_the_form_commit_inside_the_lock(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
@@ -3482,12 +3547,14 @@ class TestCustomer(IntegrationTestCase):
 			.name
 		)
 
-	def run_step(self, customer_id=0, account=None, field_map=(), **values):
+	def run_step(self, customer_id=0, account=None, field_map=(), hold_lock=None, **values):
 		"""
 		The customer step of an order Ann Smith placed as a guest, unless `customer_id` names an account, which
 		`account` is (the shop no longer has it when None). `values` change the order's fields.
 		"""
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		if hold_lock:
+			sync.hold_lock = hold_lock
 		order = _dict(
 			{
 				"name": f"{SERVER}~12",
@@ -3555,6 +3622,24 @@ class TestCustomer(IntegrationTestCase):
 			(sync.billing_address, sync.contact),
 		)
 		self.assertEqual(sync.customer_issues, [])
+
+	def test_the_buyer_is_found_or_made_under_its_lock(self):
+		# Two orders of a new buyer synced at once would each find no Customer and make one
+		events = []
+		find_customer_by_email = order_customer.find_customer_by_email
+		with patch.object(
+			order_customer,
+			"find_customer_by_email",
+			side_effect=lambda *args: events.append("find") or find_customer_by_email(*args),
+		):
+			self.run_step(hold_lock=lambda name: events.append(name))
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "", None, "ann@example.com"), "find"])
+
+		events.clear()
+		self.run_step(
+			field_map=[TAX_ID_ROW], meta_data=nip("PL1234567883"), hold_lock=lambda name: events.append(name)
+		)
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "1234567883", None, None)])
 
 	def test_a_guest_goes_to_the_customer_of_its_email_which_keeps_what_it_had(self):
 		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")

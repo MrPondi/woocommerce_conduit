@@ -565,6 +565,8 @@ class OrderImport(SynchroniseSalesOrder):
 	# An imported order shipped long ago, and a flag would hold back its invoice: notes (a phone number ERPNext
 	# can't take, an Item without a price) are told in a comment on its Sales Order instead
 	flag_notes = False
+	# It has made the order's Items when it takes the buyer's lock, which it commits only with the whole order
+	commits_on_lock = False
 
 	def __init__(
 		self, order_import, woocommerce_order_name: str, serials: dict[str, list[str]] | None = None

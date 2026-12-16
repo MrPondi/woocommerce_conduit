@@ -26,8 +26,10 @@ a gift say, also gives its recipient a Contact at the shipping Address, which it
 parcel's label.
 """
 
+import hashlib
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 import frappe
@@ -66,6 +68,8 @@ GUEST_PREFIX = "Guest-"
 # account's username, or a guest's order, names the person's Customer, as the account and the email never find
 # a Customer with a tax ID.
 TAX_ID_PREFIX = "TaxID-"
+# The lock of a buyer's find-or-create (get_buyer_lock_name)
+BUYER_LOCK_PREFIX = "woocommerce_buyer_"
 # The fields an address of the order is compared with the Customer's Addresses by
 ADDRESS_KEY_FIELDS = ("address_line1", "address_line2", "city", "state", "pincode", "country", "phone")
 # What Frappe refuses in a phone field: all but digits, spaces and `+-_,.*#()` (PHONE_NUMBER_PATTERN)
@@ -369,6 +373,23 @@ def get_account_identifier(account: dict | None, buyer) -> str | None:
 	return f"{email}-{buyer.company}" if buyer.company else email
 
 
+def get_buyer_lock_name(woocommerce_server: str, tax_id, account: str | None, email) -> str | None:
+	"""
+	The lock of a buyer's Customer, which the sync holds while it finds or makes it: by the normalised tax ID,
+	else by the account in its shop, as usernames repeat across shops, else by the lower-cased email. Hashed,
+	so the lock file's name holds no personal data. None when the order has none of them.
+	"""
+	if tax_id:
+		key = "tax_id:" + normalise_tax_id(tax_id)
+	elif account:
+		key = f"account:{woocommerce_server}:{account}"
+	elif email := cstr(email).strip().lower():
+		key = "email:" + email
+	else:
+		return None
+	return BUYER_LOCK_PREFIX + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def get_order_data(order) -> dict:
 	"""
 	The order as the WooCommerce Order doctype has it, its JSON fields decoded, for the paths of the Customer
@@ -588,6 +609,8 @@ class SalesOrderCustomerMixin:
 	contact: str | None
 	# The Contact of the person the order is shipped to, when that isn't the buyer
 	recipient_contact: str | None
+	# Takes a lock until the sync of the order is done (SynchroniseSalesOrder.hold_lock)
+	hold_lock: Callable[[str], None]
 
 	def create_or_link_customer_and_address(self) -> str | None:
 		"""
@@ -641,6 +664,10 @@ class SalesOrderCustomerMixin:
 				avatar_url = (account or {}).get("avatar_url")
 
 		server = order.woocommerce_server
+		# Two orders of a new buyer synced at once would each find no Customer and make one
+		if lock_name := get_buyer_lock_name(server, buyer.tax_id, identifier, buyer.email):
+			self.hold_lock(lock_name)
+
 		# An account no row names, whose Customer is found by email and then gets the account's row
 		account_by_email = False
 		if buyer.tax_id:

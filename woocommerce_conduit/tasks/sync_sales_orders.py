@@ -1,6 +1,7 @@
 import json
 import re
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 
 import frappe
@@ -260,6 +261,12 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	# Notes, what a person should see though the order isn't wrong (a phone number ERPNext can't take, an Item
 	# without a price), are flagged on the new Sales Order, so whoever ships the order sees them
 	flag_notes = True
+	# Whether a sync that may commit commits when it takes another lock (hold_lock), to read what the sync that
+	# held it made. The sync makes nothing before it takes the buyer's lock.
+	commits_on_lock = True
+	# The locks held until the order's lock is let go, while run_locked runs
+	held_locks: ExitStack | None = None
+	commit_on_lock = False
 
 	def __init__(
 		self,
@@ -346,7 +353,14 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 
 		# Everything the sync makes or saves for the order is made in here: its Sales Order, an amendment, the
 		# Order Import's invoice and Delivery Note. ERPNext writes no Item Prices from their lines.
-		with filelock(self.get_lock_name(), timeout=120), without_item_price_writes():
+		# The locks the sync takes besides (hold_lock) are let go after its last commit, before the order's
+		with (
+			filelock(self.get_lock_name(), timeout=120),
+			without_item_price_writes(),
+			ExitStack() as held_locks,
+		):
+			self.held_locks = held_locks
+			self.commit_on_lock = commit and self.commits_on_lock
 			if commit:
 				commit_order_sync()
 			try:
@@ -363,6 +377,22 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 				)
 				frappe.log_error("WooCommerce Error", error_message)
 				raise
+			finally:
+				self.held_locks = None
+
+	def hold_lock(self, lock_name: str) -> None:
+		"""
+		Take another lock, held until the order's lock is let go, after the sync's last commit, so a sync that
+		waits for it sees what this one made: a buyer's, so two orders of a new buyer synced at once don't make
+		two Customers. A sync that may commit (a job's, the form's) commits once it holds it, as REPEATABLE READ
+		would show it the database as of its first read, maybe before the sync that held the lock committed.
+		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken.
+		"""
+		if self.held_locks is None:
+			return
+		self.held_locks.enter_context(filelock(lock_name, timeout=120))
+		if self.commit_on_lock:
+			commit_order_sync()
 
 	def load_orders(self):
 		if self.woocommerce_order_name:
