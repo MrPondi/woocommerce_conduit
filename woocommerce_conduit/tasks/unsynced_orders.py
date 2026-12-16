@@ -19,6 +19,7 @@ from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
 	get_notified_users,
 	is_queued_or_running,
+	logs_its_errors,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	MAX_ORDERS_PER_SYNC,
@@ -53,6 +54,7 @@ RETRY_JOB_ID = "woocommerce_unsynced_order_retry"
 RETRY_JOB_TIMEOUT = 1500
 
 
+@logs_its_errors
 def enqueue_unsynced_order_retry() -> None:
 	"""
 	Scheduler, every 15 minutes: a pass of retry_unsynced_orders on the long queue, as it may read thousands of

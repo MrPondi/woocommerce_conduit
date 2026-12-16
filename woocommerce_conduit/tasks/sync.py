@@ -1,3 +1,4 @@
+import functools
 import html
 import re
 from contextlib import contextmanager
@@ -147,6 +148,26 @@ def is_queued_or_running(job_id: str) -> bool:
 	either of its ids
 	"""
 	return any(is_job_enqueued(job) for job in get_job_ids(job_id))
+
+
+def logs_its_errors(function):
+	"""
+	For an entry point the scheduler runs on a cron: Frappe keeps no Scheduled Job Log of a Cron job type, so an
+	error it raises would be written nowhere. It goes to the Error Log, deferred, as the scheduler rolls the
+	job's transaction back, and is raised again.
+	"""
+
+	@functools.wraps(function)
+	def wrapper(*args, **kwargs):
+		try:
+			return function(*args, **kwargs)
+		except Exception:
+			frappe.log_error(
+				f"WooCommerce Error: {function.__name__}", frappe.get_traceback(), defer_insert=True
+			)
+			raise
+
+	return wrapper
 
 
 def enqueue_after_commit_unless_queued(method: str, job_id: str, **kwargs):

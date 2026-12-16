@@ -14,6 +14,7 @@ from woocommerce_conduit.tasks.sync import (
 	enqueue_unless_queued,
 	is_queued_or_running,
 	item_price_updates_ticked,
+	logs_its_errors,
 	warn_of_price_updates,
 	without_item_price_writes,
 )
@@ -254,6 +255,47 @@ class TestEnqueueUnlessQueued(IntegrationTestCase):
 				self.assertTrue(is_queued_or_running("push::MUG-1"))
 		with patch.object(sync, "is_job_enqueued", return_value=False):
 			self.assertFalse(is_queued_or_running("push::MUG-1"))
+
+
+def fail_on_cron():
+	raise ValueError("broken")
+
+
+class TestCronEntryPoints(IntegrationTestCase):
+	def test_an_error_is_logged_and_raised_again(self):
+		# Frappe keeps no Scheduled Job Log of a Cron job type
+		with patch.object(frappe, "log_error") as log_error, self.assertRaises(ValueError):
+			logs_its_errors(fail_on_cron)()
+
+		log_error.assert_called_once()
+		self.assertIn("fail_on_cron", log_error.call_args.args[0])
+		self.assertIn("broken", log_error.call_args.args[1])
+		# The scheduler rolls the job back
+		self.assertTrue(log_error.call_args.kwargs["defer_insert"])
+
+	def test_a_job_that_works_logs_nothing(self):
+		with patch.object(frappe, "log_error") as log_error:
+			self.assertEqual(logs_its_errors(lambda: 7)(), 7)
+		log_error.assert_not_called()
+
+	def test_every_cron_entry_point_logs_its_errors(self):
+		for methods in hooks.scheduler_events["cron"].values():
+			for method in methods:
+				with self.subTest(method):
+					function = frappe.get_attr(method)
+					# The wrapper's code, as functools.wraps gives it the wrapped function's name
+					self.assertIs(function.__code__, logs_its_errors(fail_on_cron).__code__)
+
+	def test_the_check_waits_for_the_commit(self):
+		with (
+			patch.object(frappe.db, "after_commit") as after_commit,
+			patch.object(sync, "enqueue_unless_queued") as enqueue,
+		):
+			enqueue_after_commit_unless_queued("app.method", job_id="push::MUG-1", item_code="MUG-1")
+			enqueue.assert_not_called()
+			after_commit.add.call_args.args[0]()
+
+		enqueue.assert_called_once_with("app.method", "push::MUG-1", item_code="MUG-1")
 
 
 class TestUnescapeText(IntegrationTestCase):

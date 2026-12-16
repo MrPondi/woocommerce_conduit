@@ -31,7 +31,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_status_to_push,
 	pushes_statuses,
 )
-from woocommerce_conduit.tasks.sync import is_queued_or_running
+from woocommerce_conduit.tasks.sync import is_queued_or_running, logs_its_errors
 from woocommerce_conduit.tasks.sync_sales_orders import has_replacement, is_order_sync_paused
 
 # How long a push is tried, from when it could first be. The shop may have moved on by then.
@@ -43,6 +43,7 @@ RETRY_INTERVAL = timedelta(minutes=55)
 TRIED_KEY = "woocommerce_status_push_tried::{}"
 
 
+@logs_its_errors
 def push_due_statuses() -> None:
 	"""
 	Scheduler, every 10 minutes: push the statuses still owed (see the module)
