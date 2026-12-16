@@ -66,7 +66,21 @@ function sync_with_woocommerce(frm, method, freeze_message) {
 		args: { item_code: frm.doc.name },
 		freeze: true,
 		freeze_message: freeze_message,
-		callback: () => {
+		callback: (r) => {
+			if (r.message && r.message.queued) {
+				// A template with many variants is pushed in the background
+				frappe.show_alert(
+					{
+						message: __(
+							"The prices of {0} and its {1} variants are being pushed in the background. The Error Log names those that fail.",
+							[frm.doc.name, r.message.variants]
+						),
+						indicator: "blue",
+					},
+					10
+				);
+				return;
+			}
 			frappe.show_alert(
 				{ message: __("Sync completed successfully"), indicator: "green" },
 				5

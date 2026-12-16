@@ -563,6 +563,38 @@ class TestDailyPricePush(IntegrationTestCase):
 			sync_item_price_to_woocommerce("MUG-1")
 		self.assertEqual(run.call_args.kwargs, {"item_code": "MUG-1", "include_missing": True})
 
+	def push_from_the_form(self, variants: int):
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch("frappe.has_permission", return_value=True),
+			patch.object(frappe.db, "count", return_value=variants),
+			patch.object(sync_item_prices, "enqueue_unless_queued") as enqueue,
+			patch.object(sync_item_prices, "run_item_price_sync", return_value=PushResult(written=1)) as run,
+		):
+			result = sync_item_price_to_woocommerce("MOWER")
+		return result, enqueue, run
+
+	def test_a_template_with_few_variants_is_pushed_in_the_request(self):
+		result, enqueue, run = self.push_from_the_form(sync_item_prices.MAX_VARIANTS_PUSHED_IN_REQUEST)
+
+		self.assertIsNone(result)
+		enqueue.assert_not_called()
+		run.assert_called_once_with(item_code="MOWER", include_missing=True)
+
+	def test_a_template_with_many_variants_is_pushed_in_a_job_the_form_is_told_of(self):
+		variants = sync_item_prices.MAX_VARIANTS_PUSHED_IN_REQUEST + 1
+		result, enqueue, run = self.push_from_the_form(variants)
+
+		self.assertEqual(result, {"queued": True, "variants": variants})
+		run.assert_not_called()
+		# The hook's job id, so a job of the hook still waiting takes it along
+		enqueue.assert_called_once_with(
+			"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
+			"woocommerce_price_sync::MOWER",
+			item_code="MOWER",
+			include_missing=True,
+		)
+
 	def push(self, written: int):
 		server = _dict(
 			name="one.example.com",

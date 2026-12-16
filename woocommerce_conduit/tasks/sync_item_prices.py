@@ -16,6 +16,7 @@ from woocommerce_conduit.tasks.product_push import PushResult, push_to_products,
 from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
 	enqueue_after_commit_unless_queued,
+	enqueue_unless_queued,
 	get_notified_users,
 	get_sales_units,
 )
@@ -109,7 +110,7 @@ def update_item_price_for_woocommerce_item_from_hook(doc, method=None):
 	# Only the name goes in the job. It runs after the commit, so it reads the saved price.
 	enqueue_after_commit_unless_queued(
 		"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
-		job_id=f"woocommerce_price_sync::{doc.item_code}",
+		job_id=get_price_sync_job_id(doc.item_code),
 		item_code=doc.item_code,
 	)
 
@@ -142,20 +143,43 @@ def run_item_price_sync_in_background():
 		frappe.enqueue(run_item_price_sync, queue="long", timeout=1800, item_codes=list(item_codes_of_job))
 
 
+# How many variants a template's push from the Item form pushes in the request, past which it is a job
+MAX_VARIANTS_PUSHED_IN_REQUEST = 10
+
+
 @frappe.whitelist(methods=["POST"])
-def sync_item_price_to_woocommerce(item_code: str):
+def sync_item_price_to_woocommerce(item_code: str) -> dict | None:
 	"""
-	Push one Item's prices to WooCommerce, from the Item form
+	Push one Item's prices to WooCommerce, from the Item form. A template's goes with its variants
+	(run_item_price_sync), in a job of the Item Price hook's when it has more than MAX_VARIANTS_PUSHED_IN_REQUEST,
+	which the form is told of: `{"queued": True, "variants": n}`.
 	"""
 	frappe.has_permission("Item", "write", doc=item_code, throw=True)
 	if not price_sync_is_enabled():
 		frappe.throw(_("Price sync is not enabled on any WooCommerce Server"))
 	check_integrations_live()
-	# A person's push tries the products the shop had no more, too
+	variants = frappe.db.count("Item", {"variant_of": item_code})
+	if variants > MAX_VARIANTS_PUSHED_IN_REQUEST:
+		# A person's push tries the products the shop had no more, too
+		enqueue_unless_queued(
+			"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
+			get_price_sync_job_id(item_code),
+			item_code=item_code,
+			include_missing=True,
+		)
+		return {"queued": True, "variants": variants}
 	result = run_item_price_sync(item_code=item_code, include_missing=True)
 	throw_unpushed(
 		item_code, result, _("The prices of {0} could not be pushed to {1}. The Error Log says why.")
 	)
+	return None
+
+
+def get_price_sync_job_id(item_code: str) -> str:
+	"""
+	The id of the job that pushes an Item's prices, of the hook and the Item form alike
+	"""
+	return f"woocommerce_price_sync::{item_code}"
 
 
 def run_item_price_sync(
