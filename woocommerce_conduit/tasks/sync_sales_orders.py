@@ -15,7 +15,7 @@ from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.customer_tax_id import follow_tax_id_change
+from woocommerce_conduit.tasks.customer_tax_id import follow_tax_id_change, hold_tax_id_lock
 from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
@@ -593,6 +593,10 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		"""
 		if not self.woocommerce_order or not self.sales_order:
 			return
+
+		# Before anything is written: a sync that may commit commits when it takes a lock, and nothing of the
+		# pull may be committed before all of it is done
+		hold_tax_id_lock(self)
 
 		# Asked before the new status is written over the one the Sales Order last saw
 		came_back = self.came_back(active)

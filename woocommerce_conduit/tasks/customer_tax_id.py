@@ -12,13 +12,16 @@ import frappe
 from frappe import _
 from frappe.utils import cstr
 
+from woocommerce_conduit.tasks.field_map import get_target_fieldname
 from woocommerce_conduit.tasks.order_customer import (
+	FOLLOWED_FIELD,
 	clean_tax_id,
 	find_customer_by_tax_id,
 	get_buyer_lock_name,
 	get_tax_id_issue,
 	is_refused_tax_id,
 	normalise_tax_id,
+	tax_id_key,
 )
 from woocommerce_conduit.tasks.order_status import get_order_invoices
 from woocommerce_conduit.tasks.sync import without_item_price_writes
@@ -274,15 +277,83 @@ def move_sales_order(sales_order, sync) -> str:
 	return amendment.name
 
 
+def get_followed_key(sales_order) -> str:
+	"""
+	The order tax ID the Sales Order's pulls dealt with last (FOLLOWED_FIELD), else, on a Sales Order made before
+	it was kept, the one it was made with
+	"""
+	return sales_order.get(FOLLOWED_FIELD) or tax_id_key(sales_order.get("woocommerce_tax_id"))
+
+
+def reads_tax_id(woocommerce_server: str) -> bool:
+	"""
+	Whether the server's Customer Field Map reads a tax ID, without which the sync never knows one
+	"""
+	server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	return any(get_target_fieldname(row) == "tax_id" for row in server.get("customer_field_map") or [])
+
+
+def get_tax_id_to_follow(sync) -> str:
+	"""
+	The order's valid tax ID, when a pull of its Sales Order may give it to a Customer or move the Sales Order to
+	one with it (follow_tax_id_change): it isn't the one the Sales Order was made with, nor the one its pulls,
+	or a person's amendment, dealt with already. Else empty.
+	"""
+	sales_order = sync.sales_order
+	if not reads_tax_id(sales_order.woocommerce_server):
+		return ""
+	values, _typed = sync.get_customer_values()
+	tax_id = cstr(values.get("tax_id"))
+	key = tax_id_key(tax_id)
+	if not tax_id or key in (
+		tax_id_key(sales_order.get("woocommerce_tax_id")),
+		get_followed_key(sales_order),
+	):
+		return ""
+	return tax_id
+
+
+def hold_tax_id_lock(sync) -> None:
+	"""
+	Take the lock of the tax ID a pull may follow (get_tax_id_to_follow), before the pull writes anything: a
+	job's or the form's sync commits when it takes a lock (hold_lock), and a commit halfway through the pull
+	would store its status and sync hash while the steps after it (the lines, the cancel, close or hold of a new
+	status) are still to be done, which a later pull then wouldn't do. follow_tax_id_change takes no lock itself,
+	and move_sales_order's lookup of the Customer finds this one held.
+	"""
+	if not (tax_id := get_tax_id_to_follow(sync)):
+		return
+	if lock_name := get_buyer_lock_name(sync.sales_order.woocommerce_server, tax_id, None, None):
+		sync.hold_lock(lock_name)
+
+
+def find_disabled_customers(tax_id: str) -> list[str]:
+	"""
+	The disabled Customers with this tax ID, however it is written, which the order lookups don't find
+	"""
+	key = normalise_tax_id(tax_id)
+	customers = frappe.get_all(
+		"Customer", filters={"disabled": 1, "tax_id": ["is", "set"]}, fields=["name", "tax_id"]
+	)
+	return [row.name for row in customers if normalise_tax_id(row.tax_id) == key]
+
+
 def follow_tax_id_change(sync) -> None:
 	"""
 	A pull of an order seen before, whose tax ID isn't the one its Sales Order was made with (get_tax_id_change):
 	the buyer asked for a company's invoice after placing it, say, and the shop's staff added its tax ID. `sync`
-	is the SynchroniseSalesOrder of the pull, with its Sales Order and order loaded.
+	is the SynchroniseSalesOrder of the pull, with its Sales Order and order loaded, which holds the tax ID's lock
+	already (hold_tax_id_lock, in update_sales_order).
+
+	A pull acts on a change of the order's tax ID once, and keeps it in FOLLOWED_FIELD: a later pull with the same
+	one does nothing more, whatever a person made of it since (an amendment for another Customer, a flag marked
+	as dealt with). Only another tax ID on the order starts it again.
 	- The Sales Order's Customer has the order's tax ID, or has none when the order has none: a person moved it
 	  there (Cancel, Amend for that Customer). It takes the tax ID, and nothing is flagged.
 	- A tax ID taken away, or one that isn't valid: flagged, as whose order it is is for a person to say.
 	- A submitted Sales Invoice bills it: flagged, as the invoice was issued to the Customer it has.
+	- Only a disabled Customer has the new tax ID: flagged, naming it, as the lookups don't find it and the tax ID
+	  would get a second Customer.
 	- Its Customer has no other Sales Order of a shop order placed with the tax ID it has (none, for a person's),
 	  and no other Customer has the new one: the Customer is given the tax ID, and the order's company name when
 	  it has one, which makes it the company's (give_customer_tax_id). Noted, without holding the invoice.
@@ -295,11 +366,15 @@ def follow_tax_id_change(sync) -> None:
 		return
 	values, typed = sync.get_customer_values()
 	tax_id = cstr(values.get("tax_id"))
-	# Kept as it was typed before the sync took only a valid one
-	if normalise_tax_id(tax_id) == normalise_tax_id(clean_tax_id(sales_order.get("woocommerce_tax_id"))):
+	key = tax_id_key(tax_id)
+	if key == tax_id_key(sales_order.get("woocommerce_tax_id")):
 		# The same tax ID, and what the buyer typed isn't one
 		sync.flag_sync_issue(issue, finance=True)
 		return
+	if key == get_followed_key(sales_order):
+		return
+	# Whatever comes of it, a flag included, and before a move, whose amendment copies it
+	sales_order.db_set(FOLLOWED_FIELD, key, update_modified=False)
 
 	customer_tax_id = frappe.db.get_value("Customer", sales_order.customer, "tax_id")
 	if normalise_tax_id(customer_tax_id) == normalise_tax_id(tax_id):
@@ -315,13 +390,18 @@ def follow_tax_id_change(sync) -> None:
 		return
 
 	server = sales_order.woocommerce_server
-	# Another order's sync may give a Customer the tax ID, or make one with it, meanwhile
-	if lock_name := get_buyer_lock_name(server, tax_id, None, None):
-		sync.hold_lock(lock_name)
+	owner = find_customer_by_tax_id(server, tax_id)
+	if not owner and (disabled := find_disabled_customers(tax_id)):
+		sync.flag_sync_issue(
+			_(
+				"{0}. Customer {1}, which is disabled, has that tax ID, so the Sales Order wasn't moved nor its"
+				" Customer given it"
+			).format(issue, ", ".join(disabled)),
+			finance=True,
+		)
+		return
 	others = [row for row in get_shop_sales_orders([sales_order.customer]) if row.name != sales_order.name]
-	if not get_moved_off_tax_id(others, customer_tax_id, tax_id) and not find_customer_by_tax_id(
-		server, tax_id
-	):
+	if not owner and not get_moved_off_tax_id(others, customer_tax_id, tax_id):
 		step = lambda: give_customer_tax_id(sync, tax_id, customer_tax_id)  # noqa: E731
 		failure = _("its Customer could not be given it: {0}")
 	elif reason := get_unmovable_reason(sales_order):
@@ -395,17 +475,22 @@ def move_to_order_customer(sync) -> None:
 
 def take_customer_tax_id(doc, method=None) -> None:
 	"""
-	Sales Order validate: a person's amendment of a shop order's Sales Order for another Customer, made as its
-	order's tax ID changed, is placed with the tax ID of the Customer they picked rather than the one it copied,
-	and with the copied one again when they pick the amended Sales Order's Customer back. The next pull flags it
-	if the order doesn't have that tax ID (follow_tax_id_change).
+	Sales Order validate: a person's amendment of a shop order's Sales Order for another Customer is placed with
+	the tax ID of the Customer they picked rather than the one it copied, and with the copied one again when they
+	pick the amended Sales Order's Customer back. The person decided about the order's tax ID the amended Sales
+	Order knew (get_followed_key), say that a NIP the buyer typed by mistake makes no company's order, so a pull
+	leaves the amendment as it is while the order has that tax ID: only another one on the order is followed
+	(follow_tax_id_change).
 	"""
 	if doc.flags.created_by_sync or not doc.amended_from or doc.docstatus == 2:
 		return
 	if not (doc.get("woocommerce_server") and doc.get("woocommerce_id")):
 		return
 	amended = frappe.db.get_value(
-		"Sales Order", doc.amended_from, ["customer", "woocommerce_tax_id"], as_dict=True
+		"Sales Order",
+		doc.amended_from,
+		["customer", "woocommerce_tax_id", FOLLOWED_FIELD],
+		as_dict=True,
 	)
 	if not amended:
 		return
@@ -413,3 +498,4 @@ def take_customer_tax_id(doc, method=None) -> None:
 		doc.woocommerce_tax_id = amended.woocommerce_tax_id
 	else:
 		doc.woocommerce_tax_id = clean_tax_id(frappe.db.get_value("Customer", doc.customer, "tax_id"))
+	doc.woocommerce_tax_id_followed = get_followed_key(amended)

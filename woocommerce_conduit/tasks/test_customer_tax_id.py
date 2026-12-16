@@ -15,13 +15,14 @@ from woocommerce_conduit.tasks.customer_tax_id import (
 	move_sales_order,
 	validate_merge,
 )
-from woocommerce_conduit.tasks.order_customer import clean_tax_id, normalise_tax_id
+from woocommerce_conduit.tasks.order_customer import clean_tax_id, get_buyer_lock_name, normalise_tax_id
 from woocommerce_conduit.tasks.test_sync_sales_orders import SERVER, TAX_ID_ROW, make_server, make_sync, nip
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 
 # A NIP with its check digit right, which the tests' companies have
 NIP = "1234567883"
 OTHER_NIP = "5260250995"
+THIRD_NIP = "9512345675"
 
 
 def make_wc_order(order_id="31", **values) -> _dict:
@@ -731,9 +732,29 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		sync = self.make_sync(meta_data=nip(tax_id) if tax_id else "[]", **order_values)
 		sync.sales_order = frappe.get_doc("Sales Order", name)
 		sync.sales_order.flags.created_by_sync = True
+		# update_sales_order holds the tax ID's lock already (hold_tax_id_lock): a lock taken here would commit
+		sync.hold_lock = MagicMock()
 		with patch.object(frappe, "log_error") as self.log_error:
 			customer_tax_id.follow_tax_id_change(sync)
+		# A move's lookup of the Customer asks for it again, and the pull holds it
+		held = get_buyer_lock_name(SERVER, tax_id, None, None)
+		self.assertEqual({call.args[0] for call in sync.hold_lock.call_args_list} - {held}, set())
 		return sync
+
+	def amend_for(self, name, customer) -> str:
+		"""
+		A person's amendment of the Sales Order for another Customer, as the form's Cancel and Amend make it
+		"""
+		sales_order = frappe.get_doc("Sales Order", name)
+		sales_order.flags.created_by_sync = True
+		sales_order.cancel()
+		amendment = frappe.copy_doc(sales_order)
+		amendment.amended_from = name
+		amendment.docstatus = 0
+		amendment.customer = customer
+		amendment.insert()
+		amendment.submit()
+		return amendment.name
 
 	def sales_order(self, name) -> _dict:
 		return frappe.db.get_value(
@@ -818,12 +839,20 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		self.assertEqual(self.sales_order(name).woocommerce_tax_id, OTHER_NIP)
 
 	def test_a_draft_invoice_does_not_stop_it(self):
-		name = self.make_sales_order(self.person)
-		self.link_invoice(name, 0)
+		from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
 
-		self.pull(name)
+		name = self.make_sales_order(self.person)
+		invoice = make_sales_invoice(name)
+		invoice.insert()
+		self.assertIsNone(invoice.tax_id)
+
+		self.pull(name, billing_company="Ann's Firm")
 
 		self.assertEqual(self.customer(self.person).tax_id, OTHER_NIP)
+		# It takes the Customer's new name and tax ID when it is saved again
+		invoice.reload()
+		invoice.save()
+		self.assertEqual((invoice.tax_id, invoice.customer_name), (OTHER_NIP, "Ann's Firm"))
 
 	def test_an_invoiced_order_is_only_flagged(self):
 		name = self.make_sales_order(self.person)
@@ -979,3 +1008,165 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		self.pull(amendment.name, tax_id=NIP)
 		values = self.sales_order(amendment.name)
 		self.assertEqual((values.woocommerce_tax_id, values.woocommerce_sync_issue), (NIP, None))
+
+	def test_a_nip_typed_by_mistake_stays_off_the_customer_a_person_picked(self):
+		# The sync made the order a company's; a person amended it for the buyer, who has no company
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value(
+			"Sales Order", name, {"woocommerce_tax_id": NIP, "woocommerce_tax_id_followed": NIP}
+		)
+		amendment = self.amend_for(name, self.person)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Sales Order", amendment, ["woocommerce_tax_id", "woocommerce_tax_id_followed"]
+			),
+			("", NIP),
+		)
+
+		for _pull in range(3):
+			sync = self.pull(amendment, tax_id=NIP)
+			self.assertEqual(sync.sales_order.name, amendment)
+
+		values = self.sales_order(amendment)
+		self.assertEqual(
+			(values.docstatus, values.customer, values.woocommerce_tax_id, values.woocommerce_sync_issue),
+			(1, self.person, "", None),
+		)
+		self.assertIsNone(self.customer(self.person).tax_id)
+
+		# Another tax ID on the order is followed again
+		self.pull(amendment, tax_id=OTHER_NIP)
+		self.assertEqual(self.customer(self.person).tax_id, OTHER_NIP)
+
+	def test_a_sales_order_made_before_the_record_was_kept_is_amended_so_too(self):
+		# Nothing in woocommerce_tax_id_followed: the tax ID it was made with stands in for it
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", NIP)
+		amendment = self.amend_for(name, self.person)
+
+		self.pull(amendment, tax_id=NIP)
+
+		self.assertEqual(self.sales_order(amendment).customer, self.person)
+		self.assertIsNone(self.customer(self.person).tax_id)
+
+	def test_a_tax_id_changed_twice_is_followed_each_time(self):
+		name = self.make_sales_order(self.person)
+
+		self.pull(name)
+		self.pull(name)
+		self.assertEqual(self.customer(self.person).tax_id, OTHER_NIP)
+
+		self.pull(name, tax_id=THIRD_NIP)
+
+		self.assertEqual(self.customer(self.person).tax_id, THIRD_NIP)
+		values = frappe.db.get_value(
+			"Sales Order", name, ["woocommerce_tax_id", "woocommerce_tax_id_followed"], as_dict=True
+		)
+		self.assertEqual(
+			(values.woocommerce_tax_id, values.woocommerce_tax_id_followed), (THIRD_NIP, THIRD_NIP)
+		)
+
+	def test_a_flag_a_person_dealt_with_stays_dealt_with(self):
+		name = self.make_sales_order(self.person)
+		self.link_invoice(name, 1)
+		self.pull(name)
+		flagged = self.sales_order(name).woocommerce_sync_issue
+		frappe.db.set_value(
+			"Sales Order",
+			name,
+			{
+				"woocommerce_sync_issue_checked_by": "Administrator",
+				"woocommerce_sync_issue_checked_on": "2026-12-16 10:00:00",
+			},
+		)
+
+		self.pull(name)
+
+		values = frappe.db.get_value(
+			"Sales Order", name, ["woocommerce_sync_issue", "woocommerce_sync_issue_checked_on"], as_dict=True
+		)
+		self.assertEqual(values.woocommerce_sync_issue, flagged)
+		self.assertIsNotNone(values.woocommerce_sync_issue_checked_on)
+
+	def test_a_tax_id_only_a_disabled_customer_has_is_flagged(self):
+		old = insert_customer("_Test WC Old Firm", tax_id=OTHER_NIP, disabled=1)
+		name = self.make_sales_order(self.person)
+
+		sync = self.pull(name)
+
+		self.assertIsNone(self.customer(self.person).tax_id)
+		self.assertEqual(sync.sales_order.name, name)
+		values = self.sales_order(name)
+		self.assertEqual((values.docstatus, values.customer), (1, self.person))
+		self.assertIn(f"Customer {old}, which is disabled, has that tax ID", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+
+	def test_a_new_sales_order_records_the_tax_id_it_was_made_with(self):
+		sync = self.make_sync(meta_data=nip(OTHER_NIP))
+		sync.order_tax_id = OTHER_NIP
+		sync.customer = _dict(name=self.person)
+		sync.billing_address = sync.shipping_address = sync.recipient_contact = sync.contact = None
+		sales_order = _dict()
+
+		sync.set_customer_in_sales_order(sales_order)
+
+		self.assertEqual(sales_order.woocommerce_tax_id_followed, OTHER_NIP)
+		sync.order_tax_id = ""
+		sync.set_customer_in_sales_order(sales_order)
+		self.assertEqual(sales_order.woocommerce_tax_id_followed, "-")
+
+
+class TestTaxIdLock(SalesOrderCase):
+	"""
+	The lock of a tax ID a pull may follow is taken before the pull writes anything (review R-11)
+	"""
+
+	def lock_taken(self, tax_id, **values) -> list:
+		self.orders = getattr(self, "orders", 40) + 1
+		name = self.make_sales_order(self.firm, woocommerce_id=str(self.orders))
+		if values:
+			frappe.db.set_value("Sales Order", name, values)
+		sync = self.make_sync(meta_data=nip(tax_id) if tax_id else "[]")
+		sync.sales_order = frappe.get_doc("Sales Order", name)
+		sync.hold_lock = MagicMock()
+		customer_tax_id.hold_tax_id_lock(sync)
+		return [call.args[0] for call in sync.hold_lock.call_args_list]
+
+	def test_only_a_tax_id_a_pull_may_follow_is_locked(self):
+		self.assertEqual(self.lock_taken(OTHER_NIP), [get_buyer_lock_name(SERVER, OTHER_NIP, None, None)])
+		# The one it was made with, none, or one dealt with already
+		self.assertEqual(self.lock_taken(NIP, woocommerce_tax_id=NIP), [])
+		self.assertEqual(self.lock_taken(None), [])
+		self.assertEqual(self.lock_taken(OTHER_NIP, woocommerce_tax_id_followed=OTHER_NIP), [])
+
+	def test_the_pull_takes_it_before_its_first_write(self):
+		events = []
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~31")
+		sync.sales_order = MagicMock(
+			docstatus=1,
+			customer="Ann Smith",
+			woocommerce_status="processing",
+			woocommerce_sync_issue=None,
+			flags=_dict(),
+		)
+		sync.sales_order.db_set.side_effect = lambda *args, **kwargs: events.append("write")
+		sync.woocommerce_order = make_wc_order(
+			status="processing",
+			customer_note=None,
+			payment_method="bacs",
+			payment_method_title="Transfer",
+			woocommerce_date_modified="2026-10-30T10:00:00",
+			meta_data=nip(OTHER_NIP),
+		)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=make_server(customer_field_map=[TAX_ID_ROW])),
+			patch.object(sync, "update_sales_order_items"),
+			patch.object(
+				sync_sales_orders, "hold_tax_id_lock", side_effect=lambda sync: events.append("lock")
+			),
+			patch.object(sync_sales_orders, "follow_tax_id_change"),
+		):
+			sync.update_sales_order(frozenset(), active=True)
+
+		self.assertEqual(events[0], "lock")
+		self.assertIn("write", events)

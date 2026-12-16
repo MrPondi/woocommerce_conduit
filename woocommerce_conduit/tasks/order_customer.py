@@ -138,6 +138,23 @@ def normalise_tax_id(tax_id) -> str:
 	return re.sub(r"^[A-Z]{2}(?=\d)", "", key)
 
 
+# The order's tax ID a pull of the Sales Order last followed or flagged, or that a person's amendment for another
+# Customer decided about (tax_id_key), so a pull acts on a change of the order's tax ID once
+# (customer_tax_id.follow_tax_id_change). Set on create, as the order's tax ID then.
+FOLLOWED_FIELD = "woocommerce_tax_id_followed"
+# What tax_id_key gives for no tax ID, as an empty field says nothing was recorded
+NO_TAX_ID_KEY = "-"
+
+
+def tax_id_key(tax_id) -> str:
+	"""
+	A tax ID as the order tax ID a pull dealt with is kept and compared (FOLLOWED_FIELD): normalised, as a valid
+	one (clean_tax_id), else NO_TAX_ID_KEY. A Sales Order's woocommerce_tax_id may hold one as it was typed,
+	before the sync took only a valid one.
+	"""
+	return normalise_tax_id(clean_tax_id(tax_id)) or NO_TAX_ID_KEY
+
+
 def is_valid_nip(digits: str) -> bool:
 	"""
 	Whether ten digits are a Polish NIP: the first isn't 0 (a tax office's code), and the last is the check
@@ -1032,6 +1049,8 @@ class SalesOrderCustomerMixin:
 		sales_order.customer = self.customer.name
 		# Empty when the order has none: then its Customer has none either
 		sales_order.woocommerce_tax_id = self.order_tax_id
+		# What a pull of a later change of the order's tax ID compares with
+		sales_order.woocommerce_tax_id_followed = tax_id_key(self.order_tax_id)
 		sales_order.customer_address = self.billing_address
 		sales_order.shipping_address_name = self.shipping_address
 		sales_order.woocommerce_recipient_contact = self.recipient_contact

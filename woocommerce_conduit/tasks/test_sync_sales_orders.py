@@ -382,6 +382,7 @@ class TestSyncHash(IntegrationTestCase):
 		with (
 			patch.object(sync, "update_sales_order_items"),
 			patch.object(sync, "get_tax_id_change", return_value=None),
+			patch.object(sync_sales_orders, "hold_tax_id_lock"),
 		):
 			sync.update_sales_order()
 
