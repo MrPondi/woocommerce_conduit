@@ -183,8 +183,9 @@ class WooCommerceProduct(WooCommerceDocument):
 		for date_field in ("date_on_sale_from", "date_on_sale_to"):
 			if date_field in changes:
 				value = changes[date_field]
+				# An empty string clears the date. WooCommerce ignores a null, and would keep the date sent before.
 				changes[date_field] = (
-					value.strftime("%Y-%m-%dT%H:%M:%S") if hasattr(value, "strftime") else value or None
+					value.strftime("%Y-%m-%dT%H:%M:%S") if hasattr(value, "strftime") else value or ""
 				)
 
 		return super().before_db_update(changes)

@@ -139,6 +139,41 @@ class TestPricePush(IntegrationTestCase):
 
 		self.assertEqual(updates, [{"id": 12, "sale_price": ""}])
 
+	def test_the_dates_of_a_withdrawn_sale_are_cleared_with_an_empty_string(self):
+		# WooCommerce ignores a null date, and would keep the sale's end in the past
+		product = make_product(
+			regular_price="12.00",
+			sale_price="9.00",
+			date_on_sale_from="2026-11-02T00:00:00",
+			date_on_sale_to="2026-11-30T23:59:59",
+		)
+
+		updates = self.push(12.0, product, enable_sales_price_list_sync=1, sales_price_list="Sale")
+
+		self.assertEqual(
+			updates, [{"id": 12, "sale_price": "", "date_on_sale_from": "", "date_on_sale_to": ""}]
+		)
+
+	def test_a_sale_without_dates_clears_those_of_the_sale_before(self):
+		product = make_product(
+			regular_price="12.00",
+			sale_price="9.00",
+			date_on_sale_from="2026-11-02T00:00:00",
+			date_on_sale_to="2026-11-30T23:59:59",
+		)
+		sale = _dict(price_list_rate=8.0, valid_from=None, valid_upto=None)
+
+		updates = self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale")
+
+		self.assertEqual(
+			updates, [{"id": 12, "sale_price": "8.0", "date_on_sale_from": "", "date_on_sale_to": ""}]
+		)
+		# Once the shop has none, nothing is written again
+		product.update({"sale_price": "8.00", "date_on_sale_from": None, "date_on_sale_to": None})
+		self.assertEqual(
+			self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"), []
+		)
+
 
 class TestPriceChoice(IntegrationTestCase):
 	def test_the_regular_price_is_the_one_erpnext_would_charge(self):
