@@ -36,13 +36,17 @@ def get_custom_fields() -> dict[str, list[dict]]:
 	are made on install and brought up to date after every migrate (install.py).
 	"""
 	return {
-		# The shops an Item is linked to, on a tab of their own
+		# The shops an Item is linked to, on a tab of their own. No-copy, as each product is linked to one Item: a
+		# Duplicate would be another Item of the same products, and ERPNext's Item Variant Settings, which list
+		# every Item field that isn't no-copy, would copy a template's links over its variants' on every save
+		# (install.remove_item_links_from_variant_fields).
 		"Item": [
 			{
 				"fieldname": "woocommerce_tab",
 				"label": _("WooCommerce"),
 				"fieldtype": "Tab Break",
 				"insert_after": "serial_no_series",
+				"no_copy": 1,
 				"module": MODULE,
 			},
 			{
@@ -50,6 +54,7 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"fieldtype": "Table",
 				"options": "Item WooCommerce Server",
 				"insert_after": "woocommerce_tab",
+				"no_copy": 1,
 				"module": MODULE,
 			},
 		],
@@ -270,6 +275,39 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"no_copy": 1,
 				"print_hide": 1,
 				"insert_after": "woocommerce_payment_method",
+				"module": MODULE,
+			},
+			# The status the Sales Order has now is still to be pushed to the shop (order_status.py): set when a
+			# person's change gives it a status the map pushes, cleared once it is pushed, or the shop gave the
+			# order another status. Written without the Sales Order's hooks and modified. An amendment, which
+			# copies no-copy fields too, starts without it (reset_status_push_due). Since when it is owed is in
+			# woocommerce_status_push_due_since, below.
+			{
+				"fieldname": "woocommerce_status_push_due",
+				"label": _("WooCommerce Status Push Due"),
+				"fieldtype": "Check",
+				"hidden": 1,
+				"read_only": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"search_index": 1,
+				"insert_after": "woocommerce_last_sync_hash",
+				"module": MODULE,
+			},
+			# Since when the push is owed and could be tried: set with the flag, cleared with it, and moved on while
+			# the push can't be tried (status_push.py). How long a cancel waits for an amendment and how long a
+			# push is tried are counted from it.
+			{
+				"fieldname": "woocommerce_status_push_due_since",
+				"label": _("WooCommerce Status Push Due Since"),
+				"fieldtype": "Datetime",
+				"hidden": 1,
+				"read_only": 1,
+				"allow_on_submit": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"insert_after": "woocommerce_status_push_due",
 				"module": MODULE,
 			},
 		],

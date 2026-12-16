@@ -66,6 +66,42 @@ def validate_primary_connection(doc, method=None):
 		connections[0].is_primary = 1
 
 
+def validate_unique_connections(doc, method=None):
+	"""
+	Intended to be triggered by a Document Controller hook from Item. A WooCommerce product is linked to one
+	Item, which its orders, prices and stock go by, so a row that links a product another Item is linked to is
+	refused. Only the rows the save adds or changes are checked, so an Item that shares a product already isn't
+	kept from being saved: a person moves the link to the right Item.
+	"""
+	before = doc.get_doc_before_save()
+	known = {
+		(row.woocommerce_server, cstr(row.woocommerce_id))
+		for row in ((before.get("woocommerce_servers") if before else None) or [])
+	}
+	for row in doc.get("woocommerce_servers") or []:
+		link = (row.woocommerce_server, cstr(row.woocommerce_id))
+		if not all(link) or link in known:
+			continue
+		other_item = frappe.db.get_value(
+			"Item WooCommerce Server",
+			{
+				"parenttype": "Item",
+				"parentfield": "woocommerce_servers",
+				"parent": ("!=", doc.name),
+				"woocommerce_server": link[0],
+				"woocommerce_id": link[1],
+			},
+			"parent",
+		)
+		if other_item:
+			frappe.throw(
+				_("Row {0}: product {1} of WooCommerce Server {2} is linked to Item {3} already").format(
+					row.idx, frappe.bold(link[1]), frappe.bold(link[0]), frappe.bold(other_item)
+				),
+				title=_("WooCommerce Product Linked Already"),
+			)
+
+
 def get_primary_connection(item) -> ItemWooCommerceServer | None:
 	"""
 	The connection whose WooCommerce Product the Item takes its fields from. Items saved before the Primary

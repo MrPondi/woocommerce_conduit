@@ -1,19 +1,21 @@
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt, now
+from frappe.utils import cstr, flt, now, now_datetime
 
 from woocommerce_conduit.integrations import skip_while_off
+from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, enqueue_unless_queued
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
 	ACTION_CLOSE,
 	ACTION_HOLD,
 	ACTION_SKIP,
+	CANCELLED_STATUS,
 	DEFAULT_STATUSES,
 	ENDING_ACTIONS,
-	PAID_RELEASE_FROM,
-	PAID_RELEASE_TO,
+	HELD_STATUS,
 	TRASH_STATUS,
 	normalise_status,
 )
@@ -21,6 +23,13 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 if TYPE_CHECKING:
 	from woocommerce_conduit.tasks.sync_sales_orders import SyncedOrder
 	from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
+
+# The job that pushes the status of a Sales Order, by name, as the sync imports this module
+STATUS_PUSH_METHOD = "woocommerce_conduit.tasks.sync_sales_orders.push_order_status"
+# How long a Sales Order stays cancelled before its cancel is pushed. A person cancels a Sales Order to amend it
+# as often as for good, and a cancelled order in the shop restocks its goods and tells the customer, so the
+# push waits for an amendment that may come (status_push.push_due_statuses).
+CANCELLED_PUSH_DELAY = timedelta(minutes=30)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -109,57 +118,82 @@ def get_statuses_to_sync() -> list[str]:
 
 def get_status_to_push(sales_order) -> str | None:
 	"""
-	The WooCommerce status to set for the status the Sales Order has now. None when the server doesn't push
-	status changes, doesn't map this status, or the WooCommerce Order has that status already. A paid order on
-	hold is released (get_paid_release).
+	The WooCommerce status to set now for the status the Sales Order has (get_owed_status). None also while its
+	server doesn't push status changes (pushes_statuses).
 	"""
 	if not (sales_order.woocommerce_server and sales_order.woocommerce_id):
 		return None
-	# A status would take the order out of the trash, and one that was deleted has nothing to take it
-	if normalise_status(sales_order.woocommerce_status) == TRASH_STATUS:
+	if not pushes_statuses(sales_order.woocommerce_server):
+		return None
+	return get_owed_status(sales_order)
+
+
+def pushes_statuses(woocommerce_server: str) -> bool:
+	"""
+	Whether a server pushes the status changes of Sales Orders now. A push owed while it doesn't waits for it
+	(status_push.py), as a paused one does.
+	"""
+	server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	return bool(server.enabled and server.enabled_order_status)
+
+
+def get_owed_status(sales_order) -> str | None:
+	"""
+	The WooCommerce status that the status the Sales Order has now is pushed as, whether its server pushes now
+	or not. None when the map doesn't push this status, or the WooCommerce Order has that status already, or
+	is on hold: a person's stop, which only the shop lifts (HELD_STATUS), or is cancelled and this Sales Order
+	is an amendment, which a person goes on with in the shop (is_amendment_of_cancelled_order).
+	"""
+	if not (sales_order.woocommerce_server and sales_order.woocommerce_id):
+		return None
+	# A status would take the order out of the trash, and one that was deleted has nothing to take it. One on
+	# hold waits for a person in the shop.
+	if normalise_status(sales_order.woocommerce_status) in (TRASH_STATUS, HELD_STATUS):
 		return None
 
 	server = frappe.get_cached_doc("WooCommerce Server", sales_order.woocommerce_server)
-	if not (server.enabled and server.enabled_order_status):
+	if is_amendment_of_cancelled_order(sales_order, server):
 		return None
-
-	if release := get_paid_release(sales_order):
-		return release
-
 	row = server.get_push_row(sales_order.status)
 	if not row or row.woocommerce_status == normalise_status(sales_order.woocommerce_status):
 		return None
 	return row.woocommerce_status
 
 
-def get_paid_release(sales_order) -> str | None:
+def is_amendment_of_cancelled_order(sales_order, server) -> bool:
 	"""
-	The one status ERPNext pushes over one the payment gateway owns (PAYMENT_OWNED_STATUSES): processing, for an
-	order the shop has on hold, as a bank transfer's waits for its money, once its Sales Order is paid in full in
-	ERPNext (is_paid_in_full), say by polish_payments' booking of the transfer. The shop never sees the money
-	come in, so its order would stay on hold. None for any other order.
+	Whether the Sales Order amends one whose order is cancelled in the shop: its cancel was pushed (it stayed
+	cancelled for CANCELLED_PUSH_DELAY), or the shop cancelled the order first. Amend copies the status the
+	cancelled Sales Order last saw. The shop has restocked the goods and told the customer, so ERPNext never
+	makes the order active again: a person does it in the shop, whose status the next pull brings.
 	"""
-	if normalise_status(sales_order.woocommerce_status) != PAID_RELEASE_FROM:
-		return None
-	if sales_order.docstatus != 1 or sales_order.status in ("Closed", "Completed"):
-		return None
-	return PAID_RELEASE_TO if is_paid_in_full(sales_order) else None
+	if not sales_order.get("amended_from"):
+		return False
+	row = server.get_push_row("Cancelled")
+	cancelled = {CANCELLED_STATUS, row.woocommerce_status if row else CANCELLED_STATUS}
+	return normalise_status(sales_order.woocommerce_status) in cancelled
 
 
-def is_paid_in_full(sales_order) -> bool:
+def has_status_changed(doc) -> bool:
 	"""
-	Whether the Sales Order's advances cover its total, as polish_payments books a payment: a Payment Entry
-	against the Sales Order, which ERPNext adds up in `advance_paid`. The total is the rounded one, as ERPNext's
-	Payment Entry takes it, unless rounding is off. An order of nothing is never paid.
+	Whether the save or db_set that runs the Sales Order's on_change gave it another status or docstatus.
+	Frappe's db_set loads the document as it was before, unless it was saved already, so ERPNext's own status
+	changes (set_status, update_status) count, and its writes of what was paid, billed or delivered don't.
 	"""
-	total = flt(sales_order.rounded_total) or flt(sales_order.grand_total)
-	return total > 0 and flt(sales_order.advance_paid, 2) >= flt(total, 2)
+	before = doc.get_doc_before_save()
+	return not before or before.status != doc.status or before.docstatus != doc.docstatus
 
 
 def enqueue_status_push_from_hook(doc, method=None):
 	"""
 	Intended to be triggered by the on_change of a Sales Order. That includes the status changes that
-	ERPNext makes itself when a Delivery Note or Sales Invoice is submitted.
+	ERPNext makes itself when a Delivery Note or Sales Invoice is submitted. Only a change of its status
+	(has_status_changed) owes a push: a payment, which ERPNext writes on the Sales Order too, doesn't push its
+	status over one the shop has.
+
+	The push is owed until it is done (woocommerce_status_push_due), so status_push.push_due_statuses tries
+	again a push that failed or was lost. A cancelled Sales Order's waits there (CANCELLED_PUSH_DELAY), as it
+	may be amended.
 	"""
 	if frappe.in_test or doc.docstatus == 0 or doc.flags.get("created_by_sync"):
 		return
@@ -167,20 +201,132 @@ def enqueue_status_push_from_hook(doc, method=None):
 	# flag, and the shop's old orders mustn't be changed by them
 	if frappe.flags.get("woocommerce_order_import"):
 		return
-	if not get_status_to_push(doc) or skip_while_off("the status push"):
+	if not has_status_changed(doc) or not get_status_to_push(doc) or skip_while_off("the status push"):
 		return
 
-	# Imported here, as the sync imports this module
-	from woocommerce_conduit.tasks.sync_sales_orders import push_order_status
+	mark_status_push_due(doc)
+	if doc.docstatus == 2:
+		return
+	enqueue_status_push(doc.name, after_commit=True)
 
-	frappe.enqueue(
-		push_order_status,
+
+def get_status_push_job_id(sales_order_name: str) -> str:
+	"""
+	The id of the job that pushes the status of a Sales Order
+	"""
+	return f"woocommerce_order_status::{sales_order_name}"
+
+
+def enqueue_status_push(sales_order_name: str, after_commit: bool = False) -> None:
+	"""
+	Push the status of a Sales Order in the background, unless a push of it is still waiting in the queue,
+	which reads the status when it runs. One that has started may have read the status before it changed, so
+	another is queued then (enqueue_unless_queued). `after_commit` waits for the transaction that changed it.
+	"""
+	enqueue = enqueue_after_commit_unless_queued if after_commit else enqueue_unless_queued
+	enqueue(
+		STATUS_PUSH_METHOD,
+		get_status_push_job_id(sales_order_name),
 		queue="long",
 		timeout=300,
-		job_id=f"woocommerce_order_status::{doc.name}",
-		deduplicate=True,
-		enqueue_after_commit=True,
-		sales_order_name=doc.name,
+		sales_order_name=sales_order_name,
+	)
+
+
+def mark_status_push_due(sales_order) -> None:
+	"""
+	Note that the status of the Sales Order is to be pushed, owed from now, as each status change owes a push
+	of its own: a cancel waits CANCELLED_PUSH_DELAY from it. Written without the Sales Order's hooks, as its
+	on_change hook writes it, and without changing its modified.
+	"""
+	since = now_datetime()
+	frappe.db.set_value(
+		"Sales Order",
+		sales_order.name,
+		{"woocommerce_status_push_due": 1, "woocommerce_status_push_due_since": since},
+		update_modified=False,
+	)
+	sales_order.woocommerce_status_push_due = 1
+	sales_order.woocommerce_status_push_due_since = since
+
+
+def clear_status_push_due(sales_order) -> None:
+	"""
+	Note that nothing is owed for the status the Sales Order had when it was read: it was pushed, or the shop
+	gave the order another status, which wins, or there is nothing to push. Cleared only while the Sales Order
+	still has that status, as a person may have given it another meanwhile, whose push is queued behind this
+	one: that stays owed. Written as mark_status_push_due writes it, and only when the Sales Order was read with
+	it: one marked since is cleared by the next pass (status_push.push_due_statuses) when there is nothing to push.
+	"""
+	if getattr(sales_order, "woocommerce_status_push_due", 0) != 1:
+		return
+	frappe.db.set_value(
+		"Sales Order",
+		{"name": sales_order.name, "docstatus": sales_order.docstatus, "status": sales_order.status},
+		{"woocommerce_status_push_due": 0, "woocommerce_status_push_due_since": None},
+		update_modified=False,
+	)
+	sales_order.woocommerce_status_push_due = 0
+	sales_order.woocommerce_status_push_due_since = None
+
+
+def reset_status_push_due(doc, method=None) -> None:
+	"""
+	Intended to be triggered by the before_insert of a Sales Order. An amendment copies every field of the
+	Sales Order it amends, no-copy ones included, and owes none of its pushes.
+	"""
+	doc.woocommerce_status_push_due = 0
+	doc.woocommerce_status_push_due_since = None
+
+
+def flag_amendment_of_cancelled_order(doc, method=None) -> None:
+	"""
+	Intended to be triggered by the before_insert of a Sales Order. A person's amendment of a Sales Order whose
+	order is cancelled in the shop pushes no status (is_amendment_of_cancelled_order), and is flagged so the
+	person sets the order's status in the shop if it goes on. The sync's own amendment, of an order that came
+	back, takes the order's status at once.
+	"""
+	if doc.flags.get("created_by_sync") or not (doc.get("woocommerce_server") and doc.get("woocommerce_id")):
+		return
+	server = frappe.get_cached_doc("WooCommerce Server", doc.woocommerce_server)
+	if not is_amendment_of_cancelled_order(doc, server):
+		return
+	message = _(
+		"Its order is cancelled in WooCommerce, as the Sales Order it amends was. ERPNext doesn't change that: "
+		"set the order's status in the shop if it goes on."
+	)
+	if issues := add_issue(doc.get("woocommerce_sync_issue"), message):
+		doc.woocommerce_sync_issue = issues
+		doc.woocommerce_sync_issue_checked_by = None
+		doc.woocommerce_sync_issue_checked_on = None
+
+
+def add_issue(flagged: str | None, message: str) -> str | None:
+	"""
+	The issues flagged on a Sales Order with a new one, or None when it is flagged already
+	"""
+	flagged = cstr(flagged)
+	if message in flagged:
+		return None
+	return f"{flagged}; {message}" if flagged else message
+
+
+def flag_sales_order_issue(sales_order, message: str) -> None:
+	"""
+	Add an issue to those flagged on a Sales Order before, so a later step doesn't hide one a person still has
+	to look at. A new one clears the mark of a person who dealt with the flag (mark_sync_issue_checked), as they
+	haven't seen it; one flagged already keeps it.
+	"""
+	issues = add_issue(sales_order.woocommerce_sync_issue, message)
+	if not issues:
+		return
+	sales_order.db_set(
+		{
+			"woocommerce_sync_issue": issues,
+			"woocommerce_sync_issue_checked_by": None,
+			"woocommerce_sync_issue_checked_on": None,
+		},
+		update_modified=False,
 	)
 
 
@@ -223,6 +369,8 @@ class SalesOrderStatusMixin:
 		wc_server = frappe.get_cached_doc("WooCommerce Server", sales_order.woocommerce_server)
 		row = wc_server.get_order_status_row(TRASH_STATUS)
 		sales_order.flags.created_by_sync = True
+		# The shop's change wins over a status still to be pushed, and there is nothing to push it to
+		clear_status_push_due(sales_order)
 		sales_order.db_set("woocommerce_status", TRASH_STATUS, update_modified=False)
 		self.apply_status_actions(row.get_actions() if row else frozenset())
 
@@ -241,21 +389,9 @@ class SalesOrderStatusMixin:
 
 	def flag_sync_issue(self, message: str) -> None:
 		"""
-		Add an issue to those flagged before, so a later step doesn't hide one a person still has to look at.
-		A new one clears the mark of a person who dealt with the flag (mark_sync_issue_checked), as they haven't
-		seen it; one flagged already keeps it.
+		Add an issue to those flagged on the Sales Order before (flag_sales_order_issue)
 		"""
-		flagged = cstr(self.sales_order.woocommerce_sync_issue)
-		if message in flagged:
-			return
-		self.sales_order.db_set(
-			{
-				"woocommerce_sync_issue": f"{flagged}; {message}" if flagged else message,
-				"woocommerce_sync_issue_checked_by": None,
-				"woocommerce_sync_issue_checked_on": None,
-			},
-			update_modified=False,
-		)
+		flag_sales_order_issue(self.sales_order, message)
 
 	def run_flagged(self, step, message: str) -> None:
 		"""
