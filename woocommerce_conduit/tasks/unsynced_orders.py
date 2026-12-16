@@ -3,7 +3,9 @@ The orders that should have a Sales Order and have none. The webhook and the hou
 sync once, when it changes, and nothing tries again when that sync fails (a Customer that can't be made, a
 missing Fiscal Year, a job that is lost): the hourly sync's cursor has moved on by then. So every 15 minutes the
 recent orders of the statuses whose row of the Order Status Map ticks Submit are listed, and those without a
-Sales Order synced again. A person is told of those whose sync keeps failing.
+Sales Order synced again, and so are the orders back in the shop whose newest Sales Order a status before
+cancelled (find_came_back_orders), whose amendment may have failed. A person is told of those whose sync keeps
+failing.
 """
 
 from datetime import datetime, timedelta
@@ -15,6 +17,7 @@ from frappe.desk.doctype.notification_log.notification_log import enqueue_create
 from frappe.utils import cint, cstr, escape_html, get_datetime, now_datetime
 
 from woocommerce_conduit.integrations import skip_while_off
+from woocommerce_conduit.tasks.deleted_orders import LOOKUP_BATCH_SIZE
 from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
 	get_notified_users,
@@ -30,6 +33,9 @@ from woocommerce_conduit.tasks.sync_sales_orders import (
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_SUBMIT,
+	ENDING_ACTIONS,
+	is_active_status,
+	normalise_status,
 )
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	get_domain_and_id_from_woocommerce_record_name,
@@ -107,15 +113,28 @@ def get_submit_statuses(woocommerce_server: str) -> list[str]:
 	]
 
 
+def get_active_statuses(woocommerce_server: str) -> list[str]:
+	"""
+	The WooCommerce statuses of an order that is going on (is_active_status), which bring back an order whose
+	Sales Order a status before cancelled (came_back)
+	"""
+	server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	return [row.woocommerce_status for row in server.sales_order_status_map if is_active_status(row)]
+
+
 def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, days: int) -> None:
 	"""
 	Sync again the orders of the shop modified after `since`, of ERPNext's clock, that have a status of a Sales
-	Order and no Sales Order. An order whose sync is queued or running is left to it.
+	Order and no Sales Order, and those in an active status whose newest Sales Order is cancelled by the one its
+	order had before (find_came_back_orders): the sync amends it, and a failed amendment is flagged on the
+	cancelled one, which only a sync tries again. An order whose sync is queued or running is left to it.
 	"""
-	statuses = get_submit_statuses(woocommerce_server)
-	if not statuses:
+	# A map that makes no Sales Orders has none to amend either
+	submit_statuses = get_submit_statuses(woocommerce_server)
+	if not submit_statuses:
 		forget_orders_not_listed(woocommerce_server, set())
 		return
+	statuses = list(dict.fromkeys([*submit_statuses, *get_active_statuses(woocommerce_server)]))
 	records = WooCommerceOrder.get_list_of_records(
 		{
 			"doctype": "WooCommerce Order",
@@ -123,7 +142,7 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 				["WooCommerce Order", "date_modified_gmt", ">", to_wc_datetime(system_time_to_utc(since))],
 				["WooCommerce Order", "status", "in", statuses],
 			],
-			"fields": ["name", "number"],
+			"fields": ["name", "number", "status"],
 			"page_length": MAX_ORDERS_PER_SYNC,
 			"servers": [woocommerce_server],
 			"strict": True,
@@ -137,17 +156,59 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	from woocommerce_conduit.tasks.order_import import leave_out_imported
 
 	# A cancelled Sales Order counts: the sync knows what to do with its order (find_sales_order). So does one a
-	# person deleted, which stays deleted.
-	without = set(leave_out_imported(woocommerce_server, [record["name"] for record in records]))
+	# person deleted, which stays deleted. An active status that makes no Sales Order (completed) is left to an
+	# import.
+	submitting = [
+		record["name"] for record in records if normalise_status(record.get("status")) in submit_statuses
+	]
+	to_retry = set(leave_out_imported(woocommerce_server, submitting))
+	to_retry |= find_came_back_orders(
+		woocommerce_server, [record["name"] for record in records if record["name"] not in to_retry]
+	)
 	stuck = []
 	for record in records:
-		if record["name"] in without and retry_order(record["name"], days):
+		if record["name"] in to_retry and retry_order(record["name"], days):
 			stuck.append(record)
 	# A listing cut off at its limit may have left out orders that still fail
 	if len(records) < MAX_ORDERS_PER_SYNC:
-		forget_orders_not_listed(woocommerce_server, without)
+		forget_orders_not_listed(woocommerce_server, to_retry)
 	if stuck:
 		send_unsynced_orders_notification(woocommerce_server, stuck)
+
+
+def find_came_back_orders(woocommerce_server: str, names: list[str]) -> set[str]:
+	"""
+	Those of these orders of the shop, listed in an active status, whose newest Sales Order is cancelled and
+	last saw a status that cancels or closes (came_back): the sync amends it, and its amendment may have failed.
+	One a person cancelled while the shop went on with the order saw an active status, and is left alone.
+	"""
+	ids = {cstr(get_domain_and_id_from_woocommerce_record_name(name)[1]): name for name in names}
+	if not ids:
+		return set()
+	server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	newest = {}
+	for start in range(0, len(ids), LOOKUP_BATCH_SIZE):
+		for row in frappe.get_all(
+			"Sales Order",
+			filters={
+				"woocommerce_server": woocommerce_server,
+				"woocommerce_id": ["in", list(ids)[start : start + LOOKUP_BATCH_SIZE]],
+			},
+			fields=["woocommerce_id", "docstatus", "woocommerce_status", "creation"],
+			order_by="creation desc",
+		):
+			# As find_sales_order: the newest that isn't cancelled, else the newest cancelled one
+			current = newest.get(row.woocommerce_id)
+			if current is None or (current.docstatus == 2 and row.docstatus < 2):
+				newest[row.woocommerce_id] = row
+	came_back = set()
+	for woocommerce_id, row in newest.items():
+		if row.docstatus != 2:
+			continue
+		status_row = server.get_order_status_row(row.woocommerce_status)
+		if status_row and status_row.get_actions() & ENDING_ACTIONS:
+			came_back.add(ids[woocommerce_id])
+	return came_back
 
 
 def forget_orders_not_listed(woocommerce_server: str, listed: set[str]) -> None:

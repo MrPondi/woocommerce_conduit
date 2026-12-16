@@ -1,7 +1,6 @@
 import json
 
 import frappe
-from frappe.desk.doctype.number_card.number_card import get_result
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit import hooks
@@ -50,15 +49,27 @@ class TestWorkspace(IntegrationTestCase):
 
 
 class TestSyncIssuesCard(IntegrationTestCase):
-	def count(self) -> int:
-		# As the desk asks for it: the card's filters, with no dynamic ones
-		card = frappe.get_doc("Number Card", SYNC_ISSUES_CARD)
-		self.assertFalse(card.dynamic_filters_json)
-		return int(get_result(card.as_dict(), card.filters_json))
+	def setUp(self):
+		frappe.db.savepoint("sync_issues_card")
+		self.addCleanup(frappe.db.rollback, save_point="sync_issues_card")
 
-	def add_sales_order(self, docstatus: int, sync_issue: str | None, checked_on: str | None = None):
+	def count(self) -> dict:
+		# As the desk asks for it, and prestige_garden's Operations workspace, which reads the card by its name
+		card = frappe.get_doc("Number Card", SYNC_ISSUES_CARD)
+		self.assertEqual((card.type, card.document_type), ("Custom", "Sales Order"))
+		self.assertTrue(card.method.startswith("woocommerce_conduit."))
+		return frappe.get_attr(card.method)(filters=card.filters_json)
+
+	def add_sales_order(
+		self,
+		docstatus: int,
+		sync_issue: str | None,
+		checked_on: str | None = None,
+		woocommerce_id: str | None = None,
+		creation: str | None = None,
+	) -> str:
 		# Only the row is needed, so nothing is validated
-		frappe.get_doc(
+		doc = frappe.get_doc(
 			{
 				"doctype": "Sales Order",
 				"name": frappe.generate_hash(length=12),
@@ -66,20 +77,55 @@ class TestSyncIssuesCard(IntegrationTestCase):
 				"woocommerce_sync_issue": sync_issue,
 				"woocommerce_sync_issue_checked_by": "Administrator" if checked_on else None,
 				"woocommerce_sync_issue_checked_on": checked_on,
+				"woocommerce_server": "one.example.com" if woocommerce_id else None,
+				"woocommerce_id": woocommerce_id,
+				"creation": creation,
 			}
-		).db_insert()
+		)
+		doc.db_insert()
+		return doc.name
 
 	def test_it_counts_the_flagged_sales_orders_that_are_not_cancelled_nor_dealt_with(self):
-		frappe.db.savepoint("sync_issues_card")
+		before = self.count()["value"]
+		self.add_sales_order(0, "Totals differ from WooCommerce")
+		self.add_sales_order(1, "Totals differ from WooCommerce")
+		self.add_sales_order(2, "Totals differ from WooCommerce")
+		self.add_sales_order(1, None)
+		self.add_sales_order(1, "")
+		# A person marked it as dealt with (mark_sync_issue_checked)
+		self.add_sales_order(1, "Totals differ from WooCommerce", "2026-12-01 10:00:00")
+
+		result = self.count()
+
+		self.assertEqual(result["value"], before + 2)
+		# Opened with the card's filters
+		self.assertEqual(result["route"], ["List", "Sales Order"])
+		self.assertEqual(result["route_options"]["docstatus"], ["!=", 2])
+
+	def test_it_counts_a_cancelled_sales_order_that_is_its_orders_newest(self):
+		# The order came back, and its amendment failed, which is flagged on the cancelled Sales Order
+		before = self.count()["value"]
+		failed = self.add_sales_order(
+			2, "Back in WooCommerce, but the Sales Order could not be amended", woocommerce_id="7"
+		)
+		# One amended since, and one the newer cancelled one replaced
+		self.add_sales_order(2, "Back in WooCommerce", woocommerce_id="8", creation="2026-12-01 10:00:00")
+		self.add_sales_order(1, None, woocommerce_id="8", creation="2026-12-02 10:00:00")
+		self.add_sales_order(2, "Cancelled", woocommerce_id="9", creation="2026-12-01 10:00:00")
+		self.add_sales_order(2, None, woocommerce_id="9", creation="2026-12-02 10:00:00")
+
+		result = self.count()
+
+		self.assertEqual(result["value"], before + 1)
+		# Opened by name, as the list's filters can't say which cancelled ones
+		self.assertIn(failed, result["route_options"]["name"][1])
+
+	def test_it_counts_only_for_who_may_read_sales_orders(self):
+		from woocommerce_conduit.tasks.order_status import count_sync_issues
+
+		frappe.set_user("Guest")
 		try:
-			before = self.count()
-			self.add_sales_order(0, "Totals differ from WooCommerce")
-			self.add_sales_order(1, "Totals differ from WooCommerce")
-			self.add_sales_order(2, "Totals differ from WooCommerce")
-			self.add_sales_order(1, None)
-			self.add_sales_order(1, "")
-			# A person marked it as dealt with (mark_sync_issue_checked)
-			self.add_sales_order(1, "Totals differ from WooCommerce", "2026-12-01 10:00:00")
-			self.assertEqual(self.count(), before + 2)
+			with self.assertRaises(frappe.PermissionError):
+				count_sync_issues()
 		finally:
-			frappe.db.rollback(save_point="sync_issues_card")
+			frappe.set_user("Administrator")

@@ -2158,9 +2158,10 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 				self.assertIs(parameter.default, inspect.Parameter.empty)
 
 	def test_every_function_that_writes_a_flag_writes_its_kind(self):
-		# A flag written without the helpers must say its kind as well, in the same function
+		# A flag written without the helpers must say its kind as well, in the same function. A filter
+		# on it ("woocommerce_sync_issue": ["is", "set"]) only reads it.
 		app = Path(frappe.get_app_path("woocommerce_conduit"))
-		writes = re.compile(r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:)")
+		writes = re.compile(r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:(?!\s*\[))")
 		kind = re.compile(r"woocommerce_finance_issue|\bfinance=|get_flag_values\(")
 		writers = []
 		for path in app.rglob("*.py"):

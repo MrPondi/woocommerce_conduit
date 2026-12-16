@@ -13,6 +13,7 @@ from woocommerce_conduit.tasks.unsynced_orders import (
 	RETRY_JOB_ID,
 	STATE_KEY,
 	enqueue_unsynced_order_retry,
+	find_came_back_orders,
 	forget_orders_not_listed,
 	retry_unsynced_orders,
 	retry_unsynced_orders_of_server,
@@ -47,9 +48,11 @@ class Shop:
 	waits in the queue until the test runs it.
 	"""
 
-	def __init__(self, records, with_sales_order=()):
+	def __init__(self, records, with_sales_order=(), came_back=()):
 		self.records = records
 		self.with_sales_order = set(with_sales_order)
+		# Back in an active status, with a Sales Order a status before cancelled (find_came_back_orders)
+		self.came_back = set(came_back)
 		self.queued: set[str] = set()
 		self.enqueued: list[str] = []
 		self.cache: dict = {}
@@ -76,11 +79,20 @@ class Shop:
 		job_ids = {get_order_sync_job_id(name): name for name in self.queued}
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
-			patch.object(WooCommerceOrder, "get_list_of_records", return_value=self.records) as listing,
+			patch.object(
+				WooCommerceOrder,
+				"get_list_of_records",
+				return_value=[{"status": "processing", **record} for record in self.records],
+			) as listing,
 			patch.object(
 				order_import,
 				"leave_out_imported",
 				side_effect=lambda server, names: [n for n in names if n not in self.with_sales_order],
+			),
+			patch.object(
+				unsynced_orders,
+				"find_came_back_orders",
+				side_effect=lambda server, names: {n for n in names if n in self.came_back},
 			),
 			patch.object(
 				unsynced_orders, "is_queued_or_running", side_effect=lambda job_id: job_id in job_ids
@@ -151,7 +163,10 @@ class TestRetryingOrders(IntegrationTestCase):
 		filters = shop.listing["filters"]
 		# Seven days before the pass, in UTC
 		self.assertIn(["WooCommerce Order", "date_modified_gmt", ">", "2026-12-08T09:00:00"], filters)
-		self.assertIn(["WooCommerce Order", "status", "in", ["pending", "on-hold", "processing"]], filters)
+		# Those that make a Sales Order, and the other active ones, which bring an order back
+		self.assertIn(
+			["WooCommerce Order", "status", "in", ["pending", "on-hold", "processing", "completed"]], filters
+		)
 		self.assertEqual(shop.listing["servers"], [SERVER])
 		self.assertTrue(shop.listing["strict"])
 
@@ -191,6 +206,27 @@ class TestRetryingOrders(IntegrationTestCase):
 		shop.run_jobs()
 		shop.pass_at(60)
 		self.assertEqual(shop.notified, [[f"{SERVER}~2", f"{SERVER}~3"]])
+
+	def test_a_completed_order_without_a_sales_order_is_left_to_an_import(self):
+		shop = Shop([{"name": f"{SERVER}~2", "status": "completed"}])
+		self.assertEqual(shop.pass_at(0), [])
+
+	def test_an_order_back_whose_newest_sales_order_is_cancelled_is_synced_again(self):
+		# Its amendment failed, which is flagged on the cancelled Sales Order and tried by nothing else
+		shop = Shop(
+			[{"name": f"{SERVER}~2", "status": "completed"}, {"name": f"{SERVER}~3"}],
+			with_sales_order=[f"{SERVER}~2", f"{SERVER}~3"],
+			came_back=[f"{SERVER}~2"],
+		)
+
+		self.assertEqual(shop.pass_at(0), [f"{SERVER}~2"])
+		shop.run_jobs()
+		shop.pass_at(60)
+		self.assertEqual(shop.notified, [[f"{SERVER}~2"]])
+		# Amended at last
+		shop.came_back.clear()
+		shop.pass_at(75)
+		self.assertEqual(shop.cache, {})
 
 	def test_an_order_the_shop_no_longer_lists_is_forgotten(self):
 		# Both fail for an hour, then the shop cancels the second, which no longer makes a Sales Order
@@ -336,3 +372,43 @@ class TestUnsyncedOrdersNotification(IntegrationTestCase):
 		self.assertEqual(
 			(notification["document_type"], notification["document_name"]), ("WooCommerce Server", SERVER)
 		)
+
+
+class TestCameBackOrders(IntegrationTestCase):
+	def setUp(self):
+		frappe.db.savepoint("came_back")
+		self.addCleanup(frappe.db.rollback, save_point="came_back")
+
+	@staticmethod
+	def add_sales_order(woocommerce_id, docstatus, woocommerce_status, creation, server=SERVER):
+		frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"name": frappe.generate_hash(length=12),
+				"docstatus": docstatus,
+				"woocommerce_server": server,
+				"woocommerce_id": woocommerce_id,
+				"woocommerce_status": woocommerce_status,
+				"creation": creation,
+			}
+		).db_insert()
+
+	def test_those_whose_newest_sales_order_a_status_cancelled(self):
+		# Cancelled by the shop's failed, its amendment failed
+		self.add_sales_order("1", 2, "failed", "2026-12-01 10:00:00")
+		# Amended once, and the amendment cancelled by the shop again
+		self.add_sales_order("2", 2, "failed", "2026-12-01 10:00:00")
+		self.add_sales_order("2", 2, "cancelled", "2026-12-02 10:00:00")
+		# Amended: the order has its Sales Order
+		self.add_sales_order("3", 2, "failed", "2026-12-01 10:00:00")
+		self.add_sales_order("3", 1, "processing", "2026-12-02 10:00:00")
+		# A person cancelled it while the shop went on: left alone
+		self.add_sales_order("4", 2, "processing", "2026-12-01 10:00:00")
+		# Of another shop
+		self.add_sales_order("5", 2, "failed", "2026-12-01 10:00:00", server="two.example.com")
+		names = [f"{SERVER}~{order_id}" for order_id in ("1", "2", "3", "4", "5", "6")]
+
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			came_back = find_came_back_orders(SERVER, names)
+
+		self.assertEqual(came_back, {f"{SERVER}~1", f"{SERVER}~2"})

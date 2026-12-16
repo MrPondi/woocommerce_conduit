@@ -3,7 +3,9 @@ from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, flt, now, now_datetime
+from pypika.terms import ExistsCriterion
 
 from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, enqueue_unless_queued
@@ -94,6 +96,69 @@ def has_open_finance_issue(sales_order) -> bool:
 		cint(sales_order.get("woocommerce_finance_issue"))
 		and not sales_order.get("woocommerce_sync_issue_checked_on")
 	)
+
+
+# The Number Card of the flags waiting for a person, which prestige_garden's Operations workspace reads by name
+SYNC_ISSUES_CARD = "WooCommerce Sync Issues"
+
+
+def get_open_sync_issues() -> list[str]:
+	"""
+	The Sales Orders whose flag waits for a person (no woocommerce_sync_issue_checked_on): those not cancelled,
+	and a cancelled one that is the newest Sales Order of its order, as find_sales_order finds it: an order whose
+	amendment failed when it came back is flagged there, and has no other Sales Order to show it
+	"""
+	so = frappe.qb.DocType("Sales Order")
+	other = frappe.qb.DocType("Sales Order").as_("other")
+	replaced = (
+		frappe.qb.from_(other)
+		.select(other.name)
+		.where(other.woocommerce_server == so.woocommerce_server)
+		.where(other.woocommerce_id == so.woocommerce_id)
+		.where((other.docstatus < 2) | (other.creation > so.creation))
+	)
+	newest_cancelled = (
+		(so.docstatus == 2)
+		& (Coalesce(so.woocommerce_server, "") != "")
+		& (Coalesce(so.woocommerce_id, "") != "")
+		& ExistsCriterion(replaced).negate()
+	)
+	return (
+		frappe.qb.from_(so)
+		.select(so.name)
+		.where(Coalesce(so.woocommerce_sync_issue, "") != "")
+		.where(so.woocommerce_sync_issue_checked_on.isnull())
+		.where((so.docstatus < 2) | newest_cancelled)
+		.orderby(so.creation)
+		.run(pluck=True)
+	)
+
+
+@frappe.whitelist()
+def count_sync_issues(filters=None) -> dict:
+	"""
+	The Number Card SYNC_ISSUES_CARD: the Sales Orders whose flag waits for a person (get_open_sync_issues),
+	opened as a list. While none is cancelled the list has the card's filters, which a person can change.
+	"""
+	frappe.has_permission("Sales Order", "read", throw=True)
+	names = get_open_sync_issues()
+	cancelled = names and frappe.get_all(
+		"Sales Order", filters={"name": ["in", names], "docstatus": 2}, limit=1, pluck="name"
+	)
+	if cancelled:
+		route_options = {"name": ["in", names]}
+	else:
+		route_options = {
+			"woocommerce_sync_issue": ["is", "set"],
+			"woocommerce_sync_issue_checked_on": ["is", "not set"],
+			"docstatus": ["!=", 2],
+		}
+	return {
+		"value": len(names),
+		"fieldtype": "Int",
+		"route": ["List", "Sales Order"],
+		"route_options": route_options,
+	}
 
 
 def keep_sync_issue(doc, method=None) -> None:
