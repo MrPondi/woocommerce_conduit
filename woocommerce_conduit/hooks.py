@@ -66,7 +66,12 @@ doc_events = {
 		],
 		# One Sales Order per WooCommerce order that isn't cancelled, which the database keeps too: a person who
 		# makes another gets told which one the order has
-		"validate": "woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
+		"validate": [
+			"woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
+			# Only the app writes its flag: a form opened before a flag doesn't write its old values back
+			"woocommerce_conduit.tasks.order_status.keep_sync_issue",
+		],
+		"before_update_after_submit": "woocommerce_conduit.tasks.order_status.keep_sync_issue",
 		# An amendment owes none of the status pushes of the Sales Order it amends, and one of a Sales Order whose
 		# order is cancelled in the shop is flagged, as it pushes none
 		"before_insert": [

@@ -632,3 +632,27 @@ class TestFillOrderTaxId(SalesOrderCase):
 
 		self.assertIn("reads no tax ID", self.get(name, "woocommerce_sync_issue"))
 		self.assertFalse([call for call in load.call_args_list if call.args[0] == SERVER])
+
+
+class TestStaleFormKeepsTheFlag(SalesOrderCase):
+	"""
+	A flag doesn't change `modified`, so a form opened before it passes Frappe's check that it is the latest
+	"""
+
+	def test_a_form_opened_before_a_flag_doesnt_write_it_away(self):
+		from woocommerce_conduit.tasks.order_status import flag_sales_order_issue, has_open_finance_issue
+
+		name = self.make_sales_order(self.firm)
+		stale = frappe.get_doc("Sales Order", name)
+		flag_sales_order_issue(
+			frappe.get_doc("Sales Order", name), "Placed as Ann Smith, but its Customer is Bob", finance=True
+		)
+
+		# An allowed-on-submit change, saved with what the form had before the flag
+		stale.woocommerce_customer_note = "Leave it at the door"
+		stale.save()
+
+		stored = frappe.get_doc("Sales Order", name)
+		self.assertEqual(stored.woocommerce_customer_note, "Leave it at the door")
+		self.assertEqual(stored.woocommerce_sync_issue, "Placed as Ann Smith, but its Customer is Bob")
+		self.assertTrue(has_open_finance_issue(stored))
