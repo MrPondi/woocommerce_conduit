@@ -3,14 +3,14 @@
 
 import json
 from datetime import date, datetime
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import frappe
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from rq.timeouts import JobTimeoutException
 
-from woocommerce_conduit.tasks import order_import, order_lines
+from woocommerce_conduit.tasks import order_import, order_lines, order_status
 from woocommerce_conduit.tasks.order_import import (
 	ImportResult,
 	OrderImport,
@@ -867,13 +867,19 @@ class TestImportedDocuments(IntegrationTestCase):
 	def test_an_undelivered_order_is_closed_and_its_reservations_cancelled(self):
 		sales_order = make_sales_order()
 		importer = make_importer(sales_order=sales_order)
-		with patch.object(frappe.db, "exists", return_value=True):
+		with patch.object(order_status, "get_open_stock_reservations", return_value=["MAT-SRE-1"]):
 			self.assertTrue(importer.close_if_undelivered())
 
 		# Fresh, as ERPNext refuses to change the status of a stale copy
 		sales_order.reload.assert_called_once()
-		sales_order.update_status.assert_called_once_with("Closed")
-		sales_order.cancel_stock_reservation_entries.assert_called_once_with(notify=False)
+		# The reservations first, as ERPNext refuses to close a Sales Order that reserves stock
+		self.assertEqual(
+			[c for c in sales_order.mock_calls if c[0] != "reload"],
+			[
+				call.cancel_stock_reservation_entries(sre_list=["MAT-SRE-1"], notify=False),
+				call.update_status("Closed"),
+			],
+		)
 
 	def test_a_delivered_order_stays_open(self):
 		sales_order = make_sales_order(per_delivered=100)

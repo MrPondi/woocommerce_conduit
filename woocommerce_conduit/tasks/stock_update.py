@@ -21,6 +21,9 @@ MAX_ITEMS_PUSHED_ALONE = 10
 # The Items whose stock the current transaction changed, kept in frappe.flags until it is committed
 PENDING_ITEMS_FLAG = "woocommerce_stock_items"
 STOCK_ERROR_TITLE = "WooCommerce Error: Stock Sync"
+# What a disabled Item is pushed as, on a server that pushes zero stock for disabled Items: none, and no
+# backorders, whatever the woocommerce_stock_values hooks would make of it
+DISABLED_ITEM_STOCK_VALUES = {"manage_stock": 1, "stock_quantity": 0, "backorders": "no"}
 
 
 def stock_sync_is_enabled() -> bool:
@@ -294,6 +297,12 @@ def get_stock_pushes(item) -> list[tuple[str, str, dict]]:
 		if item.disabled and not wc_server.push_zero_stock_for_disabled_items:
 			continue
 
+		if item.disabled:
+			# Not for sale: a hook mustn't take backorders for it (on a supplier's stock, say), as its orders
+			# would find no Item, so the hooks aren't asked
+			pushes.append((wc_server.name, connection.woocommerce_id, dict(DISABLED_ITEM_STOCK_VALUES)))
+			continue
+
 		sales_unit = (
 			get_sales_units([item.name]).get(item.name) if wc_server.get("sync_in_sales_uom") else None
 		)
@@ -304,7 +313,7 @@ def get_stock_pushes(item) -> list[tuple[str, str, dict]]:
 			get_woocommerce_stock_values(
 				wc_server,
 				bins,
-				item_disabled=bool(item.disabled),
+				item_disabled=False,
 				conversion_factor=sales_unit.factor if sales_unit else 1.0,
 			),
 		)

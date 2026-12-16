@@ -66,13 +66,13 @@ def rates_match(rate, other_rate) -> bool:
 	return abs(flt(rate) - flt(other_rate)) < 0.005
 
 
-def totals_differ(grand_total, wc_total, lines: list[dict]) -> bool:
+def totals_differ(grand_total, wc_total) -> bool:
 	"""
-	Whether a Sales Order doesn't add up to its WooCommerce Order. Each rate is rounded to the cent, so the
-	difference allowed grows with the quantity.
+	Whether a Sales Order doesn't add up to its WooCommerce Order, to the cent. A rate rounded to the cent that
+	leaves the Sales Order a grosz off the shop's total is a difference too: a payment processor's check books
+	only the exact amount, so the person should know why it doesn't match.
 	"""
-	tolerance = 0.01 + 0.005 * sum(flt(line.get("quantity")) for line in lines)
-	return abs(flt(grand_total) - flt(wc_total)) > tolerance
+	return flt(grand_total, 2) != flt(wc_total, 2)
 
 
 def get_line_item_code(woocommerce_server: str, line: dict) -> str | None:
@@ -467,9 +467,7 @@ class SalesOrderLinesMixin:
 		"""
 		What to flag when the Sales Order doesn't add up to the WooCommerce Order
 		"""
-		if totals_differ(
-			sales_order.grand_total, self.woocommerce_order.total, get_line_items(self.woocommerce_order)
-		):
+		if totals_differ(sales_order.grand_total, self.woocommerce_order.total):
 			return _("The Sales Order totals {0} while WooCommerce has {1}").format(
 				flt(sales_order.grand_total), flt(self.woocommerce_order.total)
 			)

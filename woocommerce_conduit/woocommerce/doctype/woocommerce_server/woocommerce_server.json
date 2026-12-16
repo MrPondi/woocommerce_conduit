@@ -182,8 +182,8 @@
    "label": "Pause Order Sync"
   },
   {
-   "depends_on": "eval: doc.pause_order_sync",
-   "description": "Orders changed since then are synced when the sync is unpaused",
+   "depends_on": "eval: doc.pause_order_sync || doc.order_sync_paused_since",
+   "description": "Orders changed since then are synced when the sync is unpaused, and the date cleared once they are listed",
    "fieldname": "order_sync_paused_since",
    "fieldtype": "Datetime",
    "label": "Paused Since",

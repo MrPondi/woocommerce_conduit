@@ -1,6 +1,7 @@
 import json
 import re
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 
 import frappe
@@ -25,7 +26,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_statuses_to_sync,
 	pushes_statuses,
 )
-from woocommerce_conduit.tasks.sync import unescape_text, without_item_price_writes
+from woocommerce_conduit.tasks.sync import enqueue_unless_queued, unescape_text, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -93,6 +94,9 @@ class SyncedOrder(SalesOrder):
 		items: DF.Table[SyncedOrderItem]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+ORDER_SYNC_METHOD = "woocommerce_conduit.tasks.sync_sales_orders.run_sales_order_sync"
+
+
 def get_order_sync_job_id(woocommerce_order_name: str) -> str:
 	"""
 	The id of the job that syncs an order, one at a time
@@ -103,7 +107,10 @@ def get_order_sync_job_id(woocommerce_order_name: str) -> str:
 def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	"""
 	Sync an order in the background. The job gets names and loads the documents itself. A job that is
-	still waiting in the queue will pick up everything that changed, so a second one is dropped.
+	still waiting in the queue will pick up everything that changed, so a second one is dropped. One that has
+	started may have read the order before it changed (a payment seconds after the order was placed, say), so
+	another is queued behind it (enqueue_unless_queued): the order's lock runs them one after the other, and the
+	sync hash makes the second cheap when nothing changed.
 	"""
 	if skip_while_off("the order sync"):
 		return
@@ -113,12 +120,11 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	# A person deleted its Sales Order, which stays deleted: whatever the shop does with the order
 	if is_deleted_order(woocommerce_order_name):
 		return
-	frappe.enqueue(
-		run_sales_order_sync,
+	enqueue_unless_queued(
+		ORDER_SYNC_METHOD,
+		get_order_sync_job_id(woocommerce_order_name),
 		queue="long",
 		timeout=300,
-		job_id=get_order_sync_job_id(woocommerce_order_name),
-		deduplicate=True,
 		enqueue_after_commit=True,
 		woocommerce_order_name=woocommerce_order_name,
 	)
@@ -136,6 +142,8 @@ def sync_woocommerce_orders_modified_since(date_time_from=None):
 
 	if not date_time_from:
 		date_time_from = getattr(settings, "wc_last_sync_date_orders", None)
+
+	retry_paused_order_syncs()
 
 	# Taken before fetching, so an order that changes while this runs is found by the next run. If
 	# WooCommerce can't be reached this raises and the cursor stays where it was.
@@ -156,17 +164,68 @@ def is_order_sync_paused(woocommerce_server: str | None) -> bool:
 	)
 
 
-def sync_paused_orders(woocommerce_server: str, since):
+def get_paused_order_sync_job_id(woocommerce_server: str) -> str:
+	return f"woocommerce_paused_orders::{woocommerce_server}"
+
+
+def enqueue_paused_order_sync(woocommerce_server: str, since, after_commit: bool = False) -> None:
 	"""
-	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused.
+	Sync the orders of a server that changed since its order sync was paused, unless such a job is still
+	waiting in the queue
 	"""
+	enqueue_unless_queued(
+		"woocommerce_conduit.tasks.sync_sales_orders.sync_paused_orders",
+		get_paused_order_sync_job_id(woocommerce_server),
+		queue="long",
+		timeout=1500,
+		enqueue_after_commit=after_commit,
+		woocommerce_server=woocommerce_server,
+		since=since,
+	)
+
+
+def retry_paused_order_syncs() -> None:
+	"""
+	Enqueue again the sync of the orders changed while a server's order sync was paused, when the job its
+	unpausing enqueued hasn't listed them: it failed (the shop was slow or unreachable), or its worker stopped.
+	The server keeps the date of the pause until then.
+	"""
+	for server in frappe.get_all(
+		"WooCommerce Server",
+		filters={"enabled": 1, "pause_order_sync": 0, "order_sync_paused_since": ["is", "set"]},
+		fields=["name", "order_sync_paused_since"],
+	):
+		enqueue_paused_order_sync(server.name, server.order_sync_paused_since)
+
+
+def sync_paused_orders(woocommerce_server: str, since=None):
+	"""
+	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused, and
+	by the hourly sync until it has listed them: then the server's date of the pause is cleared.
+	"""
+	if skip_while_off("the sync of paused orders"):
+		return
+	# Paused again: the next unpausing lists them, from the date the server keeps
+	if is_order_sync_paused(woocommerce_server):
+		return
+	# The date the server keeps is the one still to list from. A job of an older version, which cleared the
+	# date when it was enqueued, has it only in `since`.
+	since = frappe.db.get_value("WooCommerce Server", woocommerce_server, "order_sync_paused_since") or since
 	# Without a date every order of the shop would be synced
-	if not since or skip_while_off("the sync of paused orders"):
+	if not since:
 		return
 	for order_name in get_names_of_wc_orders(
 		date_time_from=since, status=get_statuses_to_sync(), servers=[woocommerce_server]
 	):
 		enqueue_sales_order_sync(woocommerce_order_name=order_name)
+	# Only the date listed from: a pause since keeps its own
+	frappe.db.set_value(
+		"WooCommerce Server",
+		{"name": woocommerce_server, "pause_order_sync": 0, "order_sync_paused_since": since},
+		"order_sync_paused_since",
+		None,
+		update_modified=False,
+	)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -202,6 +261,12 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	# Notes, what a person should see though the order isn't wrong (a phone number ERPNext can't take, an Item
 	# without a price), are flagged on the new Sales Order, so whoever ships the order sees them
 	flag_notes = True
+	# Whether a sync that may commit commits when it takes another lock (hold_lock), to read what the sync that
+	# held it made. The sync makes nothing before it takes the buyer's lock.
+	commits_on_lock = True
+	# The locks held until the order's lock is let go, while run_locked runs
+	held_locks: ExitStack | None = None
+	commit_on_lock = False
 
 	def __init__(
 		self,
@@ -288,7 +353,14 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 
 		# Everything the sync makes or saves for the order is made in here: its Sales Order, an amendment, the
 		# Order Import's invoice and Delivery Note. ERPNext writes no Item Prices from their lines.
-		with filelock(self.get_lock_name(), timeout=120), without_item_price_writes():
+		# The locks the sync takes besides (hold_lock) are let go after its last commit, before the order's
+		with (
+			filelock(self.get_lock_name(), timeout=120),
+			without_item_price_writes(),
+			ExitStack() as held_locks,
+		):
+			self.held_locks = held_locks
+			self.commit_on_lock = commit and self.commits_on_lock
 			if commit:
 				commit_order_sync()
 			try:
@@ -305,6 +377,22 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 				)
 				frappe.log_error("WooCommerce Error", error_message)
 				raise
+			finally:
+				self.held_locks = None
+
+	def hold_lock(self, lock_name: str) -> None:
+		"""
+		Take another lock, held until the order's lock is let go, after the sync's last commit, so a sync that
+		waits for it sees what this one made: a buyer's, so two orders of a new buyer synced at once don't make
+		two Customers. A sync that may commit (a job's, the form's) commits once it holds it, as REPEATABLE READ
+		would show it the database as of its first read, maybe before the sync that held the lock committed.
+		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken.
+		"""
+		if self.held_locks is None:
+			return
+		self.held_locks.enter_context(filelock(lock_name, timeout=120))
+		if self.commit_on_lock:
+			commit_order_sync()
 
 	def load_orders(self):
 		if self.woocommerce_order_name:

@@ -12,7 +12,7 @@ import re
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import frappe
 from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
@@ -25,12 +25,19 @@ from rq.timeouts import JobTimeoutException
 from woocommerce_conduit import endpoint
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import SKIPPED_FLAG, IntegrationsOffError
-from woocommerce_conduit.tasks import order_import, order_lines, order_status, sync_sales_orders
+from woocommerce_conduit.tasks import (
+	order_customer,
+	order_import,
+	order_lines,
+	order_status,
+	sync_sales_orders,
+)
 from woocommerce_conduit.tasks import sync as tasks_sync
 from woocommerce_conduit.tasks.field_map import LOGGED_PROBLEMS_FLAG
 from woocommerce_conduit.tasks.order_customer import (
 	clean_phone,
 	get_addresses_linking_to,
+	get_buyer_lock_name,
 	international_phone,
 	normalise_tax_id,
 )
@@ -471,15 +478,60 @@ class TestOrderLookup(IntegrationTestCase):
 
 
 class TestJobs(IntegrationTestCase):
-	def test_jobs_get_names_and_are_deduplicated(self):
-		with patch.object(frappe, "enqueue") as enqueue:
+	def enqueue(self, status, next_status=None):
+		job_id = f"woocommerce_order_sync::{SERVER}~12"
+		statuses = {job_id: status, f"{job_id}::next": next_status}
+		with (
+			patch.object(tasks_sync, "get_job_status", side_effect=statuses.get),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
 			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+		return enqueue
 
+	def test_jobs_get_names_and_are_deduplicated(self):
+		enqueue = self.enqueue(None)
+
+		self.assertEqual(
+			enqueue.call_args.args, ("woocommerce_conduit.tasks.sync_sales_orders.run_sales_order_sync",)
+		)
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(kwargs["job_id"], f"woocommerce_order_sync::{SERVER}~12")
 		self.assertTrue(kwargs["deduplicate"])
 		self.assertTrue(kwargs["enqueue_after_commit"])
 		self.assertEqual(kwargs["woocommerce_order_name"], f"{SERVER}~12")
+
+	def test_a_waiting_job_picks_up_the_change(self):
+		self.enqueue(JobStatus.QUEUED).assert_not_called()
+
+	def test_a_started_job_doesnt_swallow_the_next_change(self):
+		# Say the order's payment came in while the job of its creation ran, which read it unpaid
+		enqueue = self.enqueue(JobStatus.STARTED)
+
+		enqueue.assert_called_once()
+		self.assertEqual(enqueue.call_args.kwargs["job_id"], f"woocommerce_order_sync::{SERVER}~12::next")
+		self.assertEqual(enqueue.call_args.kwargs["woocommerce_order_name"], f"{SERVER}~12")
+		self.assertTrue(enqueue.call_args.kwargs["enqueue_after_commit"])
+
+	def test_two_webhooks_while_the_job_runs_queue_one_job_behind_it(self):
+		# A payment's order.updated webhooks, say, while the job of the order's creation runs
+		job_id = f"woocommerce_order_sync::{SERVER}~12"
+		statuses = {job_id: JobStatus.STARTED}
+
+		def enqueue(method, job_id=None, **kwargs):
+			statuses[job_id] = JobStatus.QUEUED
+
+		with (
+			patch.object(tasks_sync, "get_job_status", side_effect=statuses.get),
+			patch.object(frappe, "enqueue", side_effect=enqueue) as frappe_enqueue,
+		):
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+
+		frappe_enqueue.assert_called_once()
+		self.assertEqual(frappe_enqueue.call_args.kwargs["job_id"], f"{job_id}::next")
+		# The retry of unsynced orders sees it
+		with patch.object(tasks_sync, "is_job_enqueued", side_effect=lambda job: job == f"{job_id}::next"):
+			self.assertTrue(tasks_sync.is_queued_or_running(job_id))
 
 	def test_both_sides_of_an_order_share_a_lock(self):
 		from_woocommerce = make_sync(woocommerce_order_name=f"{SERVER}~12")
@@ -518,18 +570,20 @@ class TestLockedSync(IntegrationTestCase):
 	Two syncs of one order, say a webhook's job and the form's button, mustn't both make its Sales Order
 	"""
 
-	def run_locked(self, sync_step, commit=True, request=False):
+	def run_locked(self, sync_step, commit=True, request=False, sync=None):
 		events = []
 
 		@contextmanager
 		def filelock(name, timeout):
-			events.append("lock")
+			# The order's lock, else another the sync holds (hold_lock)
+			label = "" if name.startswith("woocommerce_order_") else f" {name}"
+			events.append(f"lock{label}")
 			try:
 				yield
 			finally:
-				events.append("unlock")
+				events.append(f"unlock{label}")
 
-		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		sync = sync or make_sync(woocommerce_order_name=f"{SERVER}~12")
 		with (
 			patch.object(sync_sales_orders, "filelock", filelock),
 			patch.object(sync_sales_orders, "commit_order_sync", side_effect=lambda: events.append("commit")),
@@ -559,6 +613,62 @@ class TestLockedSync(IntegrationTestCase):
 
 	def test_a_caller_with_work_of_its_own_commits_it_itself(self):
 		self.assertEqual(self.run_locked(lambda: None, commit=False), ["lock", "load", "sync", "unlock"])
+
+	def test_a_buyers_lock_is_held_until_the_last_commit(self):
+		# So the sync of the buyer's other order, waiting for it, finds the Customer this one made. It commits
+		# once it holds it, to read what the sync that held it before made.
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: sync.hold_lock("buyer"), sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "commit", "unlock buyer", "unlock"],
+		)
+		self.assertIsNone(sync.held_locks)
+
+	def test_a_sync_that_fails_lets_the_buyers_lock_go(self):
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+
+		def fail():
+			sync.hold_lock("buyer")
+			raise ValueError("broken")
+
+		self.assertEqual(
+			self.run_locked(fail, sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "unlock buyer", "unlock", "raised"],
+		)
+
+	def test_an_import_commits_nothing_when_it_takes_the_buyers_lock(self):
+		# It has made the order's Items by then, which go with the whole order or not at all
+		importer = order_import.OrderImport(MagicMock(), f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: importer.hold_lock("buyer"), sync=importer),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "unlock buyer", "unlock"],
+		)
+
+	def test_nothing_is_locked_outside_a_locked_run(self):
+		# The fill_order_tax_id patch, which runs alone
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		with patch.object(sync_sales_orders, "filelock") as filelock:
+			sync.hold_lock("buyer")
+		filelock.assert_not_called()
+
+	def test_a_buyers_lock_is_by_tax_id_else_account_else_email(self):
+		by_tax_id = get_buyer_lock_name(SERVER, "PL 123-456-78-83", "ann", "ann@example.com")
+		# Whatever the shop and how the buyer wrote it, as the tax ID finds the Customer of any shop
+		self.assertEqual(by_tax_id, get_buyer_lock_name("two.example.com", "1234567883", None, None))
+
+		by_account = get_buyer_lock_name(SERVER, "", "ann", "ann@example.com")
+		self.assertNotEqual(by_account, by_tax_id)
+		# Usernames repeat across shops
+		self.assertNotEqual(by_account, get_buyer_lock_name("two.example.com", "", "ann", "ann@example.com"))
+
+		by_email = get_buyer_lock_name(SERVER, "", None, " Ann@Example.com ")
+		self.assertEqual(by_email, get_buyer_lock_name("two.example.com", None, None, "ann@example.com"))
+		self.assertNotIn(by_email, (by_account, by_tax_id))
+
+		self.assertIsNone(get_buyer_lock_name(SERVER, "", None, ""))
+		# A file name without personal data
+		for name in (by_tax_id, by_account, by_email):
+			self.assertRegex(name, r"^woocommerce_buyer_[0-9a-f]{32}$")
 
 	def test_the_jobs_and_the_form_commit_inside_the_lock(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
@@ -680,15 +790,25 @@ class TestPausedSync(IntegrationTestCase):
 		):
 			sync.run()
 
-	def test_unpausing_syncs_the_orders_of_that_server(self):
+	def sync_paused_orders(self, since="2026-10-30 09:00:00", kept=None, paused=False):
+		"""
+		Run the job enqueued when SERVER was unpaused, with the date of the pause the server keeps
+		"""
 		with (
+			patch.object(sync_sales_orders, "is_order_sync_paused", return_value=paused),
+			patch.object(frappe.db, "get_value", return_value=kept),
+			patch.object(frappe.db, "set_value") as set_value,
 			patch.object(
 				sync_sales_orders, "get_names_of_wc_orders", return_value=[f"{SERVER}~12", f"{SERVER}~13"]
 			) as get_names,
 			patch.object(sync_sales_orders, "get_statuses_to_sync", return_value=["pending"]),
 			patch.object(sync_sales_orders, "enqueue_sales_order_sync") as enqueue,
 		):
-			sync_sales_orders.sync_paused_orders(SERVER, since="2026-10-30 09:00:00")
+			sync_sales_orders.sync_paused_orders(SERVER, since=since)
+		return get_names, enqueue, set_value
+
+	def test_unpausing_syncs_the_orders_of_that_server(self):
+		get_names, enqueue, _set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00")
 
 		self.assertEqual(get_names.call_args.kwargs["date_time_from"], "2026-10-30 09:00:00")
 		# Only that server is read, so the other shops' orders don't count against the limit of a sync
@@ -698,13 +818,83 @@ class TestPausedSync(IntegrationTestCase):
 			[f"{SERVER}~12", f"{SERVER}~13"],
 		)
 
-	def test_unpausing_without_a_date_does_not_sync_the_whole_shop(self):
+	def test_the_date_of_the_pause_is_cleared_once_the_orders_are_listed(self):
+		_get_names, _enqueue, set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00")
+
+		# Only while it is the date listed from, and the server isn't paused again
+		set_value.assert_called_once_with(
+			"WooCommerce Server",
+			{"name": SERVER, "pause_order_sync": 0, "order_sync_paused_since": "2026-10-30 09:00:00"},
+			"order_sync_paused_since",
+			None,
+			update_modified=False,
+		)
+
+	def test_a_listing_that_fails_keeps_the_date_for_the_next_try(self):
+		def fail(**kwargs):
+			raise ConnectionError
+
 		with (
-			patch.object(sync_sales_orders, "get_names_of_wc_orders") as get_names,
-			patch.object(sync_sales_orders, "enqueue_sales_order_sync") as enqueue,
+			patch.object(sync_sales_orders, "is_order_sync_paused", return_value=False),
+			patch.object(frappe.db, "get_value", return_value="2026-10-30 09:00:00"),
+			patch.object(frappe.db, "set_value") as set_value,
+			patch.object(sync_sales_orders, "get_names_of_wc_orders", side_effect=fail),
+			patch.object(sync_sales_orders, "get_statuses_to_sync", return_value=["pending"]),
+			self.assertRaises(ConnectionError),
 		):
-			sync_sales_orders.sync_paused_orders(SERVER, since=None)
+			sync_sales_orders.sync_paused_orders(SERVER, since="2026-10-30 09:00:00")
+		set_value.assert_not_called()
+
+	def test_the_date_the_server_keeps_wins(self):
+		# Paused again and unpaused before a job listed the orders: the earlier date is the one kept
+		get_names, _enqueue, _set_value = self.sync_paused_orders(
+			since="2026-11-02 09:00:00", kept="2026-10-30 09:00:00"
+		)
+		self.assertEqual(get_names.call_args.kwargs["date_time_from"], "2026-10-30 09:00:00")
+
+	def test_a_server_paused_again_waits_for_its_next_unpausing(self):
+		get_names, enqueue, set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00", paused=True)
+
 		get_names.assert_not_called()
+		enqueue.assert_not_called()
+		set_value.assert_not_called()
+
+	def test_unpausing_without_a_date_does_not_sync_the_whole_shop(self):
+		get_names, enqueue, set_value = self.sync_paused_orders(since=None, kept=None)
+
+		get_names.assert_not_called()
+		enqueue.assert_not_called()
+		set_value.assert_not_called()
+
+	def test_the_hourly_sync_tries_again_where_the_orders_werent_listed(self):
+		servers = [_dict(name=SERVER, order_sync_paused_since="2026-10-30 09:00:00")]
+		with (
+			patch.object(frappe, "get_all", return_value=servers) as get_all,
+			patch.object(tasks_sync, "get_job_status", return_value=None),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			sync_sales_orders.retry_paused_order_syncs()
+
+		self.assertEqual(
+			get_all.call_args.kwargs["filters"],
+			{"enabled": 1, "pause_order_sync": 0, "order_sync_paused_since": ["is", "set"]},
+		)
+		enqueue.assert_called_once()
+		self.assertEqual(
+			enqueue.call_args.args, ("woocommerce_conduit.tasks.sync_sales_orders.sync_paused_orders",)
+		)
+		kwargs = enqueue.call_args.kwargs
+		self.assertEqual(kwargs["job_id"], f"woocommerce_paused_orders::{SERVER}")
+		self.assertEqual((kwargs["woocommerce_server"], kwargs["since"]), (SERVER, "2026-10-30 09:00:00"))
+
+	def test_a_waiting_job_isnt_queued_again(self):
+		servers = [_dict(name=SERVER, order_sync_paused_since="2026-10-30 09:00:00")]
+		with (
+			patch.object(frappe, "get_all", return_value=servers),
+			patch.object(tasks_sync, "get_job_status", return_value=JobStatus.QUEUED),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			sync_sales_orders.retry_paused_order_syncs()
 		enqueue.assert_not_called()
 
 
@@ -724,11 +914,17 @@ class TestHourlySync(IntegrationTestCase):
 			patch.object(sync_sales_orders, "now", return_value="2026-10-30 11:00:00"),
 			patch.object(sync_sales_orders, "get_names_of_wc_orders", side_effect=get_names),
 			patch.object(sync_sales_orders, "enqueue_sales_order_sync") as enqueue,
+			patch.object(sync_sales_orders, "retry_paused_order_syncs") as retry_paused_order_syncs,
 			patch.object(frappe.db, "set_single_value") as set_single_value,
 		):
 			sync_woocommerce_orders_modified_since()
 		self.set_single_value = set_single_value
+		self.retry_paused_order_syncs = retry_paused_order_syncs
 		return settings, seen, enqueue
+
+	def test_the_orders_of_a_pause_not_listed_yet_are_tried_again(self):
+		self.run_hourly(names=[])
+		self.retry_paused_order_syncs.assert_called_once_with()
 
 	def test_syncs_since_the_last_run_and_moves_the_cursor(self):
 		_settings, seen, enqueue = self.run_hourly(names=["a~1", "b~2"])
@@ -1069,8 +1265,54 @@ class TestStatusActions(IntegrationTestCase):
 
 	def test_close(self):
 		sync = self.make()
-		sync.apply_status_actions({ACTION_CLOSE})
+		with patch.object(order_status, "get_open_stock_reservations", return_value=[]):
+			sync.apply_status_actions({ACTION_CLOSE})
 		sync.sales_order.update_status.assert_called_once_with("Closed")
+		sync.sales_order.cancel_stock_reservation_entries.assert_not_called()
+
+	def test_a_sales_order_that_reserves_stock_is_unreserved_before_it_is_closed(self):
+		# ERPNext refuses to close it while it reserves stock
+		sync = self.make()
+		with patch.object(order_status, "get_open_stock_reservations", return_value=["MAT-SRE-1"]) as get:
+			sync.apply_status_actions({ACTION_CLOSE})
+
+		get.assert_called_once_with("SAL-ORD-1")
+		self.assertEqual(
+			[
+				c
+				for c in sync.sales_order.mock_calls
+				if c[0] in ("cancel_stock_reservation_entries", "update_status")
+			],
+			[
+				call.cancel_stock_reservation_entries(sre_list=["MAT-SRE-1"], notify=False),
+				call.update_status("Closed"),
+			],
+		)
+
+	def test_only_the_reservations_that_hold_stock_are_cancelled(self):
+		def reserve(name, voucher_no="SAL-ORD-SRE-1", docstatus=1, delivered=0):
+			frappe.get_doc(
+				{
+					"doctype": "Stock Reservation Entry",
+					"name": name,
+					"voucher_type": "Sales Order",
+					"voucher_no": voucher_no,
+					"reserved_qty": 5,
+					"delivered_qty": delivered,
+					"docstatus": docstatus,
+				}
+			).db_insert()
+
+		reserve("SRE-TEST-HOLDS")
+		reserve("SRE-TEST-PART", delivered=2)
+		reserve("SRE-TEST-DELIVERED", delivered=5)
+		reserve("SRE-TEST-CANCELLED", docstatus=2)
+		reserve("SRE-TEST-OTHER", voucher_no="SAL-ORD-SRE-2")
+
+		self.assertEqual(
+			sorted(order_status.get_open_stock_reservations("SAL-ORD-SRE-1")),
+			["SRE-TEST-HOLDS", "SRE-TEST-PART"],
+		)
 
 	def test_skip_and_unknown_statuses_leave_the_order(self):
 		# Skip isn't active, and an empty set without a row is a status the map doesn't know
@@ -1103,7 +1345,10 @@ class TestStatusActions(IntegrationTestCase):
 		):
 			with self.subTest(values):
 				sync = self.make(**values)
-				with patch.object(frappe, "get_doc") as get_doc:
+				with (
+					patch.object(frappe, "get_doc") as get_doc,
+					patch.object(order_status, "get_open_stock_reservations", return_value=[]),
+				):
 					sync.apply_status_actions({ACTION_CANCEL})
 
 				get_doc.assert_not_called()
@@ -2319,11 +2564,14 @@ class TestLineValues(IntegrationTestCase):
 		self.assertTrue(rates_match(3.33, 10 / 3))
 		self.assertFalse(rates_match(3.32, 10 / 3))
 
-	def test_totals_allow_for_rounded_rates(self):
-		lines = [line(1, 10, 3, 10)]
-		# 3 x 3.33 is 9.99
-		self.assertFalse(totals_differ(9.99, 10, lines))
-		self.assertTrue(totals_differ(9.90, 10, lines))
+	def test_totals_differ_by_any_cent(self):
+		# 3 x 3.33 is 9.99, a grosz off what the customer paid, which a payment processor's check won't book
+		self.assertTrue(totals_differ(9.99, 10))
+		self.assertTrue(totals_differ(10.01, "10.00"))
+		self.assertFalse(totals_differ(10, "10.00"))
+		# Float noise is no difference
+		self.assertFalse(totals_differ(0.1 + 0.2, 0.3))
+		self.assertFalse(totals_differ(99.99000000001, "99.99"))
 
 
 class TestCharges(IntegrationTestCase):
@@ -3321,12 +3569,14 @@ class TestCustomer(IntegrationTestCase):
 			.name
 		)
 
-	def run_step(self, customer_id=0, account=None, field_map=(), **values):
+	def run_step(self, customer_id=0, account=None, field_map=(), hold_lock=None, **values):
 		"""
 		The customer step of an order Ann Smith placed as a guest, unless `customer_id` names an account, which
 		`account` is (the shop no longer has it when None). `values` change the order's fields.
 		"""
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		if hold_lock:
+			sync.hold_lock = hold_lock
 		order = _dict(
 			{
 				"name": f"{SERVER}~12",
@@ -3394,6 +3644,58 @@ class TestCustomer(IntegrationTestCase):
 			(sync.billing_address, sync.contact),
 		)
 		self.assertEqual(sync.customer_issues, [])
+
+	def test_the_buyer_is_found_or_made_under_its_lock(self):
+		# Two orders of a new buyer synced at once would each find no Customer and make one
+		events = []
+		find_customer_by_email = order_customer.find_customer_by_email
+		with patch.object(
+			order_customer,
+			"find_customer_by_email",
+			side_effect=lambda *args: events.append("find") or find_customer_by_email(*args),
+		):
+			self.run_step(hold_lock=lambda name: events.append(name))
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "", None, "ann@example.com"), "find"])
+
+		events.clear()
+		self.run_step(
+			field_map=[TAX_ID_ROW], meta_data=nip("PL1234567883"), hold_lock=lambda name: events.append(name)
+		)
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "1234567883", None, None)])
+
+	def test_an_account_no_row_names_takes_the_emails_lock_too(self):
+		# A guest's order of the same email, or an account's of another shop, could make the Customer meanwhile
+		events = []
+		find_customer_by_email = order_customer.find_customer_by_email
+		with patch.object(
+			order_customer,
+			"find_customer_by_email",
+			side_effect=lambda *args: events.append("find") or find_customer_by_email(*args),
+		):
+			_sync, name = self.run_step(
+				customer_id=7,
+				account={"username": "ann", "role": "customer"},
+				hold_lock=lambda lock: events.append(lock),
+			)
+		# The account's first, then the email's, always in that order
+		self.assertEqual(
+			events,
+			[
+				get_buyer_lock_name(SERVER, "", "ann", "ann@example.com"),
+				get_buyer_lock_name(SERVER, "", None, "ann@example.com"),
+				"find",
+			],
+		)
+
+		# Found by the account's row, the email isn't looked up nor locked
+		events.clear()
+		self.run_step(
+			customer_id=7,
+			account={"username": "ann", "role": "customer"},
+			hold_lock=lambda lock: events.append(lock),
+		)
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "", "ann", "ann@example.com")])
+		self.assertEqual(self.get_shops(name), [(SERVER, "ann")])
 
 	def test_a_guest_goes_to_the_customer_of_its_email_which_keeps_what_it_had(self):
 		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")

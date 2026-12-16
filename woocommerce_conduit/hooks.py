@@ -116,6 +116,7 @@ doc_events = {
 # 		return {**stock_values, "backorders": "notify"}
 #
 # Return the values to push, or None to keep them. Only WooCommerce Product writable_fields are written.
+# A disabled Item isn't passed to the methods: it goes as no stock and no backorders.
 # Call woocommerce_conduit.tasks.stock_update.enqueue_stock_update(item_code) to push again when the
 # data the method reads changes.
 #

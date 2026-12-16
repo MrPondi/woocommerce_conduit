@@ -565,6 +565,8 @@ class OrderImport(SynchroniseSalesOrder):
 	# An imported order shipped long ago, and a flag would hold back its invoice: notes (a phone number ERPNext
 	# can't take, an Item without a price) are told in a comment on its Sales Order instead
 	flag_notes = False
+	# It has made the order's Items when it takes the buyer's lock, which it commits only with the whole order
+	commits_on_lock = False
 
 	def __init__(
 		self, order_import, woocommerce_order_name: str, serials: dict[str, list[str]] | None = None
@@ -798,13 +800,8 @@ class OrderImport(SynchroniseSalesOrder):
 		sales_order.flags.created_by_sync = True
 		if flt(sales_order.per_delivered) >= 100:
 			return False
+		# With the reservations that ERPNext's auto-reserve made when the order was submitted
 		self.close_sales_order()
-		# Closing leaves the reservations that ERPNext's auto-reserve made when the order was submitted
-		if frappe.db.exists(
-			"Stock Reservation Entry",
-			{"voucher_type": "Sales Order", "voucher_no": sales_order.name, "docstatus": 1},
-		):
-			sales_order.cancel_stock_reservation_entries(notify=False)
 		return True
 
 

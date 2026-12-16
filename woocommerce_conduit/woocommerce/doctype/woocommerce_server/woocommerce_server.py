@@ -203,14 +203,16 @@ class WooCommerceServer(Document):
 
 	def track_order_sync_pause(self):
 		"""
-		Note when the order sync was paused, and when it is unpaused sync the orders that changed meanwhile
+		Note when the order sync was paused, and when it is unpaused sync the orders that changed meanwhile. The
+		date stays until that job has listed them (sync_paused_orders clears it), so one that fails is enqueued
+		again by the hourly sync (retry_paused_order_syncs).
 		"""
 		if not self.pause_order_sync:
 			if not self.is_new() and self.has_value_changed("pause_order_sync"):
 				self.sync_orders_changed_while_paused()
-			self.order_sync_paused_since = None
 		elif self.is_new() or self.has_value_changed("pause_order_sync"):
-			self.order_sync_paused_since = now()
+			# Paused again before the orders of the last pause were listed: they are listed from then
+			self.order_sync_paused_since = self.order_sync_paused_since or now()
 
 	def sync_orders_changed_while_paused(self):
 		if not self.order_sync_paused_since:
@@ -224,14 +226,10 @@ class WooCommerceServer(Document):
 				indicator="orange",
 			)
 			return
-		frappe.enqueue(
-			"woocommerce_conduit.tasks.sync_sales_orders.sync_paused_orders",
-			queue="long",
-			timeout=1500,
-			enqueue_after_commit=True,
-			woocommerce_server=self.name,
-			since=self.order_sync_paused_since,
-		)
+		# Imported here, as the sync imports this module
+		from woocommerce_conduit.tasks.sync_sales_orders import enqueue_paused_order_sync
+
+		enqueue_paused_order_sync(self.name, self.order_sync_paused_since, after_commit=True)
 		# The sync makes no Sales Order for an order it first sees completed
 		frappe.msgprint(
 			_(
