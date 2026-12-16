@@ -397,6 +397,21 @@ def flag_sales_order_issue(sales_order, message: str, *, finance: bool) -> None:
 		sales_order.db_set(values, update_modified=False)
 
 
+def get_made_from(sales_order_name: str) -> list[str]:
+	"""
+	The submitted documents made from a Sales Order, besides its invoices, deliveries and payments, as `Doctype
+	name`: Frappe won't cancel a Sales Order that a submitted document links to
+	"""
+	# Imported here, as the tax ID guards import the Customer lookups, which the order sync imports with this
+	from woocommerce_conduit.tasks.customer_tax_id import get_linked_documents
+
+	return get_linked_documents(
+		sales_order_name,
+		submitted_only=True,
+		leave_out=("Sales Invoice", "Delivery Note", "Payment Entry", "Journal Entry"),
+	)
+
+
 def get_open_stock_reservations(sales_order_name: str) -> list[str]:
 	"""
 	The submitted Stock Reservation Entries of a Sales Order that still hold stock, which ERPNext won't close it
@@ -442,6 +457,26 @@ class SalesOrderStatusMixin:
 		elif active:
 			self.resume_sales_order()
 
+	def run_status_actions(self, status: str, actions: frozenset[str], active: bool = False) -> None:
+		"""
+		Do what the order's new `status` ticks (apply_status_actions) as a step the pull doesn't depend on
+		(run_flagged): the new status and what else the pull writes stay, and a step that fails (a cancel that
+		something linked to the Sales Order refuses, a close that reserved stock refuses, a credit limit on a
+		resume) is flagged for a person, who does it by hand, rather than rolled back with the pull and tried
+		by nothing again, as the Sales Order has seen the status by then
+		"""
+		ok = self.run_flagged(
+			lambda: self.apply_status_actions(actions, active),
+			# The error goes in {0}, filled in by run_flagged
+			_("Its status in WooCommerce is now {0}, but the Sales Order could not follow it: {1}").format(
+				status, "{0}"
+			),
+			finance=True,
+		)
+		if not ok:
+			# A cancel or close that failed may have changed the document before it was refused
+			self.sales_order.reload()
+
 	def sync_deleted_order(self) -> None:
 		"""
 		The shop deleted the order for good. Its Sales Order does what the `trash` row of the status map ticks,
@@ -459,7 +494,7 @@ class SalesOrderStatusMixin:
 		# The shop's change wins over a status still to be pushed, and there is nothing to push it to
 		clear_status_push_due(sales_order)
 		sales_order.db_set("woocommerce_status", TRASH_STATUS, update_modified=False)
-		self.apply_status_actions(row.get_actions() if row else frozenset())
+		self.run_status_actions(TRASH_STATUS, row.get_actions() if row else frozenset())
 
 	def came_back(self, active: bool) -> bool:
 		"""
@@ -481,11 +516,11 @@ class SalesOrderStatusMixin:
 		"""
 		flag_sales_order_issue(self.sales_order, message, finance=finance)
 
-	def run_flagged(self, step, message: str, *, finance: bool) -> None:
+	def run_flagged(self, step, message: str, *, finance: bool) -> bool:
 		"""
 		Run a step that the Sales Order doesn't depend on. When it fails its changes are rolled back, and it
 		is logged and flagged on the Sales Order (`message` gets the error), instead of failing the sync and
-		with it the Sales Order.
+		with it the Sales Order. Returns whether the step went through.
 		"""
 		savepoint = "woocommerce_sync_step"
 		frappe.db.savepoint(savepoint)
@@ -498,6 +533,8 @@ class SalesOrderStatusMixin:
 				f"{frappe.get_traceback()}\n\nSales Order: {self.sales_order.name}",
 			)
 			self.flag_sync_issue(message.format(error), finance=finance)
+			return False
+		return True
 
 	def hold_sales_order(self) -> None:
 		if self.sales_order.docstatus == 1 and self.sales_order.status not in ("On Hold", "Closed"):
@@ -537,7 +574,10 @@ class SalesOrderStatusMixin:
 		delivered. An invoice is a person's, made when its payment was processed, so the sync neither cancels
 		nor deletes one: a Sales Order with any invoice, a draft included, a payment or a delivery is closed and
 		flagged instead, for a person to decide about the money and the goods. ERPNext won't cancel a closed one,
-		nor one that a draft invoice bills.
+		nor one that a draft invoice bills. Nor one that a submitted document was made from (a Pick List, a
+		Material Request, a Purchase Order, a Work Order, a Payment Request: get_made_from), which is closed and
+		flagged as well. Another app's document that links it, polish_payments' proforma say, is that app's to
+		cancel in the Sales Order's on_cancel; if it doesn't, the cancel fails and is flagged (run_status_actions).
 		"""
 		sales_order = self.sales_order
 		if sales_order.docstatus != 1:
@@ -557,6 +597,15 @@ class SalesOrderStatusMixin:
 			self.close_sales_order()
 			self.flag_sync_issue(
 				_("Cancelled in WooCommerce, but it was already invoiced, paid or delivered. It is closed."),
+				finance=True,
+			)
+			return
+		if made_from := get_made_from(sales_order.name):
+			self.close_sales_order()
+			self.flag_sync_issue(
+				_("Cancelled in WooCommerce, but {0} were made from it. It is closed.").format(
+					", ".join(made_from)
+				),
 				finance=True,
 			)
 			return

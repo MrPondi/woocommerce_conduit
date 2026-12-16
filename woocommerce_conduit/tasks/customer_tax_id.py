@@ -136,40 +136,51 @@ REFERENCING_DOCUMENTS = (
 MOVE_SAVEPOINT = "woocommerce_move_sales_order"
 
 
-def get_linked_documents(sales_order: str) -> list[str]:
+def get_linked_documents(
+	sales_order: str, submitted_only: bool = False, leave_out: tuple[str, ...] = ()
+) -> list[str]:
 	"""
 	The documents, not cancelled, that a Sales Order was made into or that pay it, as `Doctype name`: a Sales
-	Order with any can't be moved to another Customer, as they would stay with the one it has
+	Order with any can't be moved to another Customer, as they would stay with the one it has. Only those
+	submitted with `submitted_only`, which Frappe won't cancel the Sales Order with (get_made_from), and not of
+	the doctypes in `leave_out`.
 	"""
+	docstatus = 1 if submitted_only else ["<", 2]
 	linked = []
 	for doctype, fieldname, parent_doctype in LINKED_DOCUMENTS:
+		if (parent_doctype or doctype) in leave_out:
+			continue
 		names = frappe.get_all(
 			doctype,
-			filters={fieldname: sales_order, "docstatus": ["<", 2]},
+			# A child row has its parent's docstatus
+			filters={fieldname: sales_order, "docstatus": docstatus},
 			pluck="parent" if parent_doctype else "name",
 			distinct=True,
 		)
 		linked += [f"{parent_doctype or doctype} {name}" for name in names]
 	for doctype, type_field, name_field, parent_doctype in REFERENCING_DOCUMENTS:
+		if parent_doctype in leave_out:
+			continue
 		names = frappe.get_all(
 			doctype,
-			filters={type_field: "Sales Order", name_field: sales_order, "docstatus": ["<", 2]},
+			filters={type_field: "Sales Order", name_field: sales_order, "docstatus": docstatus},
 			pluck="parent",
 			distinct=True,
 		)
 		linked += [f"{parent_doctype} {name}" for name in names]
-	linked += [
-		f"Payment Request {name}"
-		for name in frappe.get_all(
-			"Payment Request",
-			filters={
-				"reference_doctype": "Sales Order",
-				"reference_name": sales_order,
-				"docstatus": ["<", 2],
-			},
-			pluck="name",
-		)
-	]
+	if "Payment Request" not in leave_out:
+		linked += [
+			f"Payment Request {name}"
+			for name in frappe.get_all(
+				"Payment Request",
+				filters={
+					"reference_doctype": "Sales Order",
+					"reference_name": sales_order,
+					"docstatus": docstatus,
+				},
+				pluck="name",
+			)
+		]
 	return linked
 
 

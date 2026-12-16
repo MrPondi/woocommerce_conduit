@@ -1147,7 +1147,7 @@ class TestCreatingOrders(IntegrationTestCase):
 
 
 class TestPullingStatus(IntegrationTestCase):
-	def pull(self, previous_status, status, actions):
+	def pull(self, previous_status, status, actions, error=None):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		calls = []
 		sync.sales_order = MagicMock(
@@ -1174,10 +1174,13 @@ class TestPullingStatus(IntegrationTestCase):
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
 			patch.object(
-				sync, "apply_status_actions", side_effect=lambda actions, active=False: calls.append(actions)
+				sync,
+				"apply_status_actions",
+				side_effect=error or (lambda actions, active=False: calls.append(actions)),
 			),
 			patch.object(sync, "update_sales_order_items", side_effect=lambda: calls.append("lines")),
 			patch.object(sync_sales_orders, "clear_status_push_due") as clear_status_push_due,
+			patch.object(frappe, "log_error"),
 		):
 			sync.update_sales_order(actions)
 		sync.cleared = clear_status_push_due
@@ -1199,6 +1202,22 @@ class TestPullingStatus(IntegrationTestCase):
 		# The note of an order was edited: a hold put on the Sales Order in ERPNext must stay
 		_sync, calls = self.pull("processing", "processing", SUBMIT)
 		self.assertEqual(calls, ["save", "lines"])
+
+	def test_a_status_the_sales_order_cannot_follow_is_flagged_and_the_pull_stays(self):
+		# Say a submitted proforma of another app links the Sales Order, and that app doesn't cancel it
+		error = frappe.LinkExistsError("Cannot cancel because Proforma Invoice PRO-1 is linked")
+		sync, calls = self.pull("pending", "cancelled", {ACTION_CANCEL}, error=error)
+
+		# The new status and the sync hash are written, so the order isn't pulled again for nothing, and then
+		# the flag
+		self.assertEqual(calls, ["save", "save"])
+		self.assertEqual(sync.sales_order.woocommerce_status, "cancelled")
+		self.assertTrue(sync.sales_order.woocommerce_last_sync_hash)
+		issue = sync.sales_order.woocommerce_sync_issue
+		self.assertIn("Its status in WooCommerce is now cancelled", issue)
+		self.assertIn("PRO-1", issue)
+		self.assertTrue(sync.sales_order.woocommerce_finance_issue)
+		sync.sales_order.reload.assert_called_once()
 
 	def test_a_status_the_shop_gave_wins_over_one_still_to_be_pushed(self):
 		# Staff completed the order in wp-admin after the Sales Order's push failed: the next pass mustn't push
@@ -1357,6 +1376,44 @@ class TestStatusActions(IntegrationTestCase):
 				sync.sales_order.db_set.assert_called_once()
 				self.assertTrue(flagged_issue(sync.sales_order))
 				self.assertTrue(flagged_as_finance(sync.sales_order))
+
+	def test_an_order_something_was_made_from_is_closed_and_flagged(self):
+		# Frappe won't cancel a Sales Order that a submitted document links to
+		sync = self.make()
+		with (
+			patch.object(order_status, "get_made_from", return_value=["Pick List PL-1"]) as get_made_from,
+			patch.object(order_status, "get_open_stock_reservations", return_value=[]),
+		):
+			sync.apply_status_actions({ACTION_CANCEL})
+
+		get_made_from.assert_called_once_with("SAL-ORD-1")
+		sync.sales_order.cancel.assert_not_called()
+		sync.sales_order.update_status.assert_called_once_with("Closed")
+		self.assertIn("Pick List PL-1", flagged_issue(sync.sales_order))
+		self.assertTrue(flagged_as_finance(sync.sales_order))
+
+	def test_what_was_made_from_an_order_is_what_is_submitted(self):
+		frappe.db.savepoint("made_from")
+		self.addCleanup(frappe.db.rollback, save_point="made_from")
+		for doctype, parenttype, parent, fieldname, docstatus in (
+			("Pick List Item", "Pick List", "_Test WC PL", "sales_order", 1),
+			("Purchase Order Item", "Purchase Order", "_Test WC PO", "sales_order", 0),
+			("Sales Invoice Item", "Sales Invoice", "_Test WC SI", "sales_order", 1),
+		):
+			frappe.get_doc(
+				{
+					"doctype": doctype,
+					"name": f"{parent} row",
+					"parent": parent,
+					"parenttype": parenttype,
+					"parentfield": "items",
+					fieldname: "_Test WC SO-R04",
+					"docstatus": docstatus,
+				}
+			).db_insert()
+
+		# A draft doesn't keep Frappe from cancelling it, and invoices are looked at before
+		self.assertEqual(order_status.get_made_from("_Test WC SO-R04"), ["Pick List _Test WC PL"])
 
 	def test_a_closed_order_stays_closed(self):
 		# ERPNext won't cancel a closed Sales Order
@@ -1897,7 +1954,7 @@ class TestDeletedOrders(IntegrationTestCase):
 
 		sync.sales_order.db_set.assert_called_once_with("woocommerce_status", "trash", update_modified=False)
 		self.assertTrue(sync.sales_order.flags.created_by_sync)
-		apply_status_actions.assert_called_once_with({ACTION_CANCEL})
+		apply_status_actions.assert_called_once_with({ACTION_CANCEL}, False)
 
 		# Trashed before, or synced as deleted already
 		sync = self.deleted(woocommerce_status="trash")
@@ -1916,7 +1973,7 @@ class TestDeletedOrders(IntegrationTestCase):
 	def test_a_push_takes_the_deletion_instead(self):
 		# Deleting the order is the change WooCommerce made, and there is no order to push to
 		sync = self.deleted()
-		self.sync_deleted(sync, push=True).assert_called_once_with({ACTION_CANCEL})
+		self.sync_deleted(sync, push=True).assert_called_once_with({ACTION_CANCEL}, False)
 
 
 class TestCheckedSyncIssue(IntegrationTestCase):

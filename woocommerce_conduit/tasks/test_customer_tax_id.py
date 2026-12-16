@@ -428,6 +428,74 @@ def sales_order_comments(name) -> int:
 	)
 
 
+class TestStatusStepOfARealSalesOrder(SalesOrderCase):
+	"""
+	What the shop's new status does to a real Sales Order, when Frappe refuses it (review R-04). Here for the
+	real Sales Orders these tests make.
+	"""
+
+	def link_pick_list(self, name):
+		# A submitted document made from it, which Frappe won't cancel the Sales Order with
+		frappe.get_doc(
+			{
+				"doctype": "Pick List Item",
+				"name": "_Test WC PL row",
+				"parent": "_Test WC PL",
+				"parenttype": "Pick List",
+				"parentfield": "locations",
+				"sales_order": name,
+				"docstatus": 1,
+			}
+		).db_insert()
+
+	def test_a_cancel_frappe_refuses_is_flagged_and_the_sales_order_stays(self):
+		from woocommerce_conduit.tasks import order_status
+		from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
+			ACTION_CANCEL,
+		)
+
+		name = self.make_sales_order(self.firm)
+		self.link_pick_list(name)
+		sync = self.make_sync()
+		sync.sales_order = frappe.get_doc("Sales Order", name)
+
+		# As though another app's document linked it, which the pre-check doesn't know
+		with (
+			patch.object(order_status, "get_made_from", return_value=[]),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			sync.run_status_actions("cancelled", frozenset({ACTION_CANCEL}))
+
+		log_error.assert_called_once()
+		values = frappe.db.get_value(
+			"Sales Order",
+			name,
+			["docstatus", "woocommerce_sync_issue", "woocommerce_finance_issue"],
+			as_dict=True,
+		)
+		self.assertEqual(values.docstatus, 1)
+		self.assertIn("Its status in WooCommerce is now cancelled", values.woocommerce_sync_issue)
+		self.assertIn("Pick List", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+		self.assertEqual(sync.sales_order.docstatus, 1)
+
+	def test_a_sales_order_something_was_made_from_is_closed(self):
+		from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
+			ACTION_CANCEL,
+		)
+
+		name = self.make_sales_order(self.firm)
+		self.link_pick_list(name)
+		sync = self.make_sync()
+		sync.sales_order = frappe.get_doc("Sales Order", name)
+
+		sync.run_status_actions("cancelled", frozenset({ACTION_CANCEL}))
+
+		values = frappe.db.get_value("Sales Order", name, ["status", "woocommerce_sync_issue"], as_dict=True)
+		self.assertEqual(values.status, "Closed")
+		self.assertIn("Pick List _Test WC PL were made from it", values.woocommerce_sync_issue)
+
+
 class TestFillOrderTaxId(SalesOrderCase):
 	"""
 	The patch that puts every Sales Order of a shop order on a Customer of its order's tax ID

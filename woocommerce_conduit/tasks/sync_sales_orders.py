@@ -643,7 +643,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if status_changed:
 			# The shop's status is the latest change, and wins over one of the Sales Order still to be pushed
 			clear_status_push_due(self.sales_order)
-			self.apply_status_actions(actions, active)
+			self.run_status_actions(wc_order_status, actions, active)
 
 	def create_sales_order(self, actions: frozenset[str]) -> None:
 		"""
