@@ -20,7 +20,7 @@ Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.up
 
 **Before go-live:** the user plans the two-way sync of order edits before kosiarkiluba.pl's orders go through ERPNext (review finding R-09, 2026-12-16).
 
-What a pull writes into an existing Sales Order today (`update_sales_order` in `tasks/sync_sales_orders.py`): the order's status (and what its row of the Order Status Map does when it changes), the customer note, the payment method's title and id, the sync hash, and the lines while nothing is delivered or invoiced (`update_sales_order_items`, Update Items, flagged after that). A tax ID added, changed or taken away is flagged (`get_tax_id_change`). Everything else of the order is read only when its Sales Order is made:
+What a pull writes into an existing Sales Order today (`update_sales_order` in `tasks/sync_sales_orders.py`): the order's status (and what its row of the Order Status Map does when it changes), the customer note, the payment method's title and id, the sync hash, and the lines while nothing is delivered or invoiced (`update_sales_order_items`, Update Items, flagged after that). A tax ID added or changed is followed, and one taken away flagged (`follow_tax_id_change`). Everything else of the order is read only when its Sales Order is made:
 
 - **Addresses.** The billing and shipping Address, the Contact and the parcel's recipient are set on create only (`set_customer_in_sales_order` in `tasks/order_customer.py`). A customer who phones to change the delivery address, or staff who fix a postcode in wp-admin, change nothing in ERPNext and nothing says so: the Delivery Note, the Shipment and the courier's label go to the old address. The user's answer is "it depends", so a pull should not follow the change by itself: compare the order's billing and shipping blocks with the Sales Order's Addresses (as `get_address_key` compares them) and flag the block that changed, for whoever ships or invoices. A button on the flagged Sales Order then takes the new address (an Address found or made as for a new order, `customer_address`, `shipping_address_name` and the recipient Contact), usable while nothing is delivered or invoiced.
 - **Shipping and fees.** A pull doesn't update the charges, and when the lines are the same it doesn't check the totals either, so a shipping cost or fee changed in wp-admin is neither followed nor flagged. Charges are built once (`build_charges`, or the Shipping Rule).
@@ -61,12 +61,6 @@ Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update
 `create_sales_order` logs and returns quietly when `create_or_link_customer_and_address` finds no Customer (an account without an email), so Create Sales Order on the WooCommerce Order form ends without a Sales Order and without saying why. `retry_unsynced_orders` tries such an order again and tells the System Managers after an hour, and the Error Log has the reason, but the person who clicked doesn't see it. Raising instead would show it on the form, fail the job, and fail an Order Import's order as it does now (`OrderImport` throws when no Sales Order was made).
 
 Start at: `SynchroniseSalesOrder.create_sales_order` in `tasks/sync_sales_orders.py`, `create_or_link_customer_and_address` in `tasks/order_customer.py`.
-
-### Move a Sales Order to its order's Customer from the form
-
-A tax ID added, changed or taken away in the shop after the Sales Order was made is flagged on it (`get_tax_id_change`), and the person who reads the flag cancels the Sales Order, amends it and changes its Customer by hand, finding or making the right Customer themselves. The buyer asking for a company's invoice afterwards is common. A button on the flagged Sales Order could do what the `fill_order_tax_id` patch does: `move_sales_order` finds or makes the order's Customer as for a new order, and cancels and amends the Sales Order onto it, when nothing links to it (`get_unmovable_reason`).
-
-Start at: `move_sales_order` and `get_unmovable_reason` in `tasks/customer_tax_id.py`, `public/js/sales_order.js`.
 
 ### A finance flag raised again after it was dealt with
 

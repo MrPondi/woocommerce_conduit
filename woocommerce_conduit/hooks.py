@@ -70,6 +70,8 @@ doc_events = {
 			"woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
 			# Only the app writes its flag: a form opened before a flag doesn't write its old values back
 			"woocommerce_conduit.tasks.order_status.keep_sync_issue",
+			# A person's amendment for another Customer is placed with that Customer's tax ID
+			"woocommerce_conduit.tasks.customer_tax_id.take_customer_tax_id",
 		],
 		"before_update_after_submit": "woocommerce_conduit.tasks.order_status.keep_sync_issue",
 		# An amendment owes none of the status pushes of the Sales Order it amends, and one of a Sales Order whose

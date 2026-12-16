@@ -624,6 +624,16 @@ class TestLockedSync(IntegrationTestCase):
 		)
 		self.assertIsNone(sync.held_locks)
 
+	def test_a_lock_held_already_is_not_taken_again(self):
+		# A lock file taken twice by one process waits for itself: the move of a Sales Order whose order's tax ID
+		# changed takes the tax ID's lock, and so does the lookup of the Customer it is moved to
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: (sync.hold_lock("buyer"), sync.hold_lock("buyer")), sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "commit", "unlock buyer", "unlock"],
+		)
+		self.assertFalse(sync.held_lock_names)
+
 	def test_a_sync_that_fails_lets_the_buyers_lock_go(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 
@@ -2161,7 +2171,9 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 		# A flag written without the helpers must say its kind as well, in the same function. A filter
 		# on it ("woocommerce_sync_issue": ["is", "set"]) only reads it.
 		app = Path(frappe.get_app_path("woocommerce_conduit"))
-		writes = re.compile(r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:(?!\s*\[))")
+		writes = re.compile(
+			r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:(?!\s*\[))"
+		)
 		kind = re.compile(r"woocommerce_finance_issue|\bfinance=|get_flag_values\(")
 		writers = []
 		for path in app.rglob("*.py"):

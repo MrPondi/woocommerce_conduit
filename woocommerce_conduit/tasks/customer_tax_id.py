@@ -12,8 +12,17 @@ import frappe
 from frappe import _
 from frappe.utils import cstr
 
-from woocommerce_conduit.tasks.order_customer import normalise_tax_id
+from woocommerce_conduit.tasks.order_customer import (
+	clean_tax_id,
+	find_customer_by_tax_id,
+	get_buyer_lock_name,
+	get_tax_id_issue,
+	is_refused_tax_id,
+	normalise_tax_id,
+)
+from woocommerce_conduit.tasks.order_status import get_order_invoices
 from woocommerce_conduit.tasks.sync import without_item_price_writes
+from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import get_address_data
 
 # How many Sales Orders a refusal names
 MAX_NAMED = 10
@@ -263,3 +272,144 @@ def move_sales_order(sales_order, sync) -> str:
 			).format(old_customer, sales_order.name, sync.order_tax_id or _("none")),
 		)
 	return amendment.name
+
+
+def follow_tax_id_change(sync) -> None:
+	"""
+	A pull of an order seen before, whose tax ID isn't the one its Sales Order was made with (get_tax_id_change):
+	the buyer asked for a company's invoice after placing it, say, and the shop's staff added its tax ID. `sync`
+	is the SynchroniseSalesOrder of the pull, with its Sales Order and order loaded.
+	- The Sales Order's Customer has the order's tax ID, or has none when the order has none: a person moved it
+	  there (Cancel, Amend for that Customer). It takes the tax ID, and nothing is flagged.
+	- A tax ID taken away, or one that isn't valid: flagged, as whose order it is is for a person to say.
+	- A submitted Sales Invoice bills it: flagged, as the invoice was issued to the Customer it has.
+	- Its Customer has no other Sales Order of a shop order placed with the tax ID it has (none, for a person's),
+	  and no other Customer has the new one: the Customer is given the tax ID, and the order's company name when
+	  it has one, which makes it the company's (give_customer_tax_id). Noted, without holding the invoice.
+	- Else it is moved to the Customer the order gets now, that of its tax ID or a new one (move_sales_order),
+	  unless something was made of it or pays it (get_unmovable_reason): then flagged.
+	"""
+	sales_order = sync.sales_order
+	issue = sync.get_tax_id_change(sales_order)
+	if not issue:
+		return
+	values, typed = sync.get_customer_values()
+	tax_id = cstr(values.get("tax_id"))
+	# Kept as it was typed before the sync took only a valid one
+	if normalise_tax_id(tax_id) == normalise_tax_id(clean_tax_id(sales_order.get("woocommerce_tax_id"))):
+		# The same tax ID, and what the buyer typed isn't one
+		sync.flag_sync_issue(issue, finance=True)
+		return
+
+	customer_tax_id = frappe.db.get_value("Customer", sales_order.customer, "tax_id")
+	if normalise_tax_id(customer_tax_id) == normalise_tax_id(tax_id):
+		sales_order.db_set("woocommerce_tax_id", tax_id, update_modified=False)
+		if is_refused_tax_id(typed):
+			sync.flag_sync_issue(get_tax_id_issue(typed), finance=True)
+		return
+	if not tax_id or sales_order.docstatus != 1:
+		sync.flag_sync_issue(issue, finance=True)
+		return
+	if any(invoice.docstatus == 1 for invoice in get_order_invoices(sales_order.name)):
+		sync.flag_sync_issue(issue, finance=True)
+		return
+
+	server = sales_order.woocommerce_server
+	# Another order's sync may give a Customer the tax ID, or make one with it, meanwhile
+	if lock_name := get_buyer_lock_name(server, tax_id, None, None):
+		sync.hold_lock(lock_name)
+	others = [row for row in get_shop_sales_orders([sales_order.customer]) if row.name != sales_order.name]
+	if not get_moved_off_tax_id(others, customer_tax_id, tax_id) and not find_customer_by_tax_id(
+		server, tax_id
+	):
+		step = lambda: give_customer_tax_id(sync, tax_id, customer_tax_id)  # noqa: E731
+		failure = _("its Customer could not be given it: {0}")
+	elif reason := get_unmovable_reason(sales_order):
+		sync.flag_sync_issue(
+			_("{0}. It wasn't moved to the order's Customer, as {1}").format(issue, reason), finance=True
+		)
+		return
+	else:
+		step = lambda: move_to_order_customer(sync)  # noqa: E731
+		failure = _("it could not be moved to the order's Customer: {0}")
+	# The issue is formatted already, and may hold braces of its own
+	escaped = issue.replace("{", "{{").replace("}", "}}")
+	if not sync.run_flagged(step, escaped + ". " + failure, finance=True):
+		# Rolled back, as the database has it
+		sync.sales_order.reload()
+
+
+def give_customer_tax_id(sync, tax_id: str, before) -> None:
+	"""
+	Give the Customer of the Sales Order the tax ID its order has now, and the order's company name with the type
+	Company when the order has one: it has no other Sales Order of a shop order placed with the tax ID it had
+	(follow_tax_id_change), so it is the company's now. The Sales Order takes the tax ID, and the Customer's
+	name and tax ID that ERPNext fetches onto it, and is noted, without holding the invoice. Its rows of the
+	shops stay, which the account's lookup doesn't find it by any more, as it has a tax ID.
+	"""
+	sales_order = sync.sales_order
+	company = cstr(get_address_data(sync.woocommerce_order, "billing").get("company")).strip()
+	# First, so the Customer's guard (validate_tax_id_change) finds it placed with the tax ID the Customer gets
+	sales_order.db_set("woocommerce_tax_id", tax_id, update_modified=False)
+	customer = frappe.get_doc("Customer", sales_order.customer)
+	customer.tax_id = tax_id
+	if company:
+		customer.customer_name = company
+		customer.customer_type = "Company"
+	customer.flags.ignore_mandatory = True
+	customer.save()
+	fetched = {"customer_name": customer.customer_name, "tax_id": customer.tax_id}
+	# Its title is the Customer's name when it was made
+	if sales_order.get("title") == sales_order.customer_name:
+		fetched["title"] = customer.customer_name
+	sales_order.db_set(fetched, update_modified=False)
+	placed = _("with {0}").format(before) if before else _("without a tax ID")
+	customer.add_comment(
+		"Comment",
+		_(
+			"Given tax ID {0}, as the shop's order of Sales Order {1} has it now, and none of its other Sales"
+			" Orders of shop orders was placed {2}."
+		).format(tax_id, sales_order.name, placed),
+	)
+	if company:
+		note = _(
+			"The order's tax ID is now {0}: its Customer {1} has it too, and the company's name, {2}, as no other"
+			" order of theirs was placed {3}"
+		).format(tax_id, customer.name, company, placed)
+	else:
+		note = _(
+			"The order's tax ID is now {0}: its Customer {1} has it too, as no other order of theirs was placed {2}"
+		).format(tax_id, customer.name, placed)
+	sync.flag_sync_issue(note, finance=False)
+
+
+def move_to_order_customer(sync) -> None:
+	"""
+	Move the Sales Order of the pull to the Customer its order gets now (move_sales_order), and carry on with the
+	amendment
+	"""
+	amendment = move_sales_order(sync.sales_order, sync)
+	sync.sales_order = frappe.get_doc("Sales Order", amendment)
+	sync.sales_order.flags.created_by_sync = True
+
+
+def take_customer_tax_id(doc, method=None) -> None:
+	"""
+	Sales Order validate: a person's amendment of a shop order's Sales Order for another Customer, made as its
+	order's tax ID changed, is placed with the tax ID of the Customer they picked rather than the one it copied,
+	and with the copied one again when they pick the amended Sales Order's Customer back. The next pull flags it
+	if the order doesn't have that tax ID (follow_tax_id_change).
+	"""
+	if doc.flags.created_by_sync or not doc.amended_from or doc.docstatus == 2:
+		return
+	if not (doc.get("woocommerce_server") and doc.get("woocommerce_id")):
+		return
+	amended = frappe.db.get_value(
+		"Sales Order", doc.amended_from, ["customer", "woocommerce_tax_id"], as_dict=True
+	)
+	if not amended:
+		return
+	if amended.customer == doc.customer:
+		doc.woocommerce_tax_id = amended.woocommerce_tax_id
+	else:
+		doc.woocommerce_tax_id = clean_tax_id(frappe.db.get_value("Customer", doc.customer, "tax_id"))

@@ -15,6 +15,7 @@ from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
+from woocommerce_conduit.tasks.customer_tax_id import follow_tax_id_change
 from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
@@ -266,6 +267,8 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	commits_on_lock = True
 	# The locks held until the order's lock is let go, while run_locked runs
 	held_locks: ExitStack | None = None
+	# Their names, as a lock file isn't taken twice by one process: the second waits for the first
+	held_lock_names: frozenset[str] | set[str] = frozenset()
 	commit_on_lock = False
 
 	def __init__(
@@ -360,6 +363,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			ExitStack() as held_locks,
 		):
 			self.held_locks = held_locks
+			self.held_lock_names = set()
 			self.commit_on_lock = commit and self.commits_on_lock
 			if commit:
 				commit_order_sync()
@@ -379,6 +383,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 				raise
 			finally:
 				self.held_locks = None
+				self.held_lock_names = frozenset()
 
 	def hold_lock(self, lock_name: str) -> None:
 		"""
@@ -386,11 +391,13 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		waits for it sees what this one made: a buyer's, so two orders of a new buyer synced at once don't make
 		two Customers. A sync that may commit (a job's, the form's) commits once it holds it, as REPEATABLE READ
 		would show it the database as of its first read, maybe before the sync that held the lock committed.
-		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken.
+		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken, and a lock held
+		already isn't taken again.
 		"""
-		if self.held_locks is None:
+		if self.held_locks is None or lock_name in self.held_lock_names:
 			return
 		self.held_locks.enter_context(filelock(lock_name, timeout=120))
+		self.held_lock_names.add(lock_name)
 		if self.commit_on_lock:
 			commit_order_sync()
 
@@ -620,9 +627,8 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		self.sales_order.flags.created_by_sync = True
 		self.sales_order.db_set(values, update_modified=False)
 
-		# A tax ID added, changed or taken away in the shop: the Customer stays, for a person to decide
-		if issue := self.get_tax_id_change(self.sales_order):
-			self.flag_sync_issue(issue, finance=True)
+		# A tax ID added, changed or taken away in the shop
+		follow_tax_id_change(self)
 
 		if came_back and self.sales_order.status == "Closed":
 			self.run_flagged(

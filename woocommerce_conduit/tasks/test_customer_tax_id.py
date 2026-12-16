@@ -9,7 +9,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
 from woocommerce_conduit.patches.v1 import fill_order_tax_id
-from woocommerce_conduit.tasks import sync_sales_orders
+from woocommerce_conduit.tasks import customer_tax_id, sync_sales_orders
 from woocommerce_conduit.tasks.customer_tax_id import (
 	get_linked_documents,
 	move_sales_order,
@@ -186,7 +186,7 @@ class TestTaxIdChange(TaxIdCase):
 	def test_a_shop_whose_map_reads_no_tax_id_never_knew_it(self):
 		self.assertIsNone(self.change(NIP, field_map=()))
 
-	def test_a_pull_flags_it_and_keeps_the_customer(self):
+	def test_a_pull_follows_it(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~31")
 		sync.sales_order = MagicMock(
 			docstatus=1,
@@ -208,19 +208,11 @@ class TestTaxIdChange(TaxIdCase):
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=server),
 			patch.object(sync, "update_sales_order_items"),
+			patch.object(sync_sales_orders, "follow_tax_id_change") as follow,
 		):
 			sync.update_sales_order(frozenset(), active=True)
 
-		flags = [
-			call.args[0]
-			for call in sync.sales_order.db_set.call_args_list
-			if "woocommerce_sync_issue" in call.args[0]
-		]
-		self.assertEqual(len(flags), 1)
-		self.assertIn(f"is now {NIP}", flags[0]["woocommerce_sync_issue"])
-		# Who to invoice is in question
-		self.assertEqual(flags[0]["woocommerce_finance_issue"], 1)
-		self.assertNotIn("customer", sync.sales_order.db_set.call_args_list[0].args[0])
+		follow.assert_called_once_with(sync)
 
 
 class TestCustomerGuards(TaxIdCase):
@@ -345,7 +337,7 @@ class SalesOrderCase(TaxIdCase):
 				"company": self.company,
 				"transaction_date": nowdate(),
 				"delivery_date": add_days(nowdate(), 7),
-				"po_no": "1031",
+				"po_no": f"10{woocommerce_id}",
 				"woocommerce_server": SERVER,
 				"woocommerce_id": woocommerce_id,
 				"woocommerce_tax_id": "",
@@ -724,3 +716,266 @@ class TestStaleFormKeepsTheFlag(SalesOrderCase):
 		self.assertEqual(stored.woocommerce_customer_note, "Leave it at the door")
 		self.assertEqual(stored.woocommerce_sync_issue, "Placed as Ann Smith, but its Customer is Bob")
 		self.assertTrue(has_open_finance_issue(stored))
+
+
+class TestFollowTaxIdChange(SalesOrderCase):
+	"""
+	A tax ID added or changed in the shop after the Sales Order was made, which a pull follows (review R-11)
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.person = insert_customer("_Test WC Ann", customer_type="Individual")
+
+	def pull(self, name, tax_id=OTHER_NIP, **order_values):
+		sync = self.make_sync(meta_data=nip(tax_id) if tax_id else "[]", **order_values)
+		sync.sales_order = frappe.get_doc("Sales Order", name)
+		sync.sales_order.flags.created_by_sync = True
+		with patch.object(frappe, "log_error") as self.log_error:
+			customer_tax_id.follow_tax_id_change(sync)
+		return sync
+
+	def sales_order(self, name) -> _dict:
+		return frappe.db.get_value(
+			"Sales Order",
+			name,
+			[
+				"docstatus",
+				"customer",
+				"customer_name",
+				"tax_id",
+				"woocommerce_tax_id",
+				"woocommerce_sync_issue",
+				"woocommerce_finance_issue",
+			],
+			as_dict=True,
+		)
+
+	def customer(self, name) -> _dict:
+		return frappe.db.get_value(
+			"Customer", name, ["tax_id", "customer_name", "customer_type"], as_dict=True
+		)
+
+	def link_invoice(self, sales_order, docstatus):
+		frappe.get_doc(
+			{
+				"doctype": "Sales Invoice",
+				"name": f"_Test WC SI {docstatus}",
+				"customer": self.person,
+				"company": self.company,
+				"docstatus": docstatus,
+			}
+		).db_insert()
+		frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Item",
+				"name": f"_Test WC SI row {docstatus}",
+				"parent": f"_Test WC SI {docstatus}",
+				"parenttype": "Sales Invoice",
+				"parentfield": "items",
+				"sales_order": sales_order,
+				"docstatus": docstatus,
+			}
+		).db_insert()
+
+	def test_a_customer_without_other_orders_becomes_the_company(self):
+		name = self.make_sales_order(self.person)
+
+		sync = self.pull(name, billing_company="Ann's Firm")
+
+		self.assertEqual(
+			self.customer(self.person),
+			{"tax_id": OTHER_NIP, "customer_name": "Ann's Firm", "customer_type": "Company"},
+		)
+		values = self.sales_order(name)
+		self.assertEqual(
+			(
+				values.docstatus,
+				values.customer,
+				values.customer_name,
+				values.tax_id,
+				values.woocommerce_tax_id,
+			),
+			(1, self.person, "Ann's Firm", OTHER_NIP, OTHER_NIP),
+		)
+		# Noted, without holding the invoice
+		self.assertIn(f"The order's tax ID is now {OTHER_NIP}", values.woocommerce_sync_issue)
+		self.assertIn("Ann's Firm", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 0)
+		self.log_error.assert_not_called()
+		# The next pull has nothing to follow
+		self.assertIsNone(sync.get_tax_id_change(frappe.get_doc("Sales Order", name)))
+
+	def test_without_a_company_name_the_customer_keeps_its_name(self):
+		name = self.make_sales_order(self.person)
+
+		self.pull(name)
+
+		self.assertEqual(
+			self.customer(self.person),
+			{"tax_id": OTHER_NIP, "customer_name": "_Test WC Ann", "customer_type": "Individual"},
+		)
+		self.assertEqual(self.sales_order(name).woocommerce_tax_id, OTHER_NIP)
+
+	def test_a_draft_invoice_does_not_stop_it(self):
+		name = self.make_sales_order(self.person)
+		self.link_invoice(name, 0)
+
+		self.pull(name)
+
+		self.assertEqual(self.customer(self.person).tax_id, OTHER_NIP)
+
+	def test_an_invoiced_order_is_only_flagged(self):
+		name = self.make_sales_order(self.person)
+		self.link_invoice(name, 1)
+
+		self.pull(name)
+
+		self.assertIsNone(self.customer(self.person).tax_id)
+		values = self.sales_order(name)
+		self.assertEqual((values.docstatus, values.woocommerce_tax_id), (1, ""))
+		self.assertIn(f"The order's tax ID is now {OTHER_NIP}", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+
+	def test_the_order_of_a_customer_with_other_orders_is_moved(self):
+		other = self.make_sales_order(self.person, woocommerce_id="32")
+		name = self.make_sales_order(self.person)
+
+		sync = self.pull(name)
+
+		# The person's other order stays theirs
+		self.assertIsNone(self.customer(self.person).tax_id)
+		self.assertEqual(self.sales_order(other).docstatus, 1)
+		self.assertEqual(self.sales_order(name).docstatus, 2)
+		# The pull carries on with the amendment, on a new Customer of the tax ID
+		amendment = sync.sales_order
+		self.assertEqual((amendment.amended_from, amendment.docstatus), (name, 1))
+		self.assertEqual(self.customer(amendment.customer).tax_id, OTHER_NIP)
+		self.assertEqual(amendment.woocommerce_tax_id, OTHER_NIP)
+		self.assertEqual(sync_sales_orders.find_sales_order(SERVER, "31"), amendment.name)
+		self.log_error.assert_not_called()
+
+	def test_the_order_of_a_tax_id_another_customer_has_is_moved_to_it(self):
+		name = self.make_sales_order(self.person)
+
+		sync = self.pull(name, tax_id=NIP)
+
+		self.assertIsNone(self.customer(self.person).tax_id)
+		self.assertEqual((sync.sales_order.customer, sync.sales_order.woocommerce_tax_id), (self.firm, NIP))
+		self.assertEqual(self.sales_order(name).docstatus, 2)
+
+	def test_an_order_that_cant_be_moved_is_flagged(self):
+		self.make_sales_order(self.person, woocommerce_id="32")
+		name = self.make_sales_order(self.person)
+		frappe.get_doc(
+			{
+				"doctype": "Payment Entry Reference",
+				"name": "_Test WC PER",
+				"parent": "_Test WC PE",
+				"parenttype": "Payment Entry",
+				"parentfield": "references",
+				"reference_doctype": "Sales Order",
+				"reference_name": name,
+				"docstatus": 0,
+			}
+		).db_insert()
+
+		sync = self.pull(name)
+
+		values = self.sales_order(name)
+		self.assertEqual((values.docstatus, values.customer), (1, self.person))
+		self.assertIn(
+			"It wasn't moved to the order's Customer, as Payment Entry _Test WC PE",
+			values.woocommerce_sync_issue,
+		)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+		self.assertEqual(sync.sales_order.name, name)
+
+	def test_a_tax_id_taken_away_is_flagged(self):
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", NIP)
+
+		self.pull(name, tax_id=None)
+
+		values = self.sales_order(name)
+		self.assertEqual((values.customer, values.woocommerce_tax_id), (self.firm, NIP))
+		self.assertIn("The order's tax ID is now none", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+
+	def test_a_sales_order_a_person_moved_takes_the_tax_id_of_its_order(self):
+		# Amended for the Customer of the order's tax ID, or of none, with the tax ID it copied
+		for customer, made_with, tax_id, kept in ((self.firm, "", NIP, NIP), (self.person, NIP, None, "")):
+			with self.subTest(customer=customer):
+				name = self.make_sales_order(customer, woocommerce_id=f"moved-{customer}")
+				frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", made_with)
+
+				self.pull(name, tax_id=tax_id)
+
+				values = self.sales_order(name)
+				self.assertEqual((values.woocommerce_tax_id, values.woocommerce_sync_issue), (kept, None))
+
+	def test_a_change_that_fails_is_flagged_and_rolled_back(self):
+		name = self.make_sales_order(self.person)
+
+		def give(sync, tax_id, before):
+			frappe.db.set_value("Customer", self.person, "tax_id", tax_id)
+			raise frappe.ValidationError("broken")
+
+		with patch.object(customer_tax_id, "give_customer_tax_id", give):
+			sync = self.pull(name)
+
+		self.assertIsNone(self.customer(self.person).tax_id)
+		values = self.sales_order(name)
+		self.assertIn("its Customer could not be given it: broken", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+		self.log_error.assert_called_once()
+		self.assertEqual(sync.sales_order.docstatus, 1)
+
+	def test_a_move_that_fails_is_flagged_and_rolled_back(self):
+		self.make_sales_order(self.person, woocommerce_id="32")
+		name = self.make_sales_order(self.person)
+
+		def move(sales_order, sync):
+			sales_order.cancel()
+			raise frappe.ValidationError("broken")
+
+		with patch.object(customer_tax_id, "move_sales_order", move):
+			sync = self.pull(name)
+
+		values = self.sales_order(name)
+		self.assertEqual(values.docstatus, 1)
+		self.assertIn("it could not be moved to the order's Customer: broken", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+		# As the database has it, for the rest of the pull
+		self.assertEqual((sync.sales_order.name, sync.sales_order.docstatus), (name, 1))
+
+	def test_a_persons_amendment_for_another_customer_takes_its_tax_id(self):
+		from woocommerce_conduit import hooks
+
+		self.assertIn(
+			"woocommerce_conduit.tasks.customer_tax_id.take_customer_tax_id",
+			hooks.doc_events["Sales Order"]["validate"],
+		)
+		name = self.make_sales_order(self.person)
+		sales_order = frappe.get_doc("Sales Order", name)
+		sales_order.flags.created_by_sync = True
+		sales_order.cancel()
+		# As the form's Amend makes it, for the Customer of the order's new tax ID
+		amendment = frappe.copy_doc(sales_order)
+		amendment.amended_from = name
+		amendment.docstatus = 0
+		amendment.customer = self.firm
+		amendment.insert()
+		self.assertEqual(amendment.woocommerce_tax_id, NIP)
+
+		# Picked back, it has the one it copied
+		amendment.customer = self.person
+		amendment.save()
+		self.assertEqual(amendment.woocommerce_tax_id, "")
+
+		amendment.customer = self.firm
+		amendment.submit()
+		# The order has the tax ID now: nothing to flag
+		self.pull(amendment.name, tax_id=NIP)
+		values = self.sales_order(amendment.name)
+		self.assertEqual((values.woocommerce_tax_id, values.woocommerce_sync_issue), (NIP, None))
