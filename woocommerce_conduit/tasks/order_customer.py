@@ -681,6 +681,11 @@ class SalesOrderCustomerMixin:
 		else:
 			name = find_customer_by_account(server, identifier) if identifier else None
 			if not name:
+				# An account no row names takes the email's lock too, as a guest's order of the email, or an
+				# account's of another shop, may make the Customer meanwhile. Always after the account's, so the
+				# locks are taken in one order.
+				if identifier and (email_lock := get_buyer_lock_name(server, "", None, buyer.email)):
+					self.hold_lock(email_lock)
 				name = find_customer_by_email(server, buyer.email)
 				account_by_email = bool(name and identifier)
 		found_by_tax_id = bool(name and buyer.tax_id)

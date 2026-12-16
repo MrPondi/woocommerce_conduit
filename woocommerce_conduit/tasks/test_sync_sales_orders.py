@@ -3663,6 +3663,40 @@ class TestCustomer(IntegrationTestCase):
 		)
 		self.assertEqual(events, [get_buyer_lock_name(SERVER, "1234567883", None, None)])
 
+	def test_an_account_no_row_names_takes_the_emails_lock_too(self):
+		# A guest's order of the same email, or an account's of another shop, could make the Customer meanwhile
+		events = []
+		find_customer_by_email = order_customer.find_customer_by_email
+		with patch.object(
+			order_customer,
+			"find_customer_by_email",
+			side_effect=lambda *args: events.append("find") or find_customer_by_email(*args),
+		):
+			_sync, name = self.run_step(
+				customer_id=7,
+				account={"username": "ann", "role": "customer"},
+				hold_lock=lambda lock: events.append(lock),
+			)
+		# The account's first, then the email's, always in that order
+		self.assertEqual(
+			events,
+			[
+				get_buyer_lock_name(SERVER, "", "ann", "ann@example.com"),
+				get_buyer_lock_name(SERVER, "", None, "ann@example.com"),
+				"find",
+			],
+		)
+
+		# Found by the account's row, the email isn't looked up nor locked
+		events.clear()
+		self.run_step(
+			customer_id=7,
+			account={"username": "ann", "role": "customer"},
+			hold_lock=lambda lock: events.append(lock),
+		)
+		self.assertEqual(events, [get_buyer_lock_name(SERVER, "", "ann", "ann@example.com")])
+		self.assertEqual(self.get_shops(name), [(SERVER, "ann")])
+
 	def test_a_guest_goes_to_the_customer_of_its_email_which_keeps_what_it_had(self):
 		ann = self.make_customer("Ann", "Ann Smith", "Guest-5")
 		contact = self.make_contact(ann, "Ann", "Smith", "ann@example.com")
