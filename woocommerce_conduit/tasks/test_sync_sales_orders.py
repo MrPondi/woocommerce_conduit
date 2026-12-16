@@ -2319,11 +2319,14 @@ class TestLineValues(IntegrationTestCase):
 		self.assertTrue(rates_match(3.33, 10 / 3))
 		self.assertFalse(rates_match(3.32, 10 / 3))
 
-	def test_totals_allow_for_rounded_rates(self):
-		lines = [line(1, 10, 3, 10)]
-		# 3 x 3.33 is 9.99
-		self.assertFalse(totals_differ(9.99, 10, lines))
-		self.assertTrue(totals_differ(9.90, 10, lines))
+	def test_totals_differ_by_any_cent(self):
+		# 3 x 3.33 is 9.99, a grosz off what the customer paid, which a payment processor's check won't book
+		self.assertTrue(totals_differ(9.99, 10))
+		self.assertTrue(totals_differ(10.01, "10.00"))
+		self.assertFalse(totals_differ(10, "10.00"))
+		# Float noise is no difference
+		self.assertFalse(totals_differ(0.1 + 0.2, 0.3))
+		self.assertFalse(totals_differ(99.99000000001, "99.99"))
 
 
 class TestCharges(IntegrationTestCase):
