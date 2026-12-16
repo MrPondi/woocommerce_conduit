@@ -13,10 +13,13 @@ import frappe
 from frappe import _
 from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.utils import cint, cstr, escape_html, get_datetime, now_datetime
-from frappe.utils.background_jobs import is_job_enqueued
 
 from woocommerce_conduit.integrations import skip_while_off
-from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
+from woocommerce_conduit.tasks.sync import (
+	NOTIFICATION_TYPE,
+	get_notified_users,
+	is_queued_or_running,
+)
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	MAX_ORDERS_PER_SYNC,
 	enqueue_sales_order_sync,
@@ -149,7 +152,7 @@ def retry_order(woocommerce_order_name: str, days: int) -> bool:
 	What a pass knows of the order is kept in the cache for as long as the order can be listed. If the cache is
 	lost, the order is counted from the next pass again, and a person may be told of it twice.
 	"""
-	if is_job_enqueued(get_order_sync_job_id(woocommerce_order_name)):
+	if is_queued_or_running(get_order_sync_job_id(woocommerce_order_name)):
 		return False
 
 	now = now_datetime()

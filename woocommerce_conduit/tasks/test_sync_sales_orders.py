@@ -478,13 +478,14 @@ class TestOrderLookup(IntegrationTestCase):
 
 
 class TestJobs(IntegrationTestCase):
-	def enqueue(self, status):
+	def enqueue(self, status, next_status=None):
+		job_id = f"woocommerce_order_sync::{SERVER}~12"
+		statuses = {job_id: status, f"{job_id}::next": next_status}
 		with (
-			patch.object(tasks_sync, "get_job_status", return_value=status) as get_job_status,
+			patch.object(tasks_sync, "get_job_status", side_effect=statuses.get),
 			patch.object(frappe, "enqueue") as enqueue,
 		):
 			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
-		get_job_status.assert_called_once_with(f"woocommerce_order_sync::{SERVER}~12")
 		return enqueue
 
 	def test_jobs_get_names_and_are_deduplicated(self):
@@ -507,9 +508,30 @@ class TestJobs(IntegrationTestCase):
 		enqueue = self.enqueue(JobStatus.STARTED)
 
 		enqueue.assert_called_once()
-		self.assertNotIn("job_id", enqueue.call_args.kwargs)
+		self.assertEqual(enqueue.call_args.kwargs["job_id"], f"woocommerce_order_sync::{SERVER}~12::next")
 		self.assertEqual(enqueue.call_args.kwargs["woocommerce_order_name"], f"{SERVER}~12")
 		self.assertTrue(enqueue.call_args.kwargs["enqueue_after_commit"])
+
+	def test_two_webhooks_while_the_job_runs_queue_one_job_behind_it(self):
+		# A payment's order.updated webhooks, say, while the job of the order's creation runs
+		job_id = f"woocommerce_order_sync::{SERVER}~12"
+		statuses = {job_id: JobStatus.STARTED}
+
+		def enqueue(method, job_id=None, **kwargs):
+			statuses[job_id] = JobStatus.QUEUED
+
+		with (
+			patch.object(tasks_sync, "get_job_status", side_effect=statuses.get),
+			patch.object(frappe, "enqueue", side_effect=enqueue) as frappe_enqueue,
+		):
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
+
+		frappe_enqueue.assert_called_once()
+		self.assertEqual(frappe_enqueue.call_args.kwargs["job_id"], f"{job_id}::next")
+		# The retry of unsynced orders sees it
+		with patch.object(tasks_sync, "is_job_enqueued", side_effect=lambda job: job == f"{job_id}::next"):
+			self.assertTrue(tasks_sync.is_queued_or_running(job_id))
 
 	def test_both_sides_of_an_order_share_a_lock(self):
 		from_woocommerce = make_sync(woocommerce_order_name=f"{SERVER}~12")

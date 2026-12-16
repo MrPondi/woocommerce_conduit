@@ -6,7 +6,7 @@ import frappe
 from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _, _dict
 from frappe.utils import flt
-from frappe.utils.background_jobs import get_job_status
+from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.user import get_users_with_role
 from rq.job import JobStatus
 
@@ -114,19 +114,39 @@ def get_sales_units(item_codes) -> dict[str, _dict]:
 	return units
 
 
+def get_job_ids(job_id: str) -> tuple[str, str]:
+	"""
+	The ids a job of `job_id` runs under (enqueue_unless_queued): its own, and that of the one queued behind it
+	while it runs
+	"""
+	return job_id, f"{job_id}::next"
+
+
 def enqueue_unless_queued(method: str, job_id: str, **kwargs):
 	"""
-	Enqueue a job, unless a job with this id is still waiting in the queue: that one reads the values when
-	it runs. A job that has started may have read them already, so it doesn't count, unlike with Frappe's
-	`deduplicate`. The next job then gets an id of its own, as the started job holds this one.
+	Enqueue a job, unless one is still waiting in the queue: that one reads the values when it runs. A job that
+	has started may have read them already, so it doesn't count, unlike with Frappe's `deduplicate`: the next
+	job is queued behind it under the other of its two ids (get_job_ids), whichever isn't running. So one job of
+	an id runs and at most one waits, however many changes come meanwhile, and the next change after a job
+	started always gets one. Only when both ids run at once (two workers, one waiting for the other's lock) is
+	another queued without an id.
 	"""
-	status = get_job_status(job_id)
-	if status == JobStatus.QUEUED:
+	statuses = {job: get_job_status(job) for job in get_job_ids(job_id)}
+	if JobStatus.QUEUED in statuses.values():
 		return
-	if status == JobStatus.STARTED:
-		frappe.enqueue(method, **kwargs)
+	free = [job for job, status in statuses.items() if status != JobStatus.STARTED]
+	if free:
+		frappe.enqueue(method, job_id=free[0], deduplicate=True, **kwargs)
 	else:
-		frappe.enqueue(method, job_id=job_id, deduplicate=True, **kwargs)
+		frappe.enqueue(method, **kwargs)
+
+
+def is_queued_or_running(job_id: str) -> bool:
+	"""
+	Whether a job enqueued through enqueue_unless_queued under `job_id` waits in the queue or runs, under
+	either of its ids
+	"""
+	return any(is_job_enqueued(job) for job in get_job_ids(job_id))
 
 
 def enqueue_after_commit_unless_queued(method: str, job_id: str, **kwargs):

@@ -19,7 +19,6 @@ from datetime import datetime, timedelta
 import frappe
 from frappe import _
 from frappe.utils import get_datetime, now_datetime
-from frappe.utils.background_jobs import is_job_enqueued
 
 from woocommerce_conduit.integrations import skip_while_off
 from woocommerce_conduit.tasks.order_status import (
@@ -32,6 +31,7 @@ from woocommerce_conduit.tasks.order_status import (
 	get_status_to_push,
 	pushes_statuses,
 )
+from woocommerce_conduit.tasks.sync import is_queued_or_running
 from woocommerce_conduit.tasks.sync_sales_orders import has_replacement, is_order_sync_paused
 
 # How long a push is tried, from when it could first be. The shop may have moved on by then.
@@ -90,7 +90,7 @@ def retry_status_push(sales_order: frappe._dict, live: bool, now: datetime) -> N
 		wait_for_status_push(sales_order.name, now)
 		return
 
-	if is_job_enqueued(get_status_push_job_id(sales_order.name)):
+	if is_queued_or_running(get_status_push_job_id(sales_order.name)):
 		return
 	since = get_datetime(since)
 	if since < now - timedelta(days=STATUS_PUSH_DAYS):

@@ -80,7 +80,9 @@ class Shop:
 				"leave_out_imported",
 				side_effect=lambda server, names: [n for n in names if n not in self.with_sales_order],
 			),
-			patch.object(unsynced_orders, "is_job_enqueued", side_effect=lambda job_id: job_id in job_ids),
+			patch.object(
+				unsynced_orders, "is_queued_or_running", side_effect=lambda job_id: job_id in job_ids
+			),
 			patch.object(unsynced_orders, "enqueue_sales_order_sync", side_effect=self.enqueue),
 			patch.object(unsynced_orders, "now_datetime", return_value=self.now),
 			patch.object(frappe.cache, "get_value", side_effect=lambda key, **kwargs: self.cache.get(key)),

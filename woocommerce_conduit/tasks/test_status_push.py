@@ -154,7 +154,7 @@ class TestStatusPushPass(IntegrationTestCase):
 			integrations_switch(switch),
 			patch.object(
 				status_push,
-				"is_job_enqueued",
+				"is_queued_or_running",
 				side_effect=lambda job_id: job_id in {get_status_push_job_id(name) for name in running},
 			),
 			patch.object(status_push, "enqueue_status_push", side_effect=self.enqueued.append),

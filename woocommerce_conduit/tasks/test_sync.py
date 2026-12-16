@@ -12,6 +12,7 @@ from woocommerce_conduit.tasks.sync import (
 	ITEM_PRICE_WRITES,
 	enqueue_after_commit_unless_queued,
 	enqueue_unless_queued,
+	is_queued_or_running,
 	item_price_updates_ticked,
 	warn_of_price_updates,
 	without_item_price_writes,
@@ -191,9 +192,10 @@ class TestPriceUpdateWarning(IntegrationTestCase):
 
 
 class TestEnqueueUnlessQueued(IntegrationTestCase):
-	def enqueue(self, status):
+	def enqueue(self, status, next_status=None):
+		statuses = {"push::MUG-1": status, "push::MUG-1::next": next_status}
 		with (
-			patch.object(sync, "get_job_status", return_value=status),
+			patch.object(sync, "get_job_status", side_effect=statuses.get),
 			patch("frappe.enqueue") as enqueue,
 		):
 			enqueue_unless_queued("app.method", job_id="push::MUG-1", item_code="MUG-1")
@@ -201,25 +203,57 @@ class TestEnqueueUnlessQueued(IntegrationTestCase):
 
 	def test_a_waiting_job_takes_the_change_along(self):
 		self.enqueue(JobStatus.QUEUED).assert_not_called()
+		# Behind one that runs
+		self.enqueue(JobStatus.STARTED, JobStatus.QUEUED).assert_not_called()
 
 	def test_a_started_job_may_have_read_the_old_values(self):
-		self.enqueue(JobStatus.STARTED).assert_called_once_with("app.method", item_code="MUG-1")
+		self.enqueue(JobStatus.STARTED).assert_called_once_with(
+			"app.method", job_id="push::MUG-1::next", deduplicate=True, item_code="MUG-1"
+		)
 
 	def test_otherwise_the_job_goes_by_its_id(self):
 		self.enqueue(None).assert_called_once_with(
 			"app.method", job_id="push::MUG-1", deduplicate=True, item_code="MUG-1"
 		)
+		self.enqueue(JobStatus.FINISHED, JobStatus.FINISHED).assert_called_once_with(
+			"app.method", job_id="push::MUG-1", deduplicate=True, item_code="MUG-1"
+		)
 
-	def test_the_check_waits_for_the_commit(self):
+	def test_a_change_while_the_job_behind_runs_gets_the_first_id_again(self):
+		# The first job finished, and the one queued behind it has started, maybe after reading the values
+		self.enqueue(JobStatus.FINISHED, JobStatus.STARTED).assert_called_once_with(
+			"app.method", job_id="push::MUG-1", deduplicate=True, item_code="MUG-1"
+		)
+
+	def test_both_running_at_once_queues_one_without_an_id(self):
+		# Two workers, one waiting for the other's lock: neither id is free
+		self.enqueue(JobStatus.STARTED, JobStatus.STARTED).assert_called_once_with(
+			"app.method", item_code="MUG-1"
+		)
+
+	def test_changes_while_a_job_runs_queue_one_job_behind_it(self):
+		# Say three webhooks of a payment while the order's first sync runs
+		statuses = {"push::MUG-1": JobStatus.STARTED}
+
+		def enqueue(method, job_id=None, **kwargs):
+			statuses[job_id] = JobStatus.QUEUED
+
 		with (
-			patch.object(frappe.db, "after_commit") as after_commit,
-			patch.object(sync, "enqueue_unless_queued") as enqueue,
+			patch.object(sync, "get_job_status", side_effect=statuses.get),
+			patch("frappe.enqueue", side_effect=enqueue) as frappe_enqueue,
 		):
-			enqueue_after_commit_unless_queued("app.method", job_id="push::MUG-1", item_code="MUG-1")
-			enqueue.assert_not_called()
-			after_commit.add.call_args.args[0]()
+			for _change in range(3):
+				enqueue_unless_queued("app.method", job_id="push::MUG-1", item_code="MUG-1")
 
-		enqueue.assert_called_once_with("app.method", "push::MUG-1", item_code="MUG-1")
+		frappe_enqueue.assert_called_once()
+		self.assertEqual(frappe_enqueue.call_args.kwargs["job_id"], "push::MUG-1::next")
+
+	def test_a_job_behind_another_counts_as_queued_or_running(self):
+		for running in ("push::MUG-1", "push::MUG-1::next"):
+			with patch.object(sync, "is_job_enqueued", side_effect=lambda job_id: job_id == running):
+				self.assertTrue(is_queued_or_running("push::MUG-1"))
+		with patch.object(sync, "is_job_enqueued", return_value=False):
+			self.assertFalse(is_queued_or_running("push::MUG-1"))
 
 
 class TestUnescapeText(IntegrationTestCase):
