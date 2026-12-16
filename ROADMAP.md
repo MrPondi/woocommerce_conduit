@@ -16,6 +16,21 @@ Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.up
 
 ## Orders
 
+### Order edits after sync, both ways (before go-live)
+
+**Before go-live:** the user plans the two-way sync of order edits before kosiarkiluba.pl's orders go through ERPNext (review finding R-09, 2026-12-16).
+
+What a pull writes into an existing Sales Order today (`update_sales_order` in `tasks/sync_sales_orders.py`): the order's status (and what its row of the Order Status Map does when it changes), the customer note, the payment method's title and id, the sync hash, and the lines while nothing is delivered or invoiced (`update_sales_order_items`, Update Items, flagged after that). A tax ID added, changed or taken away is flagged (`get_tax_id_change`). Everything else of the order is read only when its Sales Order is made:
+
+- **Addresses.** The billing and shipping Address, the Contact and the parcel's recipient are set on create only (`set_customer_in_sales_order` in `tasks/order_customer.py`). A customer who phones to change the delivery address, or staff who fix a postcode in wp-admin, change nothing in ERPNext and nothing says so: the Delivery Note, the Shipment and the courier's label go to the old address. The user's answer is "it depends", so a pull should not follow the change by itself: compare the order's billing and shipping blocks with the Sales Order's Addresses (as `get_address_key` compares them) and flag the block that changed, for whoever ships or invoices. A button on the flagged Sales Order then takes the new address (an Address found or made as for a new order, `customer_address`, `shipping_address_name` and the recipient Contact), usable while nothing is delivered or invoiced.
+- **Shipping and fees.** A pull doesn't update the charges, and when the lines are the same it doesn't check the totals either, so a shipping cost or fee changed in wp-admin is neither followed nor flagged. Charges are built once (`build_charges`, or the Shipping Rule).
+- **Refunds, whole or in part.** Not synced either way: refunds stay by hand in the shop (see Not planned). A refund changes no Sales Order, and the Order Import flags an order with refunds.
+- **ERPNext's edits to the shop.** Only the status goes from ERPNext to the shop. A line, address or charge changed on the Sales Order stays in ERPNext.
+
+Points to settle: which edits each side owns once ERPNext is where the staff work, which a pull flags rather than follows, and whether ERPNext's line and address edits go back to the shop's order.
+
+Start at: `update_sales_order` in `tasks/sync_sales_orders.py`, `set_customer_in_sales_order` and `get_address_key` in `tasks/order_customer.py`, `update_sales_order_items` and `build_charges` in `tasks/order_lines.py`.
+
 ### Shipping as lines of the Sales Order
 
 **On hold:** the user put it aside on 2026-12-13. It waits on the open questions below.
