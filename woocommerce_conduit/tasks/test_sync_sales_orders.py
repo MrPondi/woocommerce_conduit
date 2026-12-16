@@ -7,7 +7,7 @@ import hmac
 import json
 import logging
 from contextlib import contextmanager, nullcontext
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -15,12 +15,14 @@ from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from frappe.utils import get_datetime
+from rq.job import JobStatus
 from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit import endpoint
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import SKIPPED_FLAG, IntegrationsOffError
-from woocommerce_conduit.tasks import order_import, order_lines, sync_sales_orders
+from woocommerce_conduit.tasks import order_import, order_lines, order_status, sync_sales_orders
+from woocommerce_conduit.tasks import sync as tasks_sync
 from woocommerce_conduit.tasks.field_map import LOGGED_PROBLEMS_FLAG
 from woocommerce_conduit.tasks.order_customer import (
 	clean_phone,
@@ -38,13 +40,17 @@ from woocommerce_conduit.tasks.order_lines import (
 	woocommerce_charged_tax,
 )
 from woocommerce_conduit.tasks.order_status import (
+	STATUS_PUSH_METHOD,
 	SalesOrderStatusMixin,
+	clear_status_push_due,
+	enqueue_status_push,
 	enqueue_status_push_from_hook,
 	get_order_invoices,
 	get_order_payment_entries,
 	get_status_to_push,
 	get_statuses_to_sync,
 	mark_sync_issue_checked,
+	reset_status_push_due,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	SynchroniseSalesOrder,
@@ -961,8 +967,10 @@ class TestPullingStatus(IntegrationTestCase):
 				sync, "apply_status_actions", side_effect=lambda actions, active=False: calls.append(actions)
 			),
 			patch.object(sync, "update_sales_order_items", side_effect=lambda: calls.append("lines")),
+			patch.object(sync_sales_orders, "clear_status_push_due") as clear_status_push_due,
 		):
 			sync.update_sales_order(actions)
+		sync.cleared = clear_status_push_due
 		return sync, calls
 
 	def test_status_is_stored_as_the_slug(self):
@@ -981,6 +989,16 @@ class TestPullingStatus(IntegrationTestCase):
 		# The note of an order was edited: a hold put on the Sales Order in ERPNext must stay
 		_sync, calls = self.pull("processing", "processing", SUBMIT)
 		self.assertEqual(calls, ["save", "lines"])
+
+	def test_a_status_the_shop_gave_wins_over_one_still_to_be_pushed(self):
+		# Staff completed the order in wp-admin after the Sales Order's push failed: the next pass mustn't push
+		# the Sales Order's older status over it
+		sync, _calls = self.pull("processing", "completed", frozenset())
+		sync.cleared.assert_called_once_with(sync.sales_order)
+
+		# A note added keeps it owed
+		sync, _calls = self.pull("processing", "processing", SUBMIT)
+		sync.cleared.assert_not_called()
 
 
 class TestStatusActions(IntegrationTestCase):
@@ -1092,7 +1110,7 @@ class TestStatusActions(IntegrationTestCase):
 
 class TestPushingStatus(IntegrationTestCase):
 	def make_sales_order(self, **values):
-		return MagicMock(
+		sales_order = MagicMock(
 			**{
 				"docstatus": 1,
 				"status": "Completed",
@@ -1100,10 +1118,15 @@ class TestPushingStatus(IntegrationTestCase):
 				"woocommerce_id": "12",
 				"woocommerce_status": "processing",
 				"woocommerce_last_sync_hash": datetime(2026, 10, 30, 10, 0, 0),
+				"woocommerce_status_push_due": 1,
+				"modified": datetime(2026, 10, 30, 9, 0, 0),
 				"flags": _dict(),
 				**values,
 			}
 		)
+		# MagicMock takes a name for its own
+		sales_order.name = "SAL-ORD-1"
+		return sales_order
 
 	def test_status_to_push(self):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
@@ -1142,33 +1165,89 @@ class TestPushingStatus(IntegrationTestCase):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server(push=False)):
 			self.assertIsNone(get_status_to_push(self.make_sales_order()))
 
-	def test_hook_enqueues_a_job_by_name(self):
-		doc = self.make_sales_order()
-		doc.name = "SAL-ORD-1"
+	def run_hook(self, doc, switch=1):
+		"""
+		Run the on_change hook of the Sales Order, and return what it marked and enqueued
+		"""
 		with (
 			patch.object(frappe, "in_test", False),
-			integrations_switch(1),
+			integrations_switch(switch),
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
-			patch.object(frappe, "enqueue") as enqueue,
+			patch.object(order_status, "mark_status_push_due") as mark,
+			patch.object(order_status, "enqueue_after_commit_unless_queued") as enqueue,
 		):
 			enqueue_status_push_from_hook(doc)
+		return mark, enqueue
 
-		kwargs = enqueue.call_args.kwargs
-		self.assertEqual(kwargs["sales_order_name"], "SAL-ORD-1")
-		self.assertTrue(kwargs["deduplicate"])
-		self.assertTrue(kwargs["enqueue_after_commit"])
+	def test_hook_marks_the_push_due_and_enqueues_a_job_by_name(self):
+		doc = self.make_sales_order()
+		mark, enqueue = self.run_hook(doc)
+
+		mark.assert_called_once_with(doc)
+		enqueue.assert_called_once_with(
+			STATUS_PUSH_METHOD,
+			"woocommerce_order_status::SAL-ORD-1",
+			queue="long",
+			timeout=300,
+			sales_order_name="SAL-ORD-1",
+		)
+
+	def test_hook_leaves_the_push_of_a_cancel_to_the_pass(self):
+		# A person cancels a Sales Order to amend it as often as for good
+		doc = self.make_sales_order(docstatus=2, status="Cancelled")
+		mark, enqueue = self.run_hook(doc)
+
+		mark.assert_called_once_with(doc)
+		enqueue.assert_not_called()
 
 	def test_hook_pushes_nothing_while_integrations_are_off(self):
-		doc = self.make_sales_order()
-		doc.name = "SAL-ORD-1"
-		with (
-			patch.object(frappe, "in_test", False),
-			integrations_switch(0),
-			patch.object(frappe, "get_cached_doc", return_value=make_server()),
-			patch.object(frappe, "enqueue") as enqueue,
-		):
-			enqueue_status_push_from_hook(doc)
+		mark, enqueue = self.run_hook(self.make_sales_order(), switch=0)
+		mark.assert_not_called()
 		enqueue.assert_not_called()
+
+	def test_a_push_is_queued_behind_one_that_has_started(self):
+		# An invoice and a Delivery Note submitted one after the other: the push of the delivered status is
+		# queued while that of the invoiced one runs, as it may have read the status before
+		for status, enqueued in ((JobStatus.STARTED, True), (JobStatus.QUEUED, False), (None, True)):
+			with (
+				self.subTest(status=status),
+				patch.object(tasks_sync, "get_job_status", return_value=status),
+				patch.object(frappe, "enqueue") as enqueue,
+			):
+				enqueue_status_push("SAL-ORD-1")
+			self.assertEqual(enqueue.called, enqueued)
+			if enqueued:
+				self.assertEqual(enqueue.call_args.kwargs["sales_order_name"], "SAL-ORD-1")
+				# A second job can't take the id the started one holds
+				self.assertEqual("job_id" in enqueue.call_args.kwargs, status != JobStatus.STARTED)
+
+	def test_a_push_owed_for_a_newer_status_stays_owed(self):
+		# The push of the invoiced status ends after the Delivery Note gave the Sales Order another: only a
+		# Sales Order that still has the status it was read with is cleared
+		doc = self.make_sales_order(status="To Deliver")
+		with patch.object(frappe.db, "set_value") as set_value:
+			clear_status_push_due(doc)
+		set_value.assert_called_once_with(
+			"Sales Order",
+			{"name": "SAL-ORD-1", "docstatus": 1, "status": "To Deliver"},
+			"woocommerce_status_push_due",
+			0,
+			update_modified=False,
+		)
+		self.assertEqual(doc.woocommerce_status_push_due, 0)
+		# Nothing to write for one read without it
+		with patch.object(frappe.db, "set_value") as set_value:
+			clear_status_push_due(doc)
+		set_value.assert_not_called()
+
+	def test_an_amendment_owes_none_of_the_pushes_it_copies(self):
+		doc = _dict(woocommerce_status_push_due=1)
+		reset_status_push_due(doc)
+		self.assertEqual(doc.woocommerce_status_push_due, 0)
+		self.assertIn(
+			"woocommerce_conduit.tasks.order_status.reset_status_push_due",
+			frappe.get_hooks("doc_events")["Sales Order"]["before_insert"],
+		)
 
 	def test_hook_ignores_changes_made_by_the_sync_and_drafts(self):
 		for values in ({"flags": _dict(created_by_sync=True)}, {"docstatus": 0}, {"status": "To Bill"}):
@@ -1196,10 +1275,18 @@ class TestPushingStatus(IntegrationTestCase):
 			enqueue_status_push_from_hook(doc)
 		enqueue.assert_not_called()
 
-	def push(self, wc_status="processing", wc_modified="2026-10-30T10:00:00", **sales_order_values):
+	def push(
+		self,
+		wc_status="processing",
+		wc_modified="2026-10-30T10:00:00",
+		replaced=False,
+		pulled_status=None,
+		**sales_order_values,
+	):
 		"""
 		Push the Sales Order's status. A pull, when WooCommerce changed the order meanwhile, gives the Sales
-		Order the shop's status and date, as the real one does.
+		Order the shop's status and date, as the real one does, but for a cancelled Sales Order, whose status the
+		pull leaves (`pulled_status`).
 		"""
 		sync = make_sync(sales_order_name="SAL-ORD-1")
 		sync.sales_order = self.make_sales_order(**sales_order_values)
@@ -1214,14 +1301,18 @@ class TestPushingStatus(IntegrationTestCase):
 		sync.woocommerce_order.save.side_effect = save
 
 		def pull():
-			sync.sales_order.woocommerce_status = wc_status
+			sync.sales_order.woocommerce_status = pulled_status or wc_status
 			sync.sales_order.woocommerce_last_sync_hash = get_datetime(wc_modified)
 
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
 			patch.object(sync, "sync_wc_order_with_erpnext_order", side_effect=pull) as pull,
+			patch.object(sync_sales_orders, "has_replacement", return_value=replaced),
+			patch.object(sync_sales_orders, "clear_status_push_due") as clear,
+			patch.object(sync_sales_orders, "now_datetime", return_value=datetime(2026, 10, 30, 10, 10, 0)),
 		):
 			sync.push_status_to_woocommerce()
+		sync.cleared = clear
 		return sync, pull
 
 	def test_status_is_pushed_and_its_date_kept(self):
@@ -1234,20 +1325,27 @@ class TestPushingStatus(IntegrationTestCase):
 		self.assertEqual(values["woocommerce_status"], "completed")
 		# So the next pull sees nothing new
 		self.assertEqual(values["woocommerce_last_sync_hash"], datetime(2026, 10, 30, 10, 5, 0))
+		# And nothing is owed any more
+		sync.cleared.assert_called_once_with(sync.sales_order)
 
 	def test_woocommerce_wins_when_it_changed_in_the_meantime(self):
 		# The gateway marked the order paid after the Sales Order was last synced
-		sync, pull = self.push(wc_status="processing", wc_modified="2026-10-30T10:03:00")
+		sync, pull = self.push(
+			wc_status="processing", wc_modified="2026-10-30T10:03:00", woocommerce_status="pending"
+		)
 
 		sync.woocommerce_order.save.assert_not_called()
 		sync.sales_order.db_set.assert_not_called()
 		pull.assert_called_once()
+		# What the Sales Order owed isn't pushed over it later
+		sync.cleared.assert_called_once_with(sync.sales_order)
 
 	def test_nothing_is_written_when_woocommerce_has_the_status(self):
 		sync, _pull = self.push(wc_status="completed")
 
 		sync.woocommerce_order.save.assert_not_called()
 		self.assertEqual(sync.sales_order.db_set.call_args.args[0]["woocommerce_status"], "completed")
+		sync.cleared.assert_called_once()
 
 	def test_a_paid_order_the_shop_has_on_hold_stays_on_hold(self):
 		# Paid in ERPNext while a person stopped it in the shop: the hold stays on both sides
@@ -1273,13 +1371,89 @@ class TestPushingStatus(IntegrationTestCase):
 		pull.assert_not_called()
 		self.assertEqual(sync.sales_order.db_set.call_args.args[0]["woocommerce_status"], "processing")
 
-	def test_after_a_pull_nothing_else_is_pushed(self):
-		# WooCommerce wins: the Sales Order's own status isn't pushed over what the shop changed
+	def test_an_owed_status_is_pushed_after_a_pull_that_left_the_shops(self):
+		# A note, or a plugin's meta, changed the order after the Sales Order last saw it
 		sync, pull = self.push(wc_status="processing", wc_modified="2026-10-30T10:03:00", status="Completed")
+
+		pull.assert_called_once()
+		self.assertEqual(sync.woocommerce_order.status, "completed")
+		sync.woocommerce_order.save.assert_called_once()
+		sync.cleared.assert_called_once_with(sync.sales_order)
+
+	def test_after_a_pull_only_an_owed_status_is_pushed(self):
+		sync, pull = self.push(
+			wc_status="processing",
+			wc_modified="2026-10-30T10:03:00",
+			status="Completed",
+			woocommerce_status_push_due=0,
+		)
 
 		pull.assert_called_once()
 		sync.woocommerce_order.save.assert_not_called()
 		sync.sales_order.db_set.assert_not_called()
+
+	def test_a_push_that_fails_stays_owed(self):
+		# The shop down: the pass tries again
+		sync = make_sync(sales_order_name="SAL-ORD-1")
+		sync.sales_order = self.make_sales_order()
+		sync.woocommerce_order = MagicMock(
+			status="processing", woocommerce_date_modified="2026-10-30T10:00:00", flags=_dict()
+		)
+		sync.woocommerce_order.save.side_effect = frappe.ValidationError("WooCommerce answered 503")
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=make_server()),
+			patch.object(sync_sales_orders, "clear_status_push_due") as clear,
+			self.assertRaises(frappe.ValidationError),
+		):
+			sync.push_status_to_woocommerce()
+		clear.assert_not_called()
+
+	def cancelled(self, minutes_ago, **values):
+		return self.push(
+			wc_status="pending",
+			docstatus=2,
+			status="Cancelled",
+			woocommerce_status="pending",
+			modified=datetime(2026, 10, 30, 10, 10, 0) - timedelta(minutes=minutes_ago),
+			**values,
+		)
+
+	def test_a_cancel_that_stood_is_pushed(self):
+		sync, pull = self.cancelled(31)
+
+		self.assertEqual(sync.woocommerce_order.status, "cancelled")
+		sync.woocommerce_order.save.assert_called_once()
+		pull.assert_not_called()
+		sync.cleared.assert_called_once_with(sync.sales_order)
+
+	def test_a_cancel_is_left_to_the_pass_until_it_has_stood(self):
+		sync, pull = self.cancelled(10)
+
+		sync.woocommerce_order.save.assert_not_called()
+		pull.assert_not_called()
+		sync.cleared.assert_not_called()
+
+	def test_a_cancel_amended_is_never_pushed(self):
+		sync, pull = self.cancelled(31, replaced=True)
+
+		sync.woocommerce_order.save.assert_not_called()
+		pull.assert_not_called()
+		sync.cleared.assert_called_once_with(sync.sales_order)
+
+	def test_a_cancel_is_not_pushed_over_a_status_the_shop_gave_since(self):
+		# The pull of a cancelled Sales Order writes nothing, so the shop's status is compared as it was read
+		sync, pull = self.push(
+			wc_status="completed",
+			wc_modified="2026-10-30T10:03:00",
+			pulled_status="pending",
+			docstatus=2,
+			status="Cancelled",
+			woocommerce_status="pending",
+		)
+
+		pull.assert_called_once()
+		sync.woocommerce_order.save.assert_not_called()
+		sync.cleared.assert_called_once_with(sync.sales_order)
 
 
 class TestDeletedOrders(IntegrationTestCase):

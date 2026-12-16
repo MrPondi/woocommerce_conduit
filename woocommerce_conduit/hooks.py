@@ -67,6 +67,8 @@ doc_events = {
 		# One Sales Order per WooCommerce order that isn't cancelled, which the database keeps too: a person who
 		# makes another gets told which one the order has
 		"validate": "woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
+		# An amendment owes none of the status pushes of the Sales Order it amends
+		"before_insert": "woocommerce_conduit.tasks.order_status.reset_status_push_due",
 		# A Sales Order a person deletes stays deleted: the sync doesn't make it again
 		"after_insert": "woocommerce_conduit.tasks.deleted_orders.forget_deleted_order",
 		"on_trash": "woocommerce_conduit.tasks.deleted_orders.record_deleted_sales_order",
@@ -137,6 +139,10 @@ scheduler_events = {
 		# The orders that should have a Sales Order and have none, as their sync failed, on the long queue
 		"*/15 * * * *": [
 			"woocommerce_conduit.tasks.unsynced_orders.enqueue_unsynced_order_retry",
+		],
+		# The status pushes that failed or were lost, and those of Sales Orders cancelled for good
+		"*/10 * * * *": [
+			"woocommerce_conduit.tasks.status_push.push_due_statuses",
 		],
 	},
 }
