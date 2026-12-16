@@ -12,7 +12,7 @@ from frappe.query_builder.functions import IfNull
 from frappe.utils import create_batch, escape_html, flt, get_datetime, getdate, today
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
+from woocommerce_conduit.tasks.product_push import PushResult, push_to_products, throw_unpushed
 from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
 	enqueue_after_commit_unless_queued,
@@ -128,10 +128,13 @@ def run_item_price_sync_in_background():
 		except Exception:
 			frappe.log_error("WooCommerce Error: Price List Sync", frappe.get_traceback())
 
+	# Not those whose only links are to products the shop no longer has (mark_missing_products)
 	item_codes = sorted(
 		set(
 			frappe.get_all(
-				"Item WooCommerce Server", filters={"parenttype": "Item", "enable_sync": 1}, pluck="parent"
+				"Item WooCommerce Server",
+				filters={"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0},
+				pluck="parent",
 			)
 		)
 	)
@@ -148,19 +151,21 @@ def sync_item_price_to_woocommerce(item_code: str):
 	if not price_sync_is_enabled():
 		frappe.throw(_("Price sync is not enabled on any WooCommerce Server"))
 	check_integrations_live()
-	if failed := run_item_price_sync(item_code=item_code).failed:
-		frappe.throw(
-			_("The prices of {0} could not be pushed to {1}. The Error Log says why.").format(
-				escape_html(item_code), ", ".join(failed)
-			)
-		)
+	# A person's push tries the products the shop had no more, too
+	result = run_item_price_sync(item_code=item_code, include_missing=True)
+	throw_unpushed(
+		item_code, result, _("The prices of {0} could not be pushed to {1}. The Error Log says why.")
+	)
 
 
-def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | None = None) -> PushResult:
+def run_item_price_sync(
+	item_code: str | None = None, item_codes: list[str] | None = None, include_missing: bool = False
+) -> PushResult:
 	"""
 	Push the prices of one Item (the Item Price hook, the Item form), with its variants when it is a template,
 	whose price they take when they have none, or of a list of them (a job of the daily push), their products
-	read and written in batches. A product that fails is logged, and the others go on.
+	read and written in batches. A product that fails is logged, and the others go on. The links to products
+	the shop no longer has are left out (mark_missing_products), unless `include_missing`.
 	"""
 	# A job queued before the switch went off. The Item form checked it already.
 	if skip_while_off("the price push"):
@@ -168,7 +173,7 @@ def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | No
 	if item_code:
 		# A template's price is that of its variants without one of their own
 		item_codes = [item_code, *frappe.get_all("Item", filters={"variant_of": item_code}, pluck="name")]
-	sync = SynchroniseItemPrice(item_codes=item_codes)
+	sync = SynchroniseItemPrice(item_codes=item_codes, include_missing=include_missing)
 	sync.run()
 	return sync.result
 
@@ -229,10 +234,13 @@ class SynchroniseItemPrice:
 		self,
 		servers: list[WooCommerceServer | _dict] | None = None,
 		item_codes: list[str] | None = None,
+		include_missing: bool = False,
 	) -> None:
 		self.servers = servers or get_price_sync_servers()
 		# All the Items when there are none
 		self.item_codes = item_codes
+		# Whether the links to products the shop no longer has are pushed too (a person's push)
+		self.include_missing = include_missing
 		# What the pushes wrote, and the products that failed
 		self.result = PushResult()
 		self.wc_server = None
@@ -336,6 +344,8 @@ class SynchroniseItemPrice:
 			iwc.enable_sync == 1,
 			iwc.woocommerce_id.isnotnull(),
 		]
+		if not self.include_missing:
+			conditions.append(iwc.woocommerce_missing == 0)
 		# Both price queries have to agree on this. A disabled Item that got a regular price but no sale
 		# would have its sale cleared as though the sale had been withdrawn.
 		if not self.wc_server.sync_prices_for_disabled_items:

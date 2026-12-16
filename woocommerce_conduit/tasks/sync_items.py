@@ -71,7 +71,8 @@ def validate_unique_connections(doc, method=None):
 	Intended to be triggered by a Document Controller hook from Item. A WooCommerce product is linked to one
 	Item, which its orders, prices and stock go by, so a row that links a product another Item is linked to is
 	refused. Only the rows the save adds or changes are checked, so an Item that shares a product already isn't
-	kept from being saved: a person moves the link to the right Item.
+	kept from being saved: a person moves the link to the right Item. A row the save adds or changes is no
+	longer marked missing in the shop.
 	"""
 	before = doc.get_doc_before_save()
 	known = {
@@ -80,7 +81,11 @@ def validate_unique_connections(doc, method=None):
 	}
 	for row in doc.get("woocommerce_servers") or []:
 		link = (row.woocommerce_server, cstr(row.woocommerce_id))
-		if not all(link) or link in known:
+		if link in known:
+			continue
+		# A link to another product isn't known to be missing in the shop (mark_missing_products)
+		row.woocommerce_missing = 0
+		if not all(link):
 			continue
 		other_item = frappe.db.get_value(
 			"Item WooCommerce Server",

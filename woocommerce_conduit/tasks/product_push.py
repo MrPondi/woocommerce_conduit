@@ -3,8 +3,9 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 
 import frappe
+from frappe import _
 from frappe.query_builder import Criterion
-from frappe.utils import cint, create_batch, cstr
+from frappe.utils import cint, create_batch, cstr, escape_html
 
 from woocommerce_conduit.tasks.sync_items import load_wc_product
 from woocommerce_conduit.woocommerce.doctype.woocommerce_product.woocommerce_product import (
@@ -15,6 +16,9 @@ from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
 )
 
+# The Number Card of the Items linked to products the shop no longer has
+MISSING_PRODUCTS_CARD = "WooCommerce Products Missing in the Shop"
+
 
 @dataclass
 class PushResult:
@@ -22,10 +26,13 @@ class PushResult:
 	written: int = 0
 	# The products that couldn't be read or written, by name, each logged where it failed
 	failed: list[str] = field(default_factory=list)
+	# The products the shop answered it has no such product for, by name, which aren't errors
+	missing: list[str] = field(default_factory=list)
 
 	def add(self, other: "PushResult"):
 		self.written += other.written
 		self.failed += other.failed
+		self.missing += other.missing
 
 
 def push_to_products(server: str, values: dict[str, dict], error_title: str) -> PushResult:
@@ -36,17 +43,30 @@ def push_to_products(server: str, values: dict[str, dict], error_title: str) -> 
 	request, as WooCommerce dates every save as a change. A product that fails is logged, and the others go
 	on.
 
+	A product the shop answers it has no such product for (deleted for good) isn't an error: the links to it
+	are marked missing in the shop (mark_missing_products), which the automatic pushes then leave out, and a
+	person removes the link. A product read again unmarks its links.
+
 	Args:
 		values: the values to push to each product, by its id as Item WooCommerce Server has it
 		error_title: the title of the Error Logs
 	"""
 	result = PushResult()
-	products = load_products(server, list(values), error_title)
+	missing = set()
+	products = load_products(server, list(values), error_title, missing=missing)
+	if missing:
+		mark_missing_products(server, missing)
+	if products:
+		unmark_missing_products(server, list(products))
 	updates = defaultdict(list)
 	for woocommerce_id, product_values in values.items():
+		name = generate_woocommerce_record_name_from_domain_and_id(server, woocommerce_id)
+		if woocommerce_id in missing:
+			result.missing.append(name)
+			continue
 		if not (product := products.get(woocommerce_id)):
 			# Logged where it failed
-			result.failed.append(generate_woocommerce_record_name_from_domain_and_id(server, woocommerce_id))
+			result.failed.append(name)
 			continue
 		changes = product.get_changes(product_values)
 		# Shaped as a save shapes it, which leaves out the prices of a variable product, for example
@@ -59,12 +79,32 @@ def push_to_products(server: str, values: dict[str, dict], error_title: str) -> 
 	return result
 
 
+def throw_unpushed(item_code: str, result: PushResult, failed_message: str) -> None:
+	"""
+	Tell the person who pushed an Item from its form of the products it couldn't be pushed to: those that
+	failed (`failed_message`, with the Item and the products), and those the shop no longer has
+	"""
+	messages = []
+	if result.failed:
+		messages.append(failed_message.format(escape_html(item_code), ", ".join(result.failed)))
+	if result.missing:
+		messages.append(
+			_(
+				"The shop has no product {0} any more. Remove the link from the Item's WooCommerce tab, or link"
+				" the product the shop has now."
+			).format(", ".join(result.missing))
+		)
+	if messages:
+		frappe.throw("<br><br>".join(messages))
+
+
 def load_products(
 	server: str,
 	woocommerce_ids: list[str],
 	error_title: str,
 	fields: list[str] | None = None,
 	meta_keys: Collection[str] | None = (),
+	missing: set[str] | None = None,
 ) -> dict[str, WooCommerceProduct]:
 	"""
 	These products of the server, by id, read 100 a request with only `fields`, by default those a push
@@ -74,7 +114,8 @@ def load_products(
 	(WooCommerceProduct.variation_list_has, its name say): then on its own, at `products/{id}`, as the Item
 	sync reads it. A product that its list leaves out is read on its own too: a variation whose Item isn't a
 	variant (linked by its SKU) or whose template isn't linked to the shop, or a product that was trashed or
-	deleted. One that can't be read is logged and left out.
+	deleted. One that can't be read is logged and left out. With `missing`, the ids of those the shop answers
+	it has no such product for go there, without an Error Log.
 	"""
 	fields = list(fields or WooCommerceProduct.writable_fields)
 	through_parent = WooCommerceProduct.variation_list_has(fields)
@@ -108,9 +149,84 @@ def load_products(
 		name = generate_woocommerce_record_name_from_domain_and_id(server, woocommerce_id)
 		try:
 			products[woocommerce_id] = load_wc_product(name, meta_keys=meta_keys)
+		except frappe.DoesNotExistError:
+			# The shop's answer that the id is no product of it (is_invalid_id), not a failure
+			if missing is None:
+				frappe.log_error(error_title, f"{frappe.get_traceback()}\n\nProduct: {name}")
+			else:
+				missing.add(woocommerce_id)
 		except Exception:
 			frappe.log_error(error_title, f"{frappe.get_traceback()}\n\nProduct: {name}")
 	return products
+
+
+def mark_missing_products(server: str, woocommerce_ids) -> None:
+	"""
+	Mark the Items' links to these products of the server as missing in the shop, which the automatic price
+	and stock pushes leave out, so they don't fail on every push. A comment on each Item that wasn't marked
+	says so. The link stays, for a person to remove (or to link the product the shop has now): the Number Card
+	MISSING_PRODUCTS_CARD counts them.
+	"""
+	rows = frappe.get_all(
+		"Item WooCommerce Server",
+		filters={
+			"parenttype": "Item",
+			"woocommerce_server": server,
+			"woocommerce_id": ["in", [cstr(woocommerce_id) for woocommerce_id in woocommerce_ids]],
+			"woocommerce_missing": 0,
+		},
+		fields=["name", "parent", "woocommerce_id"],
+	)
+	for row in rows:
+		frappe.db.set_value(
+			"Item WooCommerce Server", row.name, "woocommerce_missing", 1, update_modified=False
+		)
+		frappe.get_doc("Item", row.parent).add_comment(
+			"Info",
+			_(
+				"WooCommerce Server {0} has no product {1} any more, so this Item's prices and stock are no longer"
+				" pushed to it. Remove the link, or link the product the shop has now."
+			).format(server, row.woocommerce_id),
+		)
+
+
+def unmark_missing_products(server: str, woocommerce_ids) -> None:
+	"""
+	Unmark the links to these products of the server, which the shop has (again)
+	"""
+	link = frappe.qb.DocType("Item WooCommerce Server")
+	(
+		frappe.qb.update(link)
+		.set(link.woocommerce_missing, 0)
+		.where(link.parenttype == "Item")
+		.where(link.woocommerce_server == server)
+		.where(link.woocommerce_id.isin([cstr(woocommerce_id) for woocommerce_id in woocommerce_ids]))
+		.where(link.woocommerce_missing == 1)
+	).run()
+
+
+@frappe.whitelist()
+def count_items_missing_in_shop(filters=None) -> dict:
+	"""
+	The Number Card MISSING_PRODUCTS_CARD: the Items linked to a product their shop no longer has, which it
+	opens as a list
+	"""
+	frappe.has_permission("Item", "read", throw=True)
+	item_codes = sorted(
+		set(
+			frappe.get_all(
+				"Item WooCommerce Server",
+				filters={"parenttype": "Item", "woocommerce_missing": 1},
+				pluck="parent",
+			)
+		)
+	)
+	return {
+		"value": len(item_codes),
+		"fieldtype": "Int",
+		"route": ["List", "Item"],
+		"route_options": {"name": ["in", item_codes]} if item_codes else {},
+	}
 
 
 def get_variation_parents(server: str, woocommerce_ids: list[str]) -> dict[str, str]:

@@ -536,7 +536,10 @@ class TestDailyPricePush(IntegrationTestCase):
 
 		self.assertEqual(
 			[call.kwargs for call in sync_class.call_args_list],
-			[{"item_codes": ["MUG-1", "CUP-1"]}, {"item_codes": ["MUG-1"]}],
+			[
+				{"item_codes": ["MUG-1", "CUP-1"], "include_missing": False},
+				{"item_codes": ["MUG-1"], "include_missing": False},
+			],
 		)
 
 	def test_a_product_the_item_form_could_not_push_to_is_said(self):
@@ -548,6 +551,17 @@ class TestDailyPricePush(IntegrationTestCase):
 			self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"),
 		):
 			sync_item_price_to_woocommerce("MUG-1")
+
+	def test_the_item_form_pushes_to_a_product_the_shop_had_no_more_and_says_it_still_has_none(self):
+		missing = PushResult(missing=["one.example.com~12"])
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch("frappe.has_permission", return_value=True),
+			patch.object(sync_item_prices, "run_item_price_sync", return_value=missing) as run,
+			self.assertRaisesRegex(frappe.ValidationError, "no product one.example.com~12"),
+		):
+			sync_item_price_to_woocommerce("MUG-1")
+		self.assertEqual(run.call_args.kwargs, {"item_code": "MUG-1", "include_missing": True})
 
 	def push(self, written: int):
 		server = _dict(

@@ -92,7 +92,7 @@ class Shop:
 		]
 
 
-class TestPushToProducts(IntegrationTestCase):
+class PushCase(IntegrationTestCase):
 	def push(self, shop: Shop, values: dict, parents=None, on_their_own=()) -> int:
 		"""
 		Push the values to the shop's products. ERPNext knows the variations in `parents` by their parent,
@@ -124,6 +124,8 @@ class TestPushToProducts(IntegrationTestCase):
 		"""
 		return [call.args[1] for call in self.log_error.call_args_list if call.args[0] == ERROR_TITLE]
 
+
+class TestPushToProducts(PushCase):
 	def test_only_what_differs_is_written_under_each_products_id(self):
 		shop = Shop([product(12), product(13), product(14, stock_quantity=3)])
 
@@ -174,10 +176,10 @@ class TestPushToProducts(IntegrationTestCase):
 		self.assertEqual(
 			shop.sent("POST"), [("products/8/variations/batch", [{"id": 81, "stock_quantity": 2}])]
 		)
-		# The other one has been deleted
-		self.assertEqual(len(self.logged()), 1)
-		self.assertIn("one.example.com~82", self.logged()[0])
-		self.assertEqual(self.result.failed, ["one.example.com~82"])
+		# The other one has been deleted, which isn't an error (TestMissingProducts)
+		self.assertEqual(self.logged(), [])
+		self.assertEqual(self.result.failed, [])
+		self.assertEqual(self.result.missing, ["one.example.com~82"])
 
 	def test_a_product_woocommerce_refuses_is_logged_and_the_others_are_written(self):
 		shop = Shop([product(12), product(13)], refused={13})
@@ -292,3 +294,150 @@ class TestPushToProducts(IntegrationTestCase):
 		# Read on its own, a variation gets the same keys
 		_shop, _products, load_wc_product = self.load(["*"], meta_keys=["_gtin"])
 		load_wc_product.assert_called_once_with("one.example.com~71", meta_keys=["_gtin"])
+
+
+class TestMissingProducts(PushCase):
+	"""
+	A product the shop no longer has marks its links, which the automatic pushes then leave out, for a person to
+	remove, and a push that finds it again unmarks them
+	"""
+
+	def setUp(self):
+		frappe.db.savepoint("missing_products")
+		self.addCleanup(frappe.db.rollback, save_point="missing_products")
+		for item_code, woocommerce_id in (("_Test WC Mug", "12"), ("_Test WC Gone", "82")):
+			item = frappe.get_doc(
+				{
+					"doctype": "Item",
+					"name": item_code,
+					"item_code": item_code,
+					"item_name": item_code,
+					"stock_uom": "Nos",
+					"item_group": "All Item Groups",
+					"is_stock_item": 1,
+				}
+			)
+			item.append(
+				"woocommerce_servers",
+				{"woocommerce_server": SERVER, "woocommerce_id": woocommerce_id, "enable_sync": 1},
+			)
+			item.db_insert()
+			item.woocommerce_servers[0].db_insert()
+
+	@staticmethod
+	def is_marked(item_code) -> bool:
+		return bool(
+			frappe.db.get_value(
+				"Item WooCommerce Server", {"parent": item_code, "parenttype": "Item"}, "woocommerce_missing"
+			)
+		)
+
+	@staticmethod
+	def comments(item_code) -> list[str]:
+		return frappe.get_all(
+			"Comment",
+			filters={"reference_doctype": "Item", "reference_name": item_code, "comment_type": "Info"},
+			pluck="content",
+		)
+
+	def test_a_product_the_shop_no_longer_has_marks_its_links_once(self):
+		shop = Shop([product(12)])
+
+		for _push in range(2):
+			self.push(shop, {"12": stock(1), "82": stock(1)})
+
+			self.assertEqual(self.result.missing, [f"{SERVER}~82"])
+			self.assertEqual(self.logged(), [])
+		self.assertTrue(self.is_marked("_Test WC Gone"))
+		self.assertFalse(self.is_marked("_Test WC Mug"))
+		# Told once, on the Item
+		self.assertEqual(len(self.comments("_Test WC Gone")), 1)
+		self.assertIn("has no product 82", self.comments("_Test WC Gone")[0])
+
+	def test_a_product_found_again_is_unmarked(self):
+		frappe.db.set_value("Item WooCommerce Server", {"parent": "_Test WC Gone"}, "woocommerce_missing", 1)
+
+		self.push(Shop([product(82)]), {"82": stock(1)})
+
+		self.assertFalse(self.is_marked("_Test WC Gone"))
+		self.assertEqual(self.result.missing, [])
+
+	def test_the_automatic_pushes_leave_a_marked_link_out(self):
+		from woocommerce_conduit.tasks import stock_update
+		from woocommerce_conduit.tasks.sync_item_prices import SynchroniseItemPrice
+
+		frappe.db.set_value("Item WooCommerce Server", {"parent": "_Test WC Gone"}, "woocommerce_missing", 1)
+		server = frappe._dict(
+			name=SERVER,
+			enabled=1,
+			enable_price_list_sync=1,
+			price_list="Standard Selling",
+			sync_prices_for_disabled_items=0,
+			enable_stock_level_synchronisation=1,
+			warehouses=[],
+		)
+
+		self.assertEqual(stock_update.get_linked_items({"_Test WC Mug", "_Test WC Gone"}), ["_Test WC Mug"])
+		gone = frappe.get_doc("Item", "_Test WC Gone")
+		with patch.object(frappe, "get_cached_doc", return_value=server):
+			self.assertEqual(stock_update.get_stock_pushes(gone), [])
+			# A person's push from the Item form tries it
+			self.assertEqual(
+				[push[1] for push in stock_update.get_stock_pushes(gone, include_missing=True)], ["82"]
+			)
+		for include_missing, linked in ((False, ["_Test WC Mug"]), (True, ["_Test WC Gone", "_Test WC Mug"])):
+			sync = SynchroniseItemPrice(
+				servers=[server],
+				item_codes=["_Test WC Mug", "_Test WC Gone"],
+				include_missing=include_missing,
+			)
+			sync.wc_server = server
+			self.assertEqual(sorted(row.item_code for row in sync.get_connections()), linked)
+
+	def test_a_person_is_told_the_shop_has_no_such_product(self):
+		from woocommerce_conduit.tasks.product_push import PushResult, throw_unpushed
+
+		with self.assertRaisesRegex(frappe.ValidationError, "has no product one.example.com~82"):
+			throw_unpushed("_Test WC Gone", PushResult(missing=[f"{SERVER}~82"]), "{0} not pushed to {1}")
+		throw_unpushed("_Test WC Mug", PushResult(written=1), "{0} not pushed to {1}")
+
+	def test_a_link_to_another_product_is_no_longer_marked(self):
+		frappe.db.set_value("Item WooCommerce Server", {"parent": "_Test WC Gone"}, "woocommerce_missing", 1)
+		from woocommerce_conduit.tasks.sync_items import validate_unique_connections
+
+		item = frappe.get_doc("Item", "_Test WC Gone")
+		item._doc_before_save = frappe.get_doc("Item", "_Test WC Gone")
+		validate_unique_connections(item)
+		self.assertTrue(item.woocommerce_servers[0].woocommerce_missing)
+
+		item.woocommerce_servers[0].woocommerce_id = "83"
+		validate_unique_connections(item)
+		self.assertFalse(item.woocommerce_servers[0].woocommerce_missing)
+
+	def test_the_card_counts_the_items_and_opens_them(self):
+		from woocommerce_conduit.tasks.product_push import MISSING_PRODUCTS_CARD, count_items_missing_in_shop
+
+		before = count_items_missing_in_shop()["value"]
+		frappe.db.set_value("Item WooCommerce Server", {"parent": "_Test WC Gone"}, "woocommerce_missing", 1)
+
+		result = count_items_missing_in_shop()
+
+		self.assertEqual(result["value"], before + 1)
+		self.assertEqual(result["route"], ["List", "Item"])
+		self.assertIn("_Test WC Gone", result["route_options"]["name"][1])
+		# prestige_garden reads the card by its name, and calls its method
+		card = frappe.get_doc("Number Card", MISSING_PRODUCTS_CARD)
+		self.assertEqual(
+			(card.type, card.method),
+			("Custom", "woocommerce_conduit.tasks.product_push.count_items_missing_in_shop"),
+		)
+
+	def test_the_card_counts_only_for_who_may_read_items(self):
+		from woocommerce_conduit.tasks.product_push import count_items_missing_in_shop
+
+		frappe.set_user("Guest")
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				count_items_missing_in_shop()
+		finally:
+			frappe.set_user("Administrator")

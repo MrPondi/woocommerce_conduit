@@ -21,6 +21,7 @@ class ItemWooCommerceServer(Document):
 		parenttype: DF.Data
 		woocommerce_id: DF.Data
 		woocommerce_last_sync_hash: DF.Datetime | None
+		woocommerce_missing: DF.Check
 		woocommerce_server: DF.Link
 	# end: auto-generated types
 
