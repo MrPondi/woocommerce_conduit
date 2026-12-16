@@ -11,7 +11,9 @@ from woocommerce_conduit.tasks import order_import, unsynced_orders
 from woocommerce_conduit.tasks.sync_sales_orders import get_order_sync_job_id
 from woocommerce_conduit.tasks.unsynced_orders import (
 	RETRY_JOB_ID,
+	STATE_KEY,
 	enqueue_unsynced_order_retry,
+	forget_orders_not_listed,
 	retry_unsynced_orders,
 	retry_unsynced_orders_of_server,
 	send_unsynced_orders_notification,
@@ -90,6 +92,19 @@ class Shop:
 				frappe.cache,
 				"set_value",
 				side_effect=lambda key, value, **kwargs: self.cache.__setitem__(key, dict(value)),
+			),
+			# As Redis has them, with the site's prefix
+			patch.object(
+				frappe.cache,
+				"get_keys",
+				side_effect=lambda prefix: [
+					f"site.test|{key}" for key in self.cache if key.startswith(prefix)
+				],
+			),
+			patch.object(
+				frappe.cache,
+				"delete_value",
+				side_effect=lambda keys: [self.cache.pop(key, None) for key in keys],
 			),
 			patch.object(
 				unsynced_orders,
@@ -176,6 +191,55 @@ class TestRetryingOrders(IntegrationTestCase):
 		shop.run_jobs()
 		shop.pass_at(60)
 		self.assertEqual(shop.notified, [[f"{SERVER}~2", f"{SERVER}~3"]])
+
+	def test_an_order_the_shop_no_longer_lists_is_forgotten(self):
+		# Both fail for an hour, then the shop cancels the second, which no longer makes a Sales Order
+		shop = Shop([{"name": f"{SERVER}~2"}, {"name": f"{SERVER}~3"}])
+		shop.pass_at(0)
+		shop.run_jobs()
+		shop.pass_at(60)
+		self.assertEqual(len(shop.cache), 2)
+
+		shop.records = [{"name": f"{SERVER}~2"}]
+		shop.pass_at(75)
+		self.assertEqual(list(shop.cache), [STATE_KEY.format(f"{SERVER}~2")])
+
+		# The first gets its Sales Order, and the shop has no order left to retry
+		shop.with_sales_order.add(f"{SERVER}~2")
+		shop.pass_at(90)
+		self.assertEqual(shop.cache, {})
+		shop.cache[STATE_KEY.format(f"{SERVER}~4")] = {"first_missed": START}
+		shop.records = []
+		shop.pass_at(105)
+		self.assertEqual(shop.cache, {})
+
+	def test_an_order_whose_sync_is_queued_is_not_forgotten(self):
+		shop = Shop([{"name": f"{SERVER}~2"}])
+		shop.pass_at(0)
+		shop.queued.add(f"{SERVER}~2")
+		shop.pass_at(15)
+		self.assertEqual(list(shop.cache), [STATE_KEY.format(f"{SERVER}~2")])
+
+	def test_a_listing_cut_off_at_its_limit_forgets_nothing(self):
+		shop = Shop([{"name": f"{SERVER}~2"}])
+		shop.cache[STATE_KEY.format(f"{SERVER}~3")] = {"first_missed": START}
+		with patch.object(unsynced_orders, "MAX_ORDERS_PER_SYNC", 1):
+			shop.pass_at(0)
+		self.assertIn(STATE_KEY.format(f"{SERVER}~3"), shop.cache)
+
+	def test_forgets_only_the_shops_orders_in_the_cache(self):
+		names = [f"{SERVER}~2", f"{SERVER}~3", "two.example.com~3"]
+		for name in names:
+			frappe.cache.set_value(STATE_KEY.format(name), {"first_missed": START}, expires_in_sec=60)
+		try:
+			forget_orders_not_listed(SERVER, {f"{SERVER}~2"})
+
+			self.assertEqual(
+				[name for name in names if frappe.cache.get_value(STATE_KEY.format(name))],
+				[f"{SERVER}~2", "two.example.com~3"],
+			)
+		finally:
+			frappe.cache.delete_value([STATE_KEY.format(name) for name in names])
 
 
 class TestRetryPass(IntegrationTestCase):

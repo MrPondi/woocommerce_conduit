@@ -114,6 +114,7 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	"""
 	statuses = get_submit_statuses(woocommerce_server)
 	if not statuses:
+		forget_orders_not_listed(woocommerce_server, set())
 		return
 	records = WooCommerceOrder.get_list_of_records(
 		{
@@ -129,6 +130,7 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 		}
 	)
 	if not records:
+		forget_orders_not_listed(woocommerce_server, set())
 		return
 
 	# Imported here, as the import imports the order sync, and the order sync this module
@@ -141,8 +143,29 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	for record in records:
 		if record["name"] in without and retry_order(record["name"], days):
 			stuck.append(record)
+	# A listing cut off at its limit may have left out orders that still fail
+	if len(records) < MAX_ORDERS_PER_SYNC:
+		forget_orders_not_listed(woocommerce_server, without)
 	if stuck:
 		send_unsynced_orders_notification(woocommerce_server, stuck)
+
+
+def forget_orders_not_listed(woocommerce_server: str, listed: set[str]) -> None:
+	"""
+	Drop what the passes know of the shop's orders that this pass didn't find without a Sales Order: those that
+	have one now, and those the shop has given a status that makes none (cancelled, failed, in the trash) or that
+	are older than the window. Nothing tries them any more, so they aren't failing, and the cards that read the
+	passes' state (prestige_garden's "Orders Failing to Sync") no longer count them.
+	"""
+	prefix = STATE_KEY.format("")
+	shop_prefix = STATE_KEY.format(f"{woocommerce_server}~")
+	forgotten = []
+	for key in frappe.cache.get_keys(shop_prefix):
+		name = frappe.safe_decode(key).split("|", 1)[-1][len(prefix) :]
+		if name not in listed:
+			forgotten.append(STATE_KEY.format(name))
+	if forgotten:
+		frappe.cache.delete_value(forgotten)
 
 
 def retry_order(woocommerce_order_name: str, days: int) -> bool:
@@ -151,8 +174,9 @@ def retry_order(woocommerce_order_name: str, days: int) -> bool:
 	been without one for NOTIFY_AFTER, it is tried about once an hour. Returns whether a person is to be told of
 	it now: once, the first time it is found without one after NOTIFY_AFTER.
 
-	What a pass knows of the order is kept in the cache for as long as the order can be listed. If the cache is
-	lost, the order is counted from the next pass again, and a person may be told of it twice.
+	What a pass knows of the order is kept in the cache while the passes find it without a Sales Order
+	(forget_orders_not_listed), and at most for as long as it can be listed. If the cache is lost, the order is
+	counted from the next pass again, and a person may be told of it twice.
 	"""
 	if is_queued_or_running(get_order_sync_job_id(woocommerce_order_name)):
 		return False
