@@ -45,6 +45,7 @@ from woocommerce_conduit.tasks.order_status import (
 	clear_status_push_due,
 	enqueue_status_push,
 	enqueue_status_push_from_hook,
+	flag_amendment_of_cancelled_order,
 	get_order_invoices,
 	get_order_payment_entries,
 	get_status_to_push,
@@ -1119,13 +1120,19 @@ class TestPushingStatus(IntegrationTestCase):
 				"woocommerce_status": "processing",
 				"woocommerce_last_sync_hash": datetime(2026, 10, 30, 10, 0, 0),
 				"woocommerce_status_push_due": 1,
-				"modified": datetime(2026, 10, 30, 9, 0, 0),
+				"woocommerce_status_push_due_since": datetime(2026, 10, 30, 9, 0, 0),
+				"amended_from": None,
 				"flags": _dict(),
 				**values,
 			}
 		)
 		# MagicMock takes a name for its own
 		sales_order.name = "SAL-ORD-1"
+		# Read as a Document reads them
+		fields = {"amended_from", "woocommerce_status_push_due_since", *values}
+		sales_order.get.side_effect = lambda key, default=None: (
+			getattr(sales_order, key) if key in fields else default
+		)
 		return sales_order
 
 	def test_status_to_push(self):
@@ -1165,6 +1172,78 @@ class TestPushingStatus(IntegrationTestCase):
 		with patch.object(frappe, "get_cached_doc", return_value=make_server(push=False)):
 			self.assertIsNone(get_status_to_push(self.make_sales_order()))
 
+	def test_an_amendment_of_a_cancelled_order_pushes_nothing(self):
+		# Its cancel was pushed, or the shop cancelled it, and amend copied the status: the shop restocked the
+		# goods and told the customer, so a person makes the order go on there, if it does
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			for wc_status in ("cancelled", "wc-cancelled"):
+				amendment = self.make_sales_order(
+					status="To Deliver", woocommerce_status=wc_status, amended_from="SAL-ORD-1"
+				)
+				self.assertIsNone(get_status_to_push(amendment), wc_status)
+			# Only an amendment: a Sales Order paid after its order was cancelled pushes what it always did
+			self.assertEqual(
+				get_status_to_push(
+					self.make_sales_order(status="To Deliver", woocommerce_status="cancelled")
+				),
+				"processing",
+			)
+			# An amendment whose order goes on pushes as any Sales Order does
+			self.assertEqual(
+				get_status_to_push(
+					self.make_sales_order(
+						status="To Deliver", woocommerce_status="pending", amended_from="SAL-ORD-1"
+					)
+				),
+				"processing",
+			)
+
+	def test_a_persons_amendment_of_a_cancelled_order_is_flagged(self):
+		def amendment(**values):
+			return _dict(
+				{
+					"doctype": "Sales Order",
+					"amended_from": "SAL-ORD-1",
+					"woocommerce_server": SERVER,
+					"woocommerce_id": "12",
+					"woocommerce_status": "cancelled",
+					"woocommerce_sync_issue": "Totals differ",
+					"woocommerce_sync_issue_checked_on": "2026-10-30 10:00:00",
+					"flags": _dict(),
+					**values,
+				}
+			)
+
+		with patch.object(frappe, "get_cached_doc", return_value=make_server()):
+			doc = amendment()
+			flag_amendment_of_cancelled_order(doc)
+			self.assertIn("Totals differ; Its order is cancelled in WooCommerce", doc.woocommerce_sync_issue)
+			self.assertIn("set the order's status in the shop", doc.woocommerce_sync_issue)
+			# A person has to see it
+			self.assertIsNone(doc.woocommerce_sync_issue_checked_on)
+
+			for values in (
+				# The sync's own, of an order that came back, takes the order's status at once
+				{"flags": _dict(created_by_sync=True)},
+				# Amended within CANCELLED_PUSH_DELAY: the cancel was never pushed
+				{"woocommerce_status": "processing"},
+				# Not of an order
+				{"woocommerce_id": None},
+			):
+				doc = amendment(**values)
+				flag_amendment_of_cancelled_order(doc)
+				self.assertEqual(doc.woocommerce_sync_issue, "Totals differ", values)
+			# A Sales Order made, not amended
+			doc = amendment()
+			doc.amended_from = None
+			flag_amendment_of_cancelled_order(doc)
+			self.assertEqual(doc.woocommerce_sync_issue, "Totals differ")
+
+		self.assertIn(
+			"woocommerce_conduit.tasks.order_status.flag_amendment_of_cancelled_order",
+			frappe.get_hooks("doc_events")["Sales Order"]["before_insert"],
+		)
+
 	def run_hook(self, doc, switch=1):
 		"""
 		Run the on_change hook of the Sales Order, and return what it marked and enqueued
@@ -1200,6 +1279,29 @@ class TestPushingStatus(IntegrationTestCase):
 		mark.assert_called_once_with(doc)
 		enqueue.assert_not_called()
 
+	def test_hook_owes_a_push_only_for_a_change_of_status(self):
+		# ERPNext writes what was paid, billed and delivered on the Sales Order with db_set, which runs its
+		# on_change: a payment on a To Deliver Sales Order whose order is completed, or in a status of the
+		# shop's own, mustn't push processing over it
+		for wc_status in ("completed", "przedsprzedaz"):
+			doc = self.make_sales_order(status="To Deliver", woocommerce_status=wc_status)
+			doc.get_doc_before_save.return_value = _dict(status="To Deliver", docstatus=1)
+			mark, enqueue = self.run_hook(doc)
+			mark.assert_not_called()
+			enqueue.assert_not_called()
+
+		# Its status changed: by a person, or by ERPNext's set_status after an invoice
+		for before in (
+			_dict(status="To Deliver and Bill", docstatus=1),
+			_dict(status="Draft", docstatus=0),
+			None,
+		):
+			doc = self.make_sales_order(status="To Deliver", woocommerce_status="completed")
+			doc.get_doc_before_save.return_value = before
+			mark, enqueue = self.run_hook(doc)
+			mark.assert_called_once_with(doc)
+			enqueue.assert_called_once()
+
 	def test_hook_pushes_nothing_while_integrations_are_off(self):
 		mark, enqueue = self.run_hook(self.make_sales_order(), switch=0)
 		mark.assert_not_called()
@@ -1230,20 +1332,21 @@ class TestPushingStatus(IntegrationTestCase):
 		set_value.assert_called_once_with(
 			"Sales Order",
 			{"name": "SAL-ORD-1", "docstatus": 1, "status": "To Deliver"},
-			"woocommerce_status_push_due",
-			0,
+			{"woocommerce_status_push_due": 0, "woocommerce_status_push_due_since": None},
 			update_modified=False,
 		)
 		self.assertEqual(doc.woocommerce_status_push_due, 0)
+		self.assertIsNone(doc.woocommerce_status_push_due_since)
 		# Nothing to write for one read without it
 		with patch.object(frappe.db, "set_value") as set_value:
 			clear_status_push_due(doc)
 		set_value.assert_not_called()
 
 	def test_an_amendment_owes_none_of_the_pushes_it_copies(self):
-		doc = _dict(woocommerce_status_push_due=1)
+		doc = _dict(woocommerce_status_push_due=1, woocommerce_status_push_due_since=datetime(2026, 10, 30))
 		reset_status_push_due(doc)
 		self.assertEqual(doc.woocommerce_status_push_due, 0)
+		self.assertIsNone(doc.woocommerce_status_push_due_since)
 		self.assertIn(
 			"woocommerce_conduit.tasks.order_status.reset_status_push_due",
 			frappe.get_hooks("doc_events")["Sales Order"]["before_insert"],
@@ -1281,6 +1384,7 @@ class TestPushingStatus(IntegrationTestCase):
 		wc_modified="2026-10-30T10:00:00",
 		replaced=False,
 		pulled_status=None,
+		server=None,
 		**sales_order_values,
 	):
 		"""
@@ -1305,7 +1409,7 @@ class TestPushingStatus(IntegrationTestCase):
 			sync.sales_order.woocommerce_last_sync_hash = get_datetime(wc_modified)
 
 		with (
-			patch.object(frappe, "get_cached_doc", return_value=make_server()),
+			patch.object(frappe, "get_cached_doc", return_value=server or make_server()),
 			patch.object(sync, "sync_wc_order_with_erpnext_order", side_effect=pull) as pull,
 			patch.object(sync_sales_orders, "has_replacement", return_value=replaced),
 			patch.object(sync_sales_orders, "clear_status_push_due") as clear,
@@ -1409,13 +1513,15 @@ class TestPushingStatus(IntegrationTestCase):
 		clear.assert_not_called()
 
 	def cancelled(self, minutes_ago, **values):
+		"""
+		A Sales Order cancelled `minutes_ago`, whose cancel has been owed since
+		"""
+		values.setdefault(
+			"woocommerce_status_push_due_since",
+			datetime(2026, 10, 30, 10, 10, 0) - timedelta(minutes=minutes_ago),
+		)
 		return self.push(
-			wc_status="pending",
-			docstatus=2,
-			status="Cancelled",
-			woocommerce_status="pending",
-			modified=datetime(2026, 10, 30, 10, 10, 0) - timedelta(minutes=minutes_ago),
-			**values,
+			wc_status="pending", docstatus=2, status="Cancelled", woocommerce_status="pending", **values
 		)
 
 	def test_a_cancel_that_stood_is_pushed(self):
@@ -1432,6 +1538,21 @@ class TestPushingStatus(IntegrationTestCase):
 		sync.woocommerce_order.save.assert_not_called()
 		pull.assert_not_called()
 		sync.cleared.assert_not_called()
+
+	def test_a_cancel_owed_since_it_was_made_is_pushed_only_after_the_delay(self):
+		# A status pushed before the cancel was owed from then: the cancel's delay counts from the cancel, which
+		# marked it again. One not marked at all isn't pushed.
+		sync, _pull = self.cancelled(0, woocommerce_status_push_due_since=None)
+		sync.woocommerce_order.save.assert_not_called()
+		sync.cleared.assert_not_called()
+
+	def test_a_push_waits_while_the_server_pushes_no_statuses(self):
+		# Disabled, or its status push switched off: what is owed is pushed once it is on again
+		for server in (make_server(push=False), make_server(enabled=0)):
+			sync, pull = self.push(server=server)
+			sync.woocommerce_order.save.assert_not_called()
+			pull.assert_not_called()
+			sync.cleared.assert_not_called()
 
 	def test_a_cancel_amended_is_never_pushed(self):
 		sync, pull = self.cancelled(31, replaced=True)

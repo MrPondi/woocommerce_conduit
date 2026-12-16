@@ -47,6 +47,9 @@ PAID_STATUS = "processing"
 # over it, nor pushes it, as a hold put on a Sales Order in ERPNext doesn't stop the shop's order without a
 # person. The order stays held until the shop gives it another status.
 HELD_STATUS = "on-hold"
+# The status of a cancelled order, the shop's own and the one ERPNext pushes for a cancelled Sales Order by
+# default
+CANCELLED_STATUS = "cancelled"
 # The status of an order in the trash. An order that the shop deleted for good is taken for one in the trash,
 # which it usually went through.
 TRASH_STATUS = "trash"

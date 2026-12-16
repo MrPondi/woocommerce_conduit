@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, add_to_date, now_datetime, nowdate
+from frappe.utils import add_days, add_to_date, get_datetime, now_datetime, nowdate
 
-from woocommerce_conduit.tasks import status_push
+from woocommerce_conduit.tasks import order_status, status_push
 from woocommerce_conduit.tasks.order_status import (
 	clear_status_push_due,
 	get_status_push_job_id,
@@ -113,13 +113,39 @@ class TestStatusPushPass(IntegrationTestCase):
 
 	@staticmethod
 	def date(sales_order, minutes_ago):
+		"""
+		Owe the push since `minutes_ago`
+		"""
 		frappe.db.set_value(
 			"Sales Order",
 			sales_order.name,
-			"modified",
+			"woocommerce_status_push_due_since",
 			add_to_date(now_datetime(), minutes=-minutes_ago),
 			update_modified=False,
 		)
+
+	@staticmethod
+	def due_since(sales_order):
+		return get_datetime(
+			frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_status_push_due_since")
+		)
+
+	def set_server(self, **values):
+		if values:
+			frappe.db.set_value("WooCommerce Server", SERVER, values)
+		frappe.clear_document_cache("WooCommerce Server", SERVER)
+
+	def run_hooks(self, change):
+		"""
+		Run a change of a Sales Order with its hooks, as outside tests, and return what was enqueued
+		"""
+		with (
+			patch.object(frappe, "in_test", False),
+			integrations_switch(1),
+			patch.object(order_status, "enqueue_after_commit_unless_queued") as enqueue,
+		):
+			change()
+		return enqueue
 
 	def run_pass(self, switch=1, running=()):
 		with (
@@ -203,19 +229,118 @@ class TestStatusPushPass(IntegrationTestCase):
 			frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_sync_issue"),
 		)
 
-	def test_a_paused_shop_is_left_for_later(self):
-		sales_order = self.delivered()
-		frappe.db.set_value("WooCommerce Server", SERVER, "pause_order_sync", 1)
-		frappe.clear_document_cache("WooCommerce Server", SERVER)
+	def test_a_push_that_cant_be_tried_waits_and_isnt_given_up(self):
+		# Paused, disabled, its status push switched off, or integrations off: kept, and tried for as long once
+		# it can be, as the shop wasn't asked meanwhile
+		for woocommerce_id, server_values, switch in (
+			("41", {"pause_order_sync": 1}, 1),
+			("42", {"enabled": 0}, 1),
+			("43", {"enabled_order_status": 0}, 1),
+			("44", {}, 0),
+		):
+			with self.subTest(server_values or "integrations off"):
+				sales_order = self.delivered(minutes_ago=8 * 24 * 60, woocommerce_id=woocommerce_id)
+				self.set_server(**server_values)
+				before = now_datetime()
 
+				self.assertEqual(self.run_pass(switch=switch), [])
+				self.assertTrue(self.is_due(sales_order))
+				self.assertGreaterEqual(self.due_since(sales_order), before.replace(microsecond=0))
+				self.assertFalse(
+					frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_sync_issue")
+				)
+
+				self.set_server(pause_order_sync=0, enabled=1, enabled_order_status=1)
+				self.assertEqual(self.run_pass(), [sales_order.name])
+				self.assertTrue(self.is_due(sales_order))
+				clear_status_push_due(frappe.get_doc("Sales Order", sales_order.name))
+
+	def test_a_cancel_waits_for_an_amendment_from_when_it_can_be_pushed(self):
+		sales_order = self.cancelled(minutes_ago=40)
+		self.set_server(pause_order_sync=1)
 		self.assertEqual(self.run_pass(), [])
-		self.assertTrue(self.is_due(sales_order))
 
-	def test_nothing_is_pushed_while_integrations_are_off(self):
-		sales_order = self.delivered()
+		self.set_server(pause_order_sync=0)
+		self.assertEqual(self.run_pass(), [])
+		self.date(sales_order, minutes_ago=31)
+		self.assertEqual(self.run_pass(), [sales_order.name])
 
+	def test_nothing_to_push_is_cleared_first_also_when_it_cant_be_tried(self):
+		# Neither waits for the shop, nor is given up for a person
+		for woocommerce_id, switch in (("41", 0), ("42", 1)):
+			with self.subTest(switch=switch):
+				# Integrations off, or the shop paused
+				sales_order = self.delivered(
+					minutes_ago=8 * 24 * 60, woocommerce_id=woocommerce_id, woocommerce_status="processing"
+				)
+				self.set_server(pause_order_sync=switch)
+				self.assertEqual(self.run_pass(switch=switch), [])
+				self.assertFalse(self.is_due(sales_order))
+				self.assertFalse(
+					frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_sync_issue")
+				)
+		# A replaced cancel
+		sales_order = self.cancelled(minutes_ago=8 * 24 * 60, woocommerce_id="43")
+		amendment = frappe.copy_doc(sales_order)
+		amendment.amended_from = sales_order.name
+		amendment.docstatus = 0
+		amendment.flags.created_by_sync = True
+		amendment.insert()
 		self.assertEqual(self.run_pass(switch=0), [])
+		self.assertFalse(self.is_due(sales_order))
+		self.assertFalse(frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_sync_issue"))
+
+	def test_a_payment_owes_no_push_and_a_change_of_status_does(self):
+		# ERPNext writes what was paid with db_set, which runs the Sales Order's on_change. A To Deliver Sales
+		# Order whose order the shop has completed, or in a status of its own, keeps it.
+		for woocommerce_id, woocommerce_status in (("41", "completed"), ("42", "przedsprzedaz")):
+			with self.subTest(woocommerce_status):
+				sales_order = self.make_sales_order(
+					woocommerce_id=woocommerce_id, woocommerce_status=woocommerce_status
+				)
+				frappe.db.set_value(
+					"Sales Order", sales_order.name, "status", "To Deliver", update_modified=False
+				)
+				paid = frappe.get_doc("Sales Order", sales_order.name)
+				enqueue = self.run_hooks(lambda paid=paid: paid.db_set("advance_paid", 100))
+				enqueue.assert_not_called()
+				self.assertFalse(self.is_due(sales_order))
+
+		# The status ERPNext writes with db_set when an invoice is submitted (set_status) is a change
+		sales_order = self.make_sales_order(woocommerce_id="43", woocommerce_status="pending")
+		billed = frappe.get_doc("Sales Order", sales_order.name)
+		self.assertEqual(billed.status, "To Deliver and Bill")
+		enqueue = self.run_hooks(lambda: billed.db_set("status", "To Deliver"))
+		enqueue.assert_called_once()
 		self.assertTrue(self.is_due(sales_order))
+		self.assertGreaterEqual(self.due_since(sales_order), add_to_date(now_datetime(), minutes=-1))
+
+	def test_an_amendment_after_the_cancel_was_pushed_is_flagged_and_pushes_nothing(self):
+		sales_order = self.cancelled(minutes_ago=31)
+		# The pass pushed it, and the job noted the shop's status
+		frappe.db.set_value(
+			"Sales Order",
+			sales_order.name,
+			{"woocommerce_status": "cancelled", "woocommerce_status_push_due": 0},
+			update_modified=False,
+		)
+
+		# A person amends it
+		amendment = frappe.copy_doc(frappe.get_doc("Sales Order", sales_order.name))
+		amendment.amended_from = sales_order.name
+		amendment.docstatus = 0
+		amendment.insert()
+		self.assertIn("Its order is cancelled in WooCommerce", amendment.woocommerce_sync_issue)
+
+		# Submitted, then paid: neither status is pushed over the shop's cancel
+		self.run_hooks(amendment.submit).assert_not_called()
+		amendment.reload()
+		self.run_hooks(lambda: amendment.db_set("status", "To Deliver")).assert_not_called()
+		self.assertFalse(self.is_due(amendment))
+		self.assertIn(
+			"Its order is cancelled in WooCommerce",
+			frappe.db.get_value("Sales Order", amendment.name, "woocommerce_sync_issue"),
+		)
 
 	def test_a_push_that_ends_after_a_newer_status_leaves_that_owed(self):
 		# An invoice, then a Delivery Note at once: the push of the invoiced status read the Sales Order before
@@ -230,15 +355,20 @@ class TestStatusPushPass(IntegrationTestCase):
 		self.assertEqual(self.run_pass(), [sales_order.name])
 
 	def test_marking_and_clearing_leave_the_sales_order_as_it_was(self):
-		# Its modified says when it was cancelled, and neither may run its hooks
+		# Neither may run its hooks or change its modified, and the push is owed from when it was marked
 		sales_order = self.cancelled(minutes_ago=20)
 		modified = frappe.db.get_value("Sales Order", sales_order.name, "modified")
 		sales_order.reload()
 		with patch.object(type(sales_order), "run_method") as run_method:
 			clear_status_push_due(sales_order)
+			self.assertIsNone(
+				frappe.db.get_value("Sales Order", sales_order.name, "woocommerce_status_push_due_since")
+			)
+			before = now_datetime().replace(microsecond=0)
 			mark_status_push_due(sales_order)
 		run_method.assert_not_called()
 		self.assertEqual(frappe.db.get_value("Sales Order", sales_order.name, "modified"), modified)
+		self.assertGreaterEqual(self.due_since(sales_order), before)
 
 	def test_the_pass_runs_every_ten_minutes(self):
 		self.assertIn(

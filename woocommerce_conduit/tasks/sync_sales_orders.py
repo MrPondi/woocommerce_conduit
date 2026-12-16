@@ -23,6 +23,7 @@ from woocommerce_conduit.tasks.order_status import (
 	clear_status_push_due,
 	get_status_to_push,
 	get_statuses_to_sync,
+	pushes_statuses,
 )
 from woocommerce_conduit.tasks.sync import unescape_text, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
@@ -408,8 +409,9 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		- The shop gave the order another status since the Sales Order last saw it, say a payment came in or a
 		  person put it on hold: that wins, and the order is pulled instead, if it wasn't already.
 		- WooCommerce changed something else, a note say: it is pulled, and the status pushed if it is owed.
-		- A cancelled Sales Order is pushed only when it has stayed cancelled for CANCELLED_PUSH_DELAY, and
+		- A cancelled Sales Order is pushed only when its cancel has been owed for CANCELLED_PUSH_DELAY, and
 		  never when the order has another Sales Order, its amendment say (has_replacement).
+		- While the server doesn't push statuses, what is owed stays owed (status_push.py).
 		"""
 		# Deleting the order is the change WooCommerce made, and there is nothing to push it to
 		if self.deleted_in_woocommerce:
@@ -417,12 +419,15 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			return
 		if not (self.sales_order and self.woocommerce_order):
 			return
+		if not pushes_statuses(self.sales_order.woocommerce_server):
+			return
 		if self.sales_order.docstatus == 2:
 			if has_replacement(self.sales_order):
 				clear_status_push_due(self.sales_order)
 				return
 			# Left for status_push.push_due_statuses
-			if get_datetime(self.sales_order.modified) > now_datetime() - CANCELLED_PUSH_DELAY:
+			since = self.sales_order.get("woocommerce_status_push_due_since")
+			if not since or get_datetime(since) > now_datetime() - CANCELLED_PUSH_DELAY:
 				return
 
 		seen_status = normalise_status(self.sales_order.woocommerce_status)

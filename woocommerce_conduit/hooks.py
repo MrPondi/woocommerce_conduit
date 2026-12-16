@@ -67,8 +67,12 @@ doc_events = {
 		# One Sales Order per WooCommerce order that isn't cancelled, which the database keeps too: a person who
 		# makes another gets told which one the order has
 		"validate": "woocommerce_conduit.unique_order_index.validate_one_sales_order_per_order",
-		# An amendment owes none of the status pushes of the Sales Order it amends
-		"before_insert": "woocommerce_conduit.tasks.order_status.reset_status_push_due",
+		# An amendment owes none of the status pushes of the Sales Order it amends, and one of a Sales Order whose
+		# order is cancelled in the shop is flagged, as it pushes none
+		"before_insert": [
+			"woocommerce_conduit.tasks.order_status.reset_status_push_due",
+			"woocommerce_conduit.tasks.order_status.flag_amendment_of_cancelled_order",
+		],
 		# A Sales Order a person deletes stays deleted: the sync doesn't make it again
 		"after_insert": "woocommerce_conduit.tasks.deleted_orders.forget_deleted_order",
 		"on_trash": "woocommerce_conduit.tasks.deleted_orders.record_deleted_sales_order",
