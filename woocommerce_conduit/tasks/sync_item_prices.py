@@ -9,7 +9,7 @@ from frappe import _, _dict, qb
 from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder import Criterion
 from frappe.query_builder.functions import IfNull
-from frappe.utils import create_batch, escape_html, get_datetime, getdate, today
+from frappe.utils import create_batch, escape_html, flt, get_datetime, getdate, today
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
@@ -162,7 +162,7 @@ def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | No
 def notify_items_without_price(server: WooCommerceServer) -> None:
 	"""
 	Tell the System Managers of the Items linked to the shop that the price push leaves out, having no price
-	in the server's Price List today (deleted, past its Valid Upto, or never set): the shop goes on selling
+	in the server's Price List today (deleted, past its Valid Upto, never set, or of 0): the shop goes on selling
 	them at the last price ERPNext sent, and nothing else says so. The push leaves them out rather than
 	clearing the price, as WooCommerce takes a product with no regular price off sale.
 	"""
@@ -195,8 +195,8 @@ def send_items_without_price_notification(server: WooCommerceServer | _dict, ite
 				escape_html(server.name), escape_html(server.price_list), named
 			),
 			"email_content": _(
-				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price valid"
-				" today, or untick Sync Prices and Stock on their WooCommerce connection."
+				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price above 0"
+				" valid today, or untick Sync Prices and Stock on their WooCommerce connection."
 			),
 		},
 	)
@@ -244,6 +244,7 @@ class SynchroniseItemPrice:
 		The Items linked to products of the server, each with its price in the server's Price List: the Item
 		Price that ERPNext would charge today (valid today, for anyone, the newest). In the stock UOM, or in
 		the Item's Sales UOM when the server syncs in it, as a Sales Order line in that UOM would be priced.
+		A price of 0 or less counts as none, and its Item is one without a price.
 		"""
 		self.item_price_list = []
 		self.sales_units = {}
@@ -275,6 +276,8 @@ class SynchroniseItemPrice:
 			)
 			if rate is not None:
 				rates[item_code] = rate
+		# A price of 0 or less is none: WooCommerce would take the product off sale
+		rates = {item_code: rate for item_code, rate in rates.items() if flt(rate) > 0}
 
 		self.item_price_list = [
 			_dict(connection, price_list_rate=rates[connection.item_code])

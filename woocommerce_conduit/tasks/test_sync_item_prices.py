@@ -276,6 +276,44 @@ class TestPriceChoice(IntegrationTestCase):
 
 		self.assertEqual(sync.items_without_price, ["CUP-1"])
 
+	def test_a_price_of_zero_or_less_is_no_price(self):
+		# WooCommerce would take the product off sale, so it is left out and named, as an Item without one
+		server = _dict(
+			name="one.example.com",
+			enabled=1,
+			enable_price_list_sync=1,
+			price_list="Standard Selling",
+			sync_in_sales_uom=1,
+		)
+		sync = SynchroniseItemPrice(servers=[server])
+		sync.wc_server = server
+		connections = [
+			_dict(item_code=item_code, woocommerce_id=str(i), has_variants=0)
+			for i, item_code in enumerate(["MUG-1", "CUP-1", "BOWL-1", "BOX-1"], start=12)
+		]
+		with (
+			patch.object(sync, "get_connections", return_value=connections),
+			patch.object(
+				sync_item_prices,
+				"get_sales_units",
+				return_value={"BOX-1": _dict(uom="Box", stock_uom="Nos", factor=12)},
+			),
+			patch.object(
+				sync_item_prices,
+				"get_item_prices_for_stock_uom",
+				return_value={
+					"MUG-1": _dict(price_list_rate=15.0),
+					"CUP-1": _dict(price_list_rate=0.0),
+					"BOWL-1": _dict(price_list_rate=-1.0),
+				},
+			),
+			patch.object(sync_item_prices, "get_price_list_rate_for", return_value=0.0),
+		):
+			sync.get_erpnext_item_prices()
+
+		self.assertEqual([row.item_code for row in sync.item_price_list], ["MUG-1"])
+		self.assertEqual(sync.items_without_price, ["BOWL-1", "BOX-1", "CUP-1"])
+
 	def test_a_sale_of_the_stock_uom_goes_times_the_sales_uom(self):
 		sync = SynchroniseItemPrice(servers=[_dict(name="one.example.com")])
 		sync.sales_units = {"MUG-1": _dict(uom="Box", stock_uom="Nos", factor=12)}
