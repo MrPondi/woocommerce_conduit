@@ -8,6 +8,7 @@ import frappe
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
+from woocommerce_conduit.install import ITEM_LINK_FIELDS, remove_item_links_from_variant_fields
 from woocommerce_conduit.tasks import field_map, sync_items
 from woocommerce_conduit.tasks.sync_items import (
 	ERPNextItemToSync,
@@ -19,6 +20,7 @@ from woocommerce_conduit.tasks.sync_items import (
 	set_default_warehouse,
 	to_item_name,
 	validate_primary_connection,
+	validate_unique_connections,
 	values_match,
 )
 from woocommerce_conduit.woocommerce.doctype.woocommerce_product.woocommerce_product import (
@@ -645,6 +647,181 @@ class TestPrimaryConnection(IntegrationTestCase):
 
 		self.assertEqual(item.item_name, "Mug")
 		set_sync_hash.assert_called_once()
+
+
+class TestItemLinks(IntegrationTestCase):
+	"""
+	Items saved for real, on a site whose Item Variant Settings listed the WooCommerce links for copying to
+	variants, as ERPNext's setup did before they were no-copy
+	"""
+
+	SERVER = "one.example.com"
+	ATTRIBUTE = "_Test WC Mower Size"
+
+	def setUp(self):
+		frappe.db.savepoint("test_item_links")
+		self.addCleanup(frappe.db.rollback, save_point="test_item_links")
+		self.item_group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		if not self.item_group:
+			self.skipTest("The site has no Item Group")
+		if frappe.db.get_single_value("Item Variant Settings", "do_not_update_variants"):
+			self.skipTest("The site doesn't update variants")
+		if not frappe.db.exists("WooCommerce Server", self.SERVER):
+			frappe.get_doc(
+				{
+					"doctype": "WooCommerce Server",
+					"name": self.SERVER,
+					"woocommerce_server_url": f"https://{self.SERVER}",
+				}
+			).db_insert()
+		if not frappe.db.exists("Item Attribute", self.ATTRIBUTE):
+			frappe.get_doc(
+				{
+					"doctype": "Item Attribute",
+					"attribute_name": self.ATTRIBUTE,
+					"item_attribute_values": [
+						{"attribute_value": "Small", "abbr": "S"},
+						{"attribute_value": "Large", "abbr": "L"},
+					],
+				}
+			).insert()
+		listed = frappe.get_all(
+			"Variant Field", filters={"parent": "Item Variant Settings"}, pluck="field_name"
+		)
+		for idx, field in enumerate(ITEM_LINK_FIELDS, start=len(listed) + 1):
+			if field not in listed:
+				frappe.get_doc(
+					{
+						"doctype": "Variant Field",
+						"parent": "Item Variant Settings",
+						"parenttype": "Item Variant Settings",
+						"parentfield": "fields",
+						"field_name": field,
+						"idx": idx,
+					}
+				).db_insert()
+
+	def make_item(self, item_code, woocommerce_id=None, **values):
+		item = frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": item_code,
+				"item_group": self.item_group,
+				"stock_uom": "Nos",
+				"is_stock_item": 0,
+				**values,
+			}
+		)
+		if woocommerce_id:
+			item.append(
+				"woocommerce_servers", {"woocommerce_server": self.SERVER, "woocommerce_id": woocommerce_id}
+			)
+		return item.insert()
+
+	def make_family(self, template_id=None):
+		"""
+		A template, linked to `template_id` or to nothing, and its two variants, each linked to its own
+		variation
+		"""
+		template = self.make_item(
+			"_Test WC Mower",
+			template_id,
+			has_variants=1,
+			attributes=[{"attribute": self.ATTRIBUTE}],
+		)
+		for value, woocommerce_id in (("Small", "101"), ("Large", "102")):
+			self.make_item(
+				f"_Test WC Mower {value}",
+				woocommerce_id,
+				variant_of=template.name,
+				attributes=[{"attribute": self.ATTRIBUTE, "attribute_value": value}],
+			)
+		return template
+
+	@staticmethod
+	def get_links(item_code):
+		return [
+			(row.woocommerce_server, row.woocommerce_id)
+			for row in frappe.get_doc("Item", item_code).woocommerce_servers
+		]
+
+	def test_migrate_takes_the_links_out_of_the_fields_copied_to_variants(self):
+		remove_item_links_from_variant_fields()
+
+		listed = frappe.get_all(
+			"Variant Field", filters={"parent": "Item Variant Settings"}, pluck="field_name"
+		)
+		self.assertFalse(set(listed) & set(ITEM_LINK_FIELDS))
+		# And ERPNext's Set Default Fields doesn't list them again, as they are no-copy
+		settings = frappe.get_doc("Item Variant Settings")
+		settings.set_default_fields()
+		self.assertFalse({row.field_name for row in settings.fields} & set(ITEM_LINK_FIELDS))
+
+	def test_a_template_save_leaves_its_variants_links(self):
+		remove_item_links_from_variant_fields()
+		# A template linked to its variable product, and one linked to nothing, which some families made in
+		# ERPNext are: before, the first gave every variant its link, the second wiped theirs
+		for template_id in ("100", None):
+			with self.subTest(template_id=template_id):
+				frappe.db.savepoint("test_item_links_family")
+				template = self.make_family(template_id)
+
+				template.description = "A new description"
+				template.save()
+
+				self.assertEqual(self.get_links("_Test WC Mower Small"), [(self.SERVER, "101")])
+				self.assertEqual(self.get_links("_Test WC Mower Large"), [(self.SERVER, "102")])
+				self.assertEqual(
+					self.get_links(template.name), [(self.SERVER, template_id)] if template_id else []
+				)
+				frappe.db.rollback(save_point="test_item_links_family")
+
+	def test_a_duplicate_of_an_item_has_no_links(self):
+		item = self.make_item("_Test WC Mug", "7")
+
+		for field in ITEM_LINK_FIELDS:
+			self.assertTrue(frappe.get_meta("Item").get_field(field).no_copy, field)
+		# As the desk's Duplicate copies it
+		self.assertFalse(frappe.copy_doc(item, ignore_no_copy=False).get("woocommerce_servers"))
+
+	def test_a_product_is_linked_to_one_item(self):
+		self.make_item("_Test WC Mug", "7")
+
+		with self.assertRaises(frappe.ValidationError):
+			self.make_item("_Test WC Cup", "7")
+		# Another shop's product of the same id is another product
+		frappe.get_doc(
+			{
+				"doctype": "WooCommerce Server",
+				"name": "two.example.com",
+				"woocommerce_server_url": "https://two",
+			}
+		).db_insert()
+		cup = self.make_item("_Test WC Cup", "8")
+		cup.append("woocommerce_servers", {"woocommerce_server": "two.example.com", "woocommerce_id": "7"})
+		cup.save()
+		# A row changed to a product that is linked already
+		cup.woocommerce_servers[0].woocommerce_id = "7"
+		with self.assertRaises(frappe.ValidationError):
+			cup.save()
+
+	def test_an_item_that_shares_a_product_already_can_still_be_saved(self):
+		# Linked twice before the check, say by a template's save: a person moves the link
+		self.make_item("_Test WC Mug", "7")
+		cup = self.make_item("_Test WC Cup", "8")
+		frappe.db.set_value("Item WooCommerce Server", cup.woocommerce_servers[0].name, "woocommerce_id", "7")
+
+		cup.reload()
+		cup.description = "A cup"
+		cup.save()
+
+	def test_the_check_is_an_item_hook(self):
+		item = frappe._dict(name="_Test WC Mug", woocommerce_servers=[], get_doc_before_save=lambda: None)
+		validate_unique_connections(item)
+		self.assertIn(
+			"woocommerce_conduit.tasks.sync_items.validate_unique_connections",
+			frappe.get_hooks("doc_events")["Item"]["validate"],
+		)
 
 
 class TestItemTaxTemplate(IntegrationTestCase):

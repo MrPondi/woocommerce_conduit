@@ -71,8 +71,12 @@ doc_events = {
 		"after_insert": "woocommerce_conduit.tasks.deleted_orders.forget_deleted_order",
 		"on_trash": "woocommerce_conduit.tasks.deleted_orders.record_deleted_sales_order",
 	},
+	# One primary shop per Item, and one Item per product
 	"Item": {
-		"validate": "woocommerce_conduit.tasks.sync_items.validate_primary_connection",
+		"validate": [
+			"woocommerce_conduit.tasks.sync_items.validate_primary_connection",
+			"woocommerce_conduit.tasks.sync_items.validate_unique_connections",
+		],
 	},
 	"Item Price": {
 		"on_update": "woocommerce_conduit.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook",

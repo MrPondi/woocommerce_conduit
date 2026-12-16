@@ -36,13 +36,17 @@ def get_custom_fields() -> dict[str, list[dict]]:
 	are made on install and brought up to date after every migrate (install.py).
 	"""
 	return {
-		# The shops an Item is linked to, on a tab of their own
+		# The shops an Item is linked to, on a tab of their own. No-copy, as each product is linked to one Item: a
+		# Duplicate would be another Item of the same products, and ERPNext's Item Variant Settings, which list
+		# every Item field that isn't no-copy, would copy a template's links over its variants' on every save
+		# (install.remove_item_links_from_variant_fields).
 		"Item": [
 			{
 				"fieldname": "woocommerce_tab",
 				"label": _("WooCommerce"),
 				"fieldtype": "Tab Break",
 				"insert_after": "serial_no_series",
+				"no_copy": 1,
 				"module": MODULE,
 			},
 			{
@@ -50,6 +54,7 @@ def get_custom_fields() -> dict[str, list[dict]]:
 				"fieldtype": "Table",
 				"options": "Item WooCommerce Server",
 				"insert_after": "woocommerce_tab",
+				"no_copy": 1,
 				"module": MODULE,
 			},
 		],

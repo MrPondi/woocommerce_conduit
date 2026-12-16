@@ -5,11 +5,14 @@ from woocommerce_conduit.custom_fields import get_custom_fields
 from woocommerce_conduit.unique_order_index import ensure_unique_order_index
 
 SETTINGS = "WooCommerce Settings"
+# The Item fields of the shops an Item is linked to, which ERPNext must never copy from a template to its variants
+ITEM_LINK_FIELDS = ("woocommerce_tab", "woocommerce_servers")
 
 
 def after_install():
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
+	remove_item_links_from_variant_fields()
 	# On the Sales Order's custom fields, so after them. A new site runs no patches.
 	ensure_unique_order_index()
 
@@ -18,6 +21,7 @@ def after_migrate():
 	# A field changed in custom_fields.py is updated on every site. Only the fields that differ are saved.
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
+	remove_item_links_from_variant_fields()
 	# Made by its patch: one query once it is there
 	ensure_unique_order_index()
 
@@ -39,3 +43,17 @@ def set_settings_defaults() -> None:
 	}
 	if defaults:
 		frappe.db.set_single_value(SETTINGS, defaults, update_modified=False)
+
+
+def remove_item_links_from_variant_fields() -> None:
+	"""
+	Take the Item's WooCommerce links out of the fields ERPNext copies from a template to its variants (Item
+	Variant Settings). Its setup, and its Set Default Fields button, list every Item field that isn't no-copy,
+	and the links were not no-copy before: a template's save then wrote its own links over each variant's, or
+	none where the template has none, and the variants' products found no Item. The fields are no-copy now
+	(custom_fields.py), so Set Default Fields leaves them out, but a site set up before keeps the rows.
+	"""
+	filters = {"parent": "Item Variant Settings", "field_name": ("in", ITEM_LINK_FIELDS)}
+	if frappe.db.exists("Variant Field", filters):
+		frappe.db.delete("Variant Field", filters)
+		frappe.clear_document_cache("Item Variant Settings", "Item Variant Settings")
