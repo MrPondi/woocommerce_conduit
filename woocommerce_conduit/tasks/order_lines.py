@@ -5,10 +5,9 @@ import frappe
 from erpnext.controllers.accounts_controller import update_child_qty_rate
 from frappe import _
 from frappe.utils import cstr, flt
-from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname, sanitize_text
-from woocommerce_conduit.tasks.sync import unescape_text
+from woocommerce_conduit.tasks.sync import is_transient_error, unescape_text
 from woocommerce_conduit.tasks.sync_items import (
 	add_product_prices,
 	has_item_price,
@@ -360,13 +359,13 @@ class SalesOrderLinesMixin:
 			try:
 				# Without its meta, which the prices don't need
 				add_product_prices(item_code, load_wc_product(product_name, meta_keys=()), wc_server)
-			except JobTimeoutException:
-				# An import's job stops when it runs out of time
-				raise
 			except frappe.DoesNotExistError:
 				# The shop no longer has the product
 				frappe.db.rollback(save_point=savepoint)
-			except Exception:
+			except Exception as error:
+				# An import's job out of time stops, and a deadlock fails the job
+				if is_transient_error(error):
+					raise
 				frappe.db.rollback(save_point=savepoint)
 				frappe.log_error(
 					"WooCommerce Error",

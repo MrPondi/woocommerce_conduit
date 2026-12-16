@@ -27,7 +27,12 @@ from woocommerce_conduit.tasks.order_status import (
 	get_statuses_to_sync,
 	pushes_statuses,
 )
-from woocommerce_conduit.tasks.sync import enqueue_unless_queued, unescape_text, without_item_price_writes
+from woocommerce_conduit.tasks.sync import (
+	enqueue_unless_queued,
+	is_transient_error,
+	unescape_text,
+	without_item_price_writes,
+)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -803,7 +808,9 @@ def get_utm_values(wc_order) -> dict:
 	frappe.db.savepoint(savepoint)
 	try:
 		mapped = map_trackers(trackers, create=True)
-	except Exception:
+	except Exception as error:
+		if is_transient_error(error):
+			raise
 		frappe.db.rollback(save_point=savepoint)
 		frappe.log_error(
 			"WooCommerce Error",

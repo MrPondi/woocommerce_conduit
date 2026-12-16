@@ -4,12 +4,18 @@ import re
 from contextlib import contextmanager
 
 import frappe
+import pymysql
 from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _, _dict
 from frappe.utils import flt
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
+from frappe.utils.file_lock import LockTimeoutError
 from frappe.utils.user import get_users_with_role
 from rq.job import JobStatus
+from rq.timeouts import JobTimeoutException
+
+# MariaDB's client errors of a connection that is gone: the server went away, or the connection was lost
+LOST_CONNECTION_ERRORS = (2006, 2013)
 
 # An HTML entity, as WordPress writes them: always with its semicolon
 HTML_ENTITY = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
@@ -121,6 +127,36 @@ def get_job_ids(job_id: str) -> tuple[str, str]:
 	while it runs
 	"""
 	return job_id, f"{job_id}::next"
+
+
+def is_transient_error(error: BaseException) -> bool:
+	"""
+	Whether an error says nothing of the document a step works on, but that the job can't go on now: a deadlock,
+	which MariaDB answers by rolling the whole transaction back, a lock wait that timed out, a file lock or a
+	document lock held by another process, a job out of time, or a lost connection. A step that catches its
+	errors to flag or log them and carry on re-raises these, so the job fails with nothing half-written: Frappe's
+	job runner runs it again after a deadlock or a lock wait timeout.
+	"""
+	if isinstance(
+		error,
+		(
+			frappe.QueryDeadlockError,
+			frappe.QueryTimeoutError,
+			frappe.DocumentLockedError,
+			frappe.RetryBackgroundJobError,
+			LockTimeoutError,
+			JobTimeoutException,
+			pymysql.InterfaceError,
+		),
+	):
+		return True
+	if isinstance(error, pymysql.MySQLError):
+		return (
+			frappe.db.is_deadlocked(error)
+			or frappe.db.is_timedout(error)
+			or (bool(error.args) and error.args[0] in LOST_CONNECTION_ERRORS)
+		)
+	return False
 
 
 def enqueue_unless_queued(method: str, job_id: str, **kwargs):

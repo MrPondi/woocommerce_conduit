@@ -62,9 +62,15 @@ Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update
 
 Start at: `SynchroniseSalesOrder.create_sales_order` in `tasks/sync_sales_orders.py`, `create_or_link_customer_and_address` in `tasks/order_customer.py`.
 
+### A pull that failed for the moment is tried again
+
+A step of the order sync that fails because the job can't go on now (`is_transient_error`: a lock that timed out, a job out of time, a lost connection) fails the job with nothing of the pull committed, rather than flagging the Sales Order for what isn't its problem. Frappe's job runner tries a deadlock or a lock wait timeout again, up to 5 times, but not the others. Their order is pulled again only on its next change: the hourly sync's cursor has moved on, and `retry_unsynced_orders` lists only orders without a Sales Order, or back in the shop on a cancelled one. An order's change can so wait in the shop, unseen, until it changes again. A failed job could enqueue the order's sync again after a while (once, with `enqueue_unless_queued`), or the retry pass could also list orders whose `date_modified` is newer than their Sales Order's sync hash.
+
+Start at: `run_locked` in `tasks/sync_sales_orders.py`, `retry_unsynced_orders_of_server` in `tasks/unsynced_orders.py`.
+
 ### A finance flag raised again after it was dealt with
 
-A flag whose text the Sales Order has already is added again by nothing (`add_issue`), so it doesn't clear a person's mark or hold the invoice again (`has_open_finance_issue`). That is right for the conditions a pull finds again on every pull, a tax ID that changed (`get_tax_id_change`) or lines changed after delivery: once a person dealt with them, they stay dealt with. But some flags are raised once per change of the order's status, so the same text is a new occurrence: an order reopened a second time ("Back in WooCommerce as processing, so it was reopened"), or cancelled after it was invoiced a second time. Today polish_payments' own checks mostly cover these (such an order is invoiced, closed, or not paid in full). Those call sites could pass that the flag is new, so it opens again.
+A flag whose text the Sales Order has already is added again by nothing (`add_issue`), so it doesn't clear a person's mark or hold the invoice again (`has_open_finance_issue`). That is right for the conditions a pull finds again on every pull, lines changed after delivery: once a person dealt with them, they stay dealt with. (A tax ID that changed is acted on once, `woocommerce_tax_id_followed`.) But some flags are raised once per change of the order's status, so the same text is a new occurrence: an order reopened a second time ("Back in WooCommerce as processing, so it was reopened"), or cancelled after it was invoiced a second time. Today polish_payments' own checks mostly cover these (such an order is invoiced, closed, or not paid in full). Those call sites could pass that the flag is new, so it opens again.
 
 Start at: `add_issue` and `get_flag_values` in `tasks/order_status.py`, `reopen_sales_order`, `cancel_sales_order`.
 

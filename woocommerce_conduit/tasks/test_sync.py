@@ -1,10 +1,13 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
+import pymysql
 from erpnext.stock import get_item_details
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
+from frappe.utils.file_lock import LockTimeoutError
 from rq.job import JobStatus
+from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit import hooks
 from woocommerce_conduit.tasks import sync
@@ -13,6 +16,7 @@ from woocommerce_conduit.tasks.sync import (
 	enqueue_after_commit_unless_queued,
 	enqueue_unless_queued,
 	is_queued_or_running,
+	is_transient_error,
 	item_price_updates_ticked,
 	logs_its_errors,
 	warn_of_price_updates,
@@ -315,3 +319,61 @@ class TestUnescapeText(IntegrationTestCase):
 		for value in (None, 12, ["&amp;"], {"name": "&amp;"}):
 			with self.subTest(value=value):
 				self.assertEqual(sync.unescape_text(value), value)
+
+
+class TestTransientErrors(IntegrationTestCase):
+	"""
+	The errors that say a job can't go on now, which a step of the order sync mustn't take for the Sales
+	Order's and flag (run_flagged): Frappe's job runner retries a deadlock and a lock wait timeout
+	"""
+
+	TRANSIENT = (
+		frappe.QueryDeadlockError("Deadlock found"),
+		frappe.QueryTimeoutError("Lock wait timeout exceeded"),
+		pymysql.OperationalError(1213, "Deadlock found when trying to get lock"),
+		pymysql.OperationalError(1205, "Lock wait timeout exceeded"),
+		pymysql.OperationalError(2013, "Lost connection to MySQL server during query"),
+		pymysql.OperationalError(2006, "MySQL server has gone away"),
+		pymysql.InterfaceError(0, ""),
+		LockTimeoutError("woocommerce_order~12"),
+		JobTimeoutException("Task exceeded maximum timeout value"),
+		frappe.DocumentLockedError("Sales Order is locked"),
+	)
+	NOT_TRANSIENT = (
+		frappe.ValidationError("Item MUG-1 has no price"),
+		frappe.LinkValidationError("Could not find Customer"),
+		pymysql.IntegrityError(1062, "Duplicate entry"),
+		ValueError("broken"),
+	)
+
+	def test_what_cant_go_on_now_is_told_from_what_is_wrong(self):
+		for error in self.TRANSIENT:
+			with self.subTest(error=repr(error)):
+				self.assertTrue(is_transient_error(error))
+		for error in self.NOT_TRANSIENT:
+			with self.subTest(error=repr(error)):
+				self.assertFalse(is_transient_error(error))
+
+	def run_flagged(self, error: Exception) -> MagicMock:
+		from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder
+
+		sync = SynchroniseSalesOrder()
+		sync.sales_order = MagicMock(name="SO-1")
+		sync.flag_sync_issue = MagicMock()
+
+		def step():
+			raise error
+
+		with patch.object(frappe, "log_error"):
+			result = sync.run_flagged(step, "The lines weren't updated: {0}", finance=True)
+		self.assertFalse(result)
+		return sync.flag_sync_issue
+
+	def test_a_step_that_cant_go_on_now_fails_the_job_unflagged(self):
+		for error in self.TRANSIENT:
+			with self.subTest(error=repr(error)), self.assertRaises(type(error)):
+				self.run_flagged(error)
+
+	def test_a_step_that_fails_for_the_sales_order_is_flagged(self):
+		flag = self.run_flagged(frappe.ValidationError("Item MUG-1 has no price"))
+		flag.assert_called_once_with("The lines weren't updated: Item MUG-1 has no price", finance=True)

@@ -42,6 +42,7 @@ from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, validate_phone_number
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname
+from woocommerce_conduit.tasks.sync import is_transient_error
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import (
 	WooCommerceOrder,
 	get_address_data,
@@ -873,7 +874,9 @@ class SalesOrderCustomerMixin:
 		frappe.db.savepoint(savepoint)
 		try:
 			customer.save()
-		except Exception:
+		except Exception as error:
+			if is_transient_error(error):
+				raise
 			frappe.db.rollback(save_point=savepoint)
 			error_message = f"{frappe.get_traceback()}\n\nCustomer Data{customer.as_dict()!s}"
 			frappe.log_error("WooCommerce Error", error_message)

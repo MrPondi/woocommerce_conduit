@@ -8,7 +8,11 @@ from frappe.utils import cint, cstr, flt, now, now_datetime
 from pypika.terms import ExistsCriterion
 
 from woocommerce_conduit.integrations import skip_while_off
-from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, enqueue_unless_queued
+from woocommerce_conduit.tasks.sync import (
+	enqueue_after_commit_unless_queued,
+	enqueue_unless_queued,
+	is_transient_error,
+)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
 	ACTION_CLOSE,
@@ -585,13 +589,18 @@ class SalesOrderStatusMixin:
 		"""
 		Run a step that the Sales Order doesn't depend on. When it fails its changes are rolled back, and it
 		is logged and flagged on the Sales Order (`message` gets the error), instead of failing the sync and
-		with it the Sales Order. Returns whether the step went through.
+		with it the Sales Order. Returns whether the step went through. An error that says the job can't go on
+		now (is_transient_error: a deadlock, a lock wait or a lock that timed out, a job out of time, a lost
+		connection) isn't the Sales Order's to flag: it fails the job, before anything of the pull is committed,
+		and the pull is done again whole.
 		"""
 		savepoint = "woocommerce_sync_step"
 		frappe.db.savepoint(savepoint)
 		try:
 			step()
 		except Exception as error:
+			if is_transient_error(error):
+				raise
 			frappe.db.rollback(save_point=savepoint)
 			frappe.log_error(
 				"WooCommerce Error",
