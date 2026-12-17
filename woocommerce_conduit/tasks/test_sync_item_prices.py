@@ -139,6 +139,41 @@ class TestPricePush(IntegrationTestCase):
 
 		self.assertEqual(updates, [{"id": 12, "sale_price": ""}])
 
+	def test_the_dates_of_a_withdrawn_sale_are_cleared_with_an_empty_string(self):
+		# WooCommerce ignores a null date, and would keep the sale's end in the past
+		product = make_product(
+			regular_price="12.00",
+			sale_price="9.00",
+			date_on_sale_from="2026-11-02T00:00:00",
+			date_on_sale_to="2026-11-30T23:59:59",
+		)
+
+		updates = self.push(12.0, product, enable_sales_price_list_sync=1, sales_price_list="Sale")
+
+		self.assertEqual(
+			updates, [{"id": 12, "sale_price": "", "date_on_sale_from": "", "date_on_sale_to": ""}]
+		)
+
+	def test_a_sale_without_dates_clears_those_of_the_sale_before(self):
+		product = make_product(
+			regular_price="12.00",
+			sale_price="9.00",
+			date_on_sale_from="2026-11-02T00:00:00",
+			date_on_sale_to="2026-11-30T23:59:59",
+		)
+		sale = _dict(price_list_rate=8.0, valid_from=None, valid_upto=None)
+
+		updates = self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale")
+
+		self.assertEqual(
+			updates, [{"id": 12, "sale_price": "8.0", "date_on_sale_from": "", "date_on_sale_to": ""}]
+		)
+		# Once the shop has none, nothing is written again
+		product.update({"sale_price": "8.00", "date_on_sale_from": None, "date_on_sale_to": None})
+		self.assertEqual(
+			self.push(12.0, product, sale=sale, enable_sales_price_list_sync=1, sales_price_list="Sale"), []
+		)
+
 
 class TestPriceChoice(IntegrationTestCase):
 	def test_the_regular_price_is_the_one_erpnext_would_charge(self):
@@ -241,6 +276,44 @@ class TestPriceChoice(IntegrationTestCase):
 
 		self.assertEqual(sync.items_without_price, ["CUP-1"])
 
+	def test_a_price_of_zero_or_less_is_no_price(self):
+		# WooCommerce would take the product off sale, so it is left out and named, as an Item without one
+		server = _dict(
+			name="one.example.com",
+			enabled=1,
+			enable_price_list_sync=1,
+			price_list="Standard Selling",
+			sync_in_sales_uom=1,
+		)
+		sync = SynchroniseItemPrice(servers=[server])
+		sync.wc_server = server
+		connections = [
+			_dict(item_code=item_code, woocommerce_id=str(i), has_variants=0)
+			for i, item_code in enumerate(["MUG-1", "CUP-1", "BOWL-1", "BOX-1"], start=12)
+		]
+		with (
+			patch.object(sync, "get_connections", return_value=connections),
+			patch.object(
+				sync_item_prices,
+				"get_sales_units",
+				return_value={"BOX-1": _dict(uom="Box", stock_uom="Nos", factor=12)},
+			),
+			patch.object(
+				sync_item_prices,
+				"get_item_prices_for_stock_uom",
+				return_value={
+					"MUG-1": _dict(price_list_rate=15.0),
+					"CUP-1": _dict(price_list_rate=0.0),
+					"BOWL-1": _dict(price_list_rate=-1.0),
+				},
+			),
+			patch.object(sync_item_prices, "get_price_list_rate_for", return_value=0.0),
+		):
+			sync.get_erpnext_item_prices()
+
+		self.assertEqual([row.item_code for row in sync.item_price_list], ["MUG-1"])
+		self.assertEqual(sync.items_without_price, ["BOWL-1", "BOX-1", "CUP-1"])
+
 	def test_a_sale_of_the_stock_uom_goes_times_the_sales_uom(self):
 		sync = SynchroniseItemPrice(servers=[_dict(name="one.example.com")])
 		sync.sales_units = {"MUG-1": _dict(uom="Box", stock_uom="Nos", factor=12)}
@@ -266,6 +339,160 @@ class TestPriceChoice(IntegrationTestCase):
 
 	def test_a_sale_without_a_start_is_running(self):
 		self.assertEqual(pick_sale([_dict(name="always", valid_from=None)], date(2026, 11, 1)).name, "always")
+
+
+class TestTemplatePrices(IntegrationTestCase):
+	"""
+	A variant without a price of its own is charged its template's by ERPNext, so the shop gets that
+	"""
+
+	SERVER = _dict(
+		name="one.example.com",
+		enabled=1,
+		enable_price_list_sync=1,
+		price_list="Standard Selling",
+		enable_sales_price_list_sync=1,
+		sales_price_list="_Test WC Sale",
+		sync_prices_for_disabled_items=0,
+	)
+
+	def setUp(self):
+		frappe.db.savepoint("template_prices")
+		self.addCleanup(frappe.db.rollback, save_point="template_prices")
+		if not frappe.db.exists("Price List", "_Test WC Sale"):
+			frappe.get_doc(
+				{"doctype": "Price List", "price_list_name": "_Test WC Sale", "selling": 1, "currency": "PLN"}
+			).insert()
+		self.make_item("_Test WC Shirt", has_variants=1, woocommerce_id="20")
+		self.make_item("_Test WC Shirt-S", variant_of="_Test WC Shirt", woocommerce_id="21")
+		self.make_item("_Test WC Shirt-M", variant_of="_Test WC Shirt", woocommerce_id="22")
+		self.make_item("_Test WC Shirt-XL", variant_of="_Test WC Shirt", woocommerce_id="23", disabled=1)
+
+	@staticmethod
+	def make_item(item_code, woocommerce_id=None, **values):
+		item = frappe.get_doc(
+			{
+				"doctype": "Item",
+				"name": item_code,
+				"item_code": item_code,
+				"item_name": item_code,
+				"stock_uom": "Nos",
+				"item_group": "All Item Groups",
+				**values,
+			}
+		)
+		item.db_insert()
+		if woocommerce_id:
+			frappe.get_doc(
+				{
+					"doctype": "Item WooCommerce Server",
+					"parent": item_code,
+					"parenttype": "Item",
+					"parentfield": "woocommerce_servers",
+					"woocommerce_server": "one.example.com",
+					"woocommerce_id": woocommerce_id,
+					"enable_sync": 1,
+				}
+			).db_insert()
+
+	@staticmethod
+	def make_price(item_code, rate, price_list="Standard Selling", **values):
+		frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": item_code,
+				"price_list": price_list,
+				"price_list_rate": rate,
+				"selling": 1,
+				**values,
+			}
+		).db_insert()
+
+	def get_prices(self, item_codes=None) -> SynchroniseItemPrice:
+		sync = SynchroniseItemPrice(servers=[self.SERVER], item_codes=item_codes)
+		sync.wc_server = self.SERVER
+		sync.get_erpnext_item_prices()
+		sync.get_erpnext_sale_prices()
+		return sync
+
+	def test_a_variant_without_a_price_takes_its_templates(self):
+		self.make_price("_Test WC Shirt", 100.0)
+		self.make_price("_Test WC Shirt-M", 120.0)
+
+		sync = self.get_prices()
+
+		self.assertEqual(
+			{row.woocommerce_id: row.price_list_rate for row in sync.item_price_list},
+			{"20": 100.0, "21": 100.0, "22": 120.0},
+		)
+		self.assertEqual(sync.items_without_price, [])
+
+	def test_a_variant_without_a_sale_takes_its_templates(self):
+		self.make_price("_Test WC Shirt", 100.0)
+		self.make_price("_Test WC Shirt", 80.0, price_list="_Test WC Sale", valid_upto="2099-12-31")
+		self.make_price("_Test WC Shirt-M", 90.0, price_list="_Test WC Sale")
+
+		sync = self.get_prices()
+
+		self.assertEqual(
+			{woocommerce_id: sale.price_list_rate for woocommerce_id, sale in sync.sale_price_map.items()},
+			{"20": 80.0, "21": 80.0, "22": 90.0},
+		)
+		# Only the Items asked for
+		self.assertEqual(list(self.get_prices(["_Test WC Shirt-S"]).sale_price_map), ["21"])
+
+	def test_a_family_without_prices_is_named_but_its_template(self):
+		sync = self.get_prices()
+
+		self.assertEqual(sync.item_price_list, [])
+		self.assertEqual(sync.items_without_price, ["_Test WC Shirt-M", "_Test WC Shirt-S"])
+
+	def test_an_order_counts_a_variant_priced_on_its_template_as_priced(self):
+		# So the order sync doesn't pin the shop's price on the variant (add_missing_prices)
+		from woocommerce_conduit.tasks.sync_items import has_item_price
+
+		self.make_price("_Test WC Shirt", 100.0)
+
+		self.assertFalse(has_item_price("_Test WC Shirt-S", "Standard Selling"))
+		self.assertTrue(has_item_price("_Test WC Shirt-S", "Standard Selling", or_template=True))
+		self.assertFalse(has_item_price("_Test WC Shirt-S", "_Test WC Sale", or_template=True))
+
+	def test_a_templates_price_is_pushed_to_its_variants(self):
+		with (
+			patch.object(sync_item_prices, "skip_while_off", return_value=False),
+			patch.object(SynchroniseItemPrice, "run", autospec=True) as run,
+		):
+			run_item_price_sync(item_code="_Test WC Shirt")
+
+		self.assertEqual(
+			sorted(run.call_args.args[0].item_codes),
+			["_Test WC Shirt", "_Test WC Shirt-M", "_Test WC Shirt-S", "_Test WC Shirt-XL"],
+		)
+
+	def test_a_price_in_another_unit_goes_times_the_factor_unless_the_list_says_not(self):
+		unit = _dict(uom="Box", stock_uom="Nos", factor=12)
+		for not_dependant in (0, 1):
+			with (
+				self.subTest(price_not_uom_dependent=not_dependant),
+				patch.object(frappe, "get_cached_value", return_value=not_dependant),
+				patch.object(sync_item_prices, "get_sales_units", return_value={"_Test WC Shirt-S": unit}),
+				patch.object(
+					sync_item_prices, "get_price_list_rate_for", side_effect=[None, 5.0]
+				) as get_rate,
+			):
+				sync = SynchroniseItemPrice(servers=[self.SERVER], item_codes=["_Test WC Shirt-S"])
+				sync.wc_server = _dict(self.SERVER, sync_in_sales_uom=1)
+				sync.get_erpnext_item_prices()
+
+			# ERPNext's flag, under its own name, and the template's price when the variant has none
+			self.assertEqual(
+				[
+					(call.args[0]["price_list_uom_dependant"], call.args[1])
+					for call in get_rate.call_args_list
+				],
+				[(not_dependant, "_Test WC Shirt-S"), (not_dependant, "_Test WC Shirt")],
+			)
+			self.assertEqual([row.price_list_rate for row in sync.item_price_list], [5.0])
 
 
 class TestDailyPricePush(IntegrationTestCase):
@@ -309,7 +536,10 @@ class TestDailyPricePush(IntegrationTestCase):
 
 		self.assertEqual(
 			[call.kwargs for call in sync_class.call_args_list],
-			[{"item_codes": ["MUG-1", "CUP-1"]}, {"item_codes": ["MUG-1"]}],
+			[
+				{"item_codes": ["MUG-1", "CUP-1"], "include_missing": False},
+				{"item_codes": ["MUG-1"], "include_missing": False},
+			],
 		)
 
 	def test_a_product_the_item_form_could_not_push_to_is_said(self):
@@ -321,6 +551,49 @@ class TestDailyPricePush(IntegrationTestCase):
 			self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"),
 		):
 			sync_item_price_to_woocommerce("MUG-1")
+
+	def test_the_item_form_pushes_to_a_product_the_shop_had_no_more_and_says_it_still_has_none(self):
+		missing = PushResult(missing=["one.example.com~12"])
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch("frappe.has_permission", return_value=True),
+			patch.object(sync_item_prices, "run_item_price_sync", return_value=missing) as run,
+			self.assertRaisesRegex(frappe.ValidationError, "no product one.example.com~12"),
+		):
+			sync_item_price_to_woocommerce("MUG-1")
+		self.assertEqual(run.call_args.kwargs, {"item_code": "MUG-1", "include_missing": True})
+
+	def push_from_the_form(self, variants: int):
+		with (
+			patch.object(sync_item_prices, "price_sync_is_enabled", return_value=True),
+			patch("frappe.has_permission", return_value=True),
+			patch.object(frappe.db, "count", return_value=variants),
+			patch.object(sync_item_prices, "enqueue_unless_queued") as enqueue,
+			patch.object(sync_item_prices, "run_item_price_sync", return_value=PushResult(written=1)) as run,
+		):
+			result = sync_item_price_to_woocommerce("MOWER")
+		return result, enqueue, run
+
+	def test_a_template_with_few_variants_is_pushed_in_the_request(self):
+		result, enqueue, run = self.push_from_the_form(sync_item_prices.MAX_VARIANTS_PUSHED_IN_REQUEST)
+
+		self.assertIsNone(result)
+		enqueue.assert_not_called()
+		run.assert_called_once_with(item_code="MOWER", include_missing=True)
+
+	def test_a_template_with_many_variants_is_pushed_in_a_job_the_form_is_told_of(self):
+		variants = sync_item_prices.MAX_VARIANTS_PUSHED_IN_REQUEST + 1
+		result, enqueue, run = self.push_from_the_form(variants)
+
+		self.assertEqual(result, {"queued": True, "variants": variants})
+		run.assert_not_called()
+		# The hook's job id, so a job of the hook still waiting takes it along
+		enqueue.assert_called_once_with(
+			"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
+			"woocommerce_price_sync::MOWER",
+			item_code="MOWER",
+			include_missing=True,
+		)
 
 	def push(self, written: int):
 		server = _dict(

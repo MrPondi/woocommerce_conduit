@@ -42,6 +42,7 @@ from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, validate_phone_number
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname
+from woocommerce_conduit.tasks.sync import is_transient_error
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import (
 	WooCommerceOrder,
 	get_address_data,
@@ -136,6 +137,23 @@ def normalise_tax_id(tax_id) -> str:
 	"""
 	key = re.sub(r"[^0-9A-Z]", "", cstr(tax_id).upper()).removeprefix("NIP")
 	return re.sub(r"^[A-Z]{2}(?=\d)", "", key)
+
+
+# The order's tax ID a pull of the Sales Order last followed or flagged, or that a person's amendment for another
+# Customer decided about (tax_id_key), so a pull acts on a change of the order's tax ID once
+# (customer_tax_id.follow_tax_id_change). Set on create, as the order's tax ID then.
+FOLLOWED_FIELD = "woocommerce_tax_id_followed"
+# What tax_id_key gives for no tax ID, as an empty field says nothing was recorded
+NO_TAX_ID_KEY = "-"
+
+
+def tax_id_key(tax_id) -> str:
+	"""
+	A tax ID as the order tax ID a pull dealt with is kept and compared (FOLLOWED_FIELD): normalised, as a valid
+	one (clean_tax_id), else NO_TAX_ID_KEY. A Sales Order's woocommerce_tax_id may hold one as it was typed,
+	before the sync took only a valid one.
+	"""
+	return normalise_tax_id(clean_tax_id(tax_id)) or NO_TAX_ID_KEY
 
 
 def is_valid_nip(digits: str) -> bool:
@@ -286,8 +304,9 @@ def get_shop_first(names: list[str], woocommerce_server: str) -> str | None:
 
 def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | None:
 	"""
-	The Customer without a tax ID whose row names the account in the shop: its username, or its email when the
-	shop no longer has the account. A merge moves the merged Customer's rows to the one it keeps, so the
+	The enabled Customer without a tax ID whose row names the account in the shop: its username, or its email
+	when the shop no longer has the account. A disabled one is passed over, as ERPNext refuses a Sales Order for
+	it: the order then goes to the Customer of its email, or a new one. A merge moves the merged Customer's rows to the one it keeps, so the
 	account's orders go there rather than to a new one. A Customer with a tax ID is a company's, which only the
 	tax ID finds, though it may have the account's row: made by an order of the account before the sync kept them
 	apart, or by a merge.
@@ -302,6 +321,7 @@ def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | 
 		.where(row.parenttype == "Customer")
 		.where(row.woocommerce_server == woocommerce_server)
 		.where(row.woocommerce_identifier == identifier)
+		.where(customer.disabled == 0)
 		.where(Coalesce(customer.tax_id, "") == "")
 		.orderby(row.creation)
 		.limit(1)
@@ -854,7 +874,9 @@ class SalesOrderCustomerMixin:
 		frappe.db.savepoint(savepoint)
 		try:
 			customer.save()
-		except Exception:
+		except Exception as error:
+			if is_transient_error(error):
+				raise
 			frappe.db.rollback(save_point=savepoint)
 			error_message = f"{frappe.get_traceback()}\n\nCustomer Data{customer.as_dict()!s}"
 			frappe.log_error("WooCommerce Error", error_message)
@@ -1030,6 +1052,8 @@ class SalesOrderCustomerMixin:
 		sales_order.customer = self.customer.name
 		# Empty when the order has none: then its Customer has none either
 		sales_order.woocommerce_tax_id = self.order_tax_id
+		# What a pull of a later change of the order's tax ID compares with
+		sales_order.woocommerce_tax_id_followed = tax_id_key(self.order_tax_id)
 		sales_order.customer_address = self.billing_address
 		sales_order.shipping_address_name = self.shipping_address
 		sales_order.woocommerce_recipient_contact = self.recipient_contact

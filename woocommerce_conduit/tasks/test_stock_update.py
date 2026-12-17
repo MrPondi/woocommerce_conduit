@@ -129,7 +129,7 @@ class TestStockValueHooks(IntegrationTestCase):
 
 
 class TestStockPush(IntegrationTestCase):
-	def push(self, item, server, hooks=(), sales_units=None, result=None):
+	def push(self, item, server, hooks=(), sales_units=None, result=None, include_missing=False):
 		"""
 		Push one Item's stock, and return what it returned and the mock of push_to_products
 		"""
@@ -144,7 +144,7 @@ class TestStockPush(IntegrationTestCase):
 				stock_update, "push_to_products", return_value=result or PushResult(written=1)
 			) as push_to_products,
 		):
-			returned = update_stock_levels_on_woocommerce_site("MUG-1")
+			returned = update_stock_levels_on_woocommerce_site("MUG-1", include_missing=include_missing)
 		return returned, push_to_products
 
 	@staticmethod
@@ -193,6 +193,15 @@ class TestStockPush(IntegrationTestCase):
 		# push_to_products logged why
 		with self.assertRaisesRegex(frappe.ValidationError, "one.example.com~12"):
 			self.push(self.make_item(), make_server(), result=PushResult(failed=["one.example.com~12"]))
+
+	def test_a_product_the_shop_no_longer_has_fails_no_job_and_is_said_on_the_form(self):
+		# Its link is marked (mark_missing_products), which the Number Card counts
+		missing = PushResult(missing=["one.example.com~12"])
+		returned, _push_to_products = self.push(self.make_item(), make_server(), result=missing)
+		self.assertTrue(returned)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "no product one.example.com~12"):
+			self.push(self.make_item(), make_server(), result=missing, include_missing=True)
 
 	def test_a_template_is_skipped(self):
 		returned, push_to_products = self.push(self.make_item(has_variants=1), make_server())

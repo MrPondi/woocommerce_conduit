@@ -71,7 +71,8 @@ def validate_unique_connections(doc, method=None):
 	Intended to be triggered by a Document Controller hook from Item. A WooCommerce product is linked to one
 	Item, which its orders, prices and stock go by, so a row that links a product another Item is linked to is
 	refused. Only the rows the save adds or changes are checked, so an Item that shares a product already isn't
-	kept from being saved: a person moves the link to the right Item.
+	kept from being saved: a person moves the link to the right Item. A row the save adds or changes is no
+	longer marked missing in the shop.
 	"""
 	before = doc.get_doc_before_save()
 	known = {
@@ -80,7 +81,11 @@ def validate_unique_connections(doc, method=None):
 	}
 	for row in doc.get("woocommerce_servers") or []:
 		link = (row.woocommerce_server, cstr(row.woocommerce_id))
-		if not all(link) or link in known:
+		if link in known:
+			continue
+		# A link to another product isn't known to be missing in the shop (mark_missing_products)
+		row.woocommerce_missing = 0
+		if not all(link):
 			continue
 		other_item = frappe.db.get_value(
 			"Item WooCommerce Server",
@@ -429,12 +434,19 @@ def get_product_meta_keys(woocommerce_server: str) -> list[str] | None:
 	return get_meta_keys(frappe.get_cached_doc("WooCommerce Server", woocommerce_server).item_field_map)
 
 
-def has_item_price(item_code: str, price_list: str) -> bool:
+def has_item_price(item_code: str, price_list: str, or_template: bool = False) -> bool:
 	"""
 	Whether the Item has a price in the Price List, whatever its dates, unit or customer. The sync takes a
-	product's prices only into the price lists its Item has none in.
+	product's prices only into the price lists its Item has none in. With `or_template`, a variant's template
+	having one counts too, as ERPNext charges a variant without a price its template's, and the price push
+	sends it.
 	"""
-	return bool(frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}))
+	if frappe.db.exists("Item Price", {"item_code": item_code, "price_list": price_list}):
+		return True
+	template = or_template and frappe.db.get_value("Item", item_code, "variant_of")
+	return bool(
+		template and frappe.db.exists("Item Price", {"item_code": template, "price_list": price_list})
+	)
 
 
 def add_product_prices(item_code: str, product: WooCommerceProduct, wc_server: WooCommerceServer) -> None:

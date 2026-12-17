@@ -15,10 +15,12 @@ from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.exceptions import SyncDisabledError
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
+from woocommerce_conduit.tasks.customer_tax_id import follow_tax_id_change, hold_tax_id_lock
 from woocommerce_conduit.tasks.deleted_orders import is_deleted_order
 from woocommerce_conduit.tasks.order_customer import SalesOrderCustomerMixin
 from woocommerce_conduit.tasks.order_lines import SalesOrderLinesMixin, get_json_lines
 from woocommerce_conduit.tasks.order_status import (
+	BACK_IN_SHOP_FIELD,
 	CANCELLED_PUSH_DELAY,
 	SalesOrderStatusMixin,
 	clear_status_push_due,
@@ -26,7 +28,12 @@ from woocommerce_conduit.tasks.order_status import (
 	get_statuses_to_sync,
 	pushes_statuses,
 )
-from woocommerce_conduit.tasks.sync import enqueue_unless_queued, unescape_text, without_item_price_writes
+from woocommerce_conduit.tasks.sync import (
+	enqueue_unless_queued,
+	is_transient_error,
+	unescape_text,
+	without_item_price_writes,
+)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -266,6 +273,8 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 	commits_on_lock = True
 	# The locks held until the order's lock is let go, while run_locked runs
 	held_locks: ExitStack | None = None
+	# Their names, as a lock file isn't taken twice by one process: the second waits for the first
+	held_lock_names: frozenset[str] | set[str] = frozenset()
 	commit_on_lock = False
 
 	def __init__(
@@ -360,6 +369,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			ExitStack() as held_locks,
 		):
 			self.held_locks = held_locks
+			self.held_lock_names = set()
 			self.commit_on_lock = commit and self.commits_on_lock
 			if commit:
 				commit_order_sync()
@@ -379,6 +389,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 				raise
 			finally:
 				self.held_locks = None
+				self.held_lock_names = frozenset()
 
 	def hold_lock(self, lock_name: str) -> None:
 		"""
@@ -386,11 +397,13 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		waits for it sees what this one made: a buyer's, so two orders of a new buyer synced at once don't make
 		two Customers. A sync that may commit (a job's, the form's) commits once it holds it, as REPEATABLE READ
 		would show it the database as of its first read, maybe before the sync that held the lock committed.
-		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken.
+		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken, and a lock held
+		already isn't taken again.
 		"""
-		if self.held_locks is None:
+		if self.held_locks is None or lock_name in self.held_lock_names:
 			return
 		self.held_locks.enter_context(filelock(lock_name, timeout=120))
+		self.held_lock_names.add(lock_name)
 		if self.commit_on_lock:
 			commit_order_sync()
 
@@ -587,19 +600,28 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if not self.woocommerce_order or not self.sales_order:
 			return
 
+		# Before anything is written: a sync that may commit commits when it takes a lock, and nothing of the
+		# pull may be committed before all of it is done
+		hold_tax_id_lock(self)
+
 		# Asked before the new status is written over the one the Sales Order last saw
 		came_back = self.came_back(active)
 		if self.sales_order.docstatus == 2:
-			if not came_back:
-				return
 			# What is flagged on the cancelled Sales Order must not push its status back to WooCommerce
 			self.sales_order.flags.created_by_sync = True
+			if not came_back:
+				# Its order isn't back in the shop, or no longer
+				if self.sales_order.get(BACK_IN_SHOP_FIELD) == 1:
+					self.sales_order.db_set(BACK_IN_SHOP_FIELD, 0, update_modified=False)
+				return
 			self.run_flagged(
 				self.amend_sales_order,
 				_("Back in WooCommerce, but the Sales Order could not be amended: {0}"),
 				finance=True,
 			)
 			if self.sales_order.docstatus == 2:
+				# The Sync Issues card counts its flag while the order is back (get_open_sync_issues)
+				self.sales_order.db_set(BACK_IN_SHOP_FIELD, 1, update_modified=False)
 				return
 
 		wc_order_status = normalise_status(self.woocommerce_order.status)
@@ -620,9 +642,8 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		self.sales_order.flags.created_by_sync = True
 		self.sales_order.db_set(values, update_modified=False)
 
-		# A tax ID added, changed or taken away in the shop: the Customer stays, for a person to decide
-		if issue := self.get_tax_id_change(self.sales_order):
-			self.flag_sync_issue(issue, finance=True)
+		# A tax ID added, changed or taken away in the shop
+		follow_tax_id_change(self)
 
 		if came_back and self.sales_order.status == "Closed":
 			self.run_flagged(
@@ -643,7 +664,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if status_changed:
 			# The shop's status is the latest change, and wins over one of the Sales Order still to be pushed
 			clear_status_push_due(self.sales_order)
-			self.apply_status_actions(actions, active)
+			self.run_status_actions(wc_order_status, actions, active)
 
 	def create_sales_order(self, actions: frozenset[str]) -> None:
 		"""
@@ -793,7 +814,9 @@ def get_utm_values(wc_order) -> dict:
 	frappe.db.savepoint(savepoint)
 	try:
 		mapped = map_trackers(trackers, create=True)
-	except Exception:
+	except Exception as error:
+		if is_transient_error(error):
+			raise
 		frappe.db.rollback(save_point=savepoint)
 		frappe.log_error(
 			"WooCommerce Error",

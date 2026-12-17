@@ -3,10 +3,16 @@ from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, flt, now, now_datetime
+from pypika.terms import ExistsCriterion
 
 from woocommerce_conduit.integrations import skip_while_off
-from woocommerce_conduit.tasks.sync import enqueue_after_commit_unless_queued, enqueue_unless_queued
+from woocommerce_conduit.tasks.sync import (
+	enqueue_after_commit_unless_queued,
+	enqueue_unless_queued,
+	is_transient_error,
+)
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woocommerce_server_order_status import (
 	ACTION_CANCEL,
 	ACTION_CLOSE,
@@ -94,6 +100,74 @@ def has_open_finance_issue(sales_order) -> bool:
 		cint(sales_order.get("woocommerce_finance_issue"))
 		and not sales_order.get("woocommerce_sync_issue_checked_on")
 	)
+
+
+# The Number Card of the flags waiting for a person, which prestige_garden's Operations workspace reads by name
+SYNC_ISSUES_CARD = "WooCommerce Sync Issues"
+# Set on a cancelled Sales Order whose order is back in the shop and which the sync couldn't amend, while the
+# order stays back (update_sales_order): the card counts its flag then
+BACK_IN_SHOP_FIELD = "woocommerce_back_in_shop"
+
+
+def get_open_sync_issues() -> list[str]:
+	"""
+	The Sales Orders whose flag waits for a person (no woocommerce_sync_issue_checked_on): those not cancelled,
+	and a cancelled one that is the newest Sales Order of its order, as find_sales_order finds it, while its order
+	is back in the shop and the sync couldn't amend it (BACK_IN_SHOP_FIELD): that is flagged there, and no other
+	Sales Order shows it. A cancelled one whose order the shop cancelled too keeps its old flags to read, uncounted.
+	"""
+	so = frappe.qb.DocType("Sales Order")
+	other = frappe.qb.DocType("Sales Order").as_("other")
+	replaced = (
+		frappe.qb.from_(other)
+		.select(other.name)
+		.where(other.woocommerce_server == so.woocommerce_server)
+		.where(other.woocommerce_id == so.woocommerce_id)
+		.where((other.docstatus < 2) | (other.creation > so.creation))
+	)
+	newest_cancelled = (
+		(so.docstatus == 2)
+		& (so[BACK_IN_SHOP_FIELD] == 1)
+		& (Coalesce(so.woocommerce_server, "") != "")
+		& (Coalesce(so.woocommerce_id, "") != "")
+		& ExistsCriterion(replaced).negate()
+	)
+	return (
+		frappe.qb.from_(so)
+		.select(so.name)
+		.where(Coalesce(so.woocommerce_sync_issue, "") != "")
+		.where(so.woocommerce_sync_issue_checked_on.isnull())
+		.where((so.docstatus < 2) | newest_cancelled)
+		.orderby(so.creation)
+		.run(pluck=True)
+	)
+
+
+@frappe.whitelist()
+def count_sync_issues(filters: str | dict | list | None = None) -> dict:
+	"""
+	The Number Card SYNC_ISSUES_CARD: the Sales Orders whose flag waits for a person (get_open_sync_issues),
+	opened as a list. While none is cancelled the list has the card's filters, which a person can change.
+	"""
+	frappe.has_permission("Sales Order", "read", throw=True)
+	names = get_open_sync_issues()
+	cancelled = names and frappe.get_all(
+		"Sales Order", filters={"name": ["in", names], "docstatus": 2}, limit=1, pluck="name"
+	)
+	if cancelled:
+		route_options = {"name": ["in", names]}
+	else:
+		route_options = {
+			"woocommerce_sync_issue": ["is", "set"],
+			"woocommerce_sync_issue_checked_on": ["is", "not set"],
+			"docstatus": ["!=", 2],
+		}
+	return {
+		"value": len(names),
+		"fieldtype": "Int",
+		"route": ["List", "Sales Order"],
+		"route_options": route_options,
+	}
 
 
 def keep_sync_issue(doc, method=None) -> None:
@@ -327,10 +401,12 @@ def clear_status_push_due(sales_order) -> None:
 def reset_status_push_due(doc, method=None) -> None:
 	"""
 	Intended to be triggered by the before_insert of a Sales Order. An amendment copies every field of the
-	Sales Order it amends, no-copy ones included, and owes none of its pushes.
+	Sales Order it amends, no-copy ones included, and owes none of its pushes, nor is it a cancelled Sales Order
+	whose order is back in the shop (BACK_IN_SHOP_FIELD).
 	"""
 	doc.woocommerce_status_push_due = 0
 	doc.woocommerce_status_push_due_since = None
+	doc.woocommerce_back_in_shop = 0
 
 
 def flag_amendment_of_cancelled_order(doc, method=None) -> None:
@@ -397,6 +473,21 @@ def flag_sales_order_issue(sales_order, message: str, *, finance: bool) -> None:
 		sales_order.db_set(values, update_modified=False)
 
 
+def get_made_from(sales_order_name: str) -> list[str]:
+	"""
+	The submitted documents made from a Sales Order, besides its invoices, deliveries and payments, as `Doctype
+	name`: Frappe won't cancel a Sales Order that a submitted document links to
+	"""
+	# Imported here, as the tax ID guards import the Customer lookups, which the order sync imports with this
+	from woocommerce_conduit.tasks.customer_tax_id import get_linked_documents
+
+	return get_linked_documents(
+		sales_order_name,
+		submitted_only=True,
+		leave_out=("Sales Invoice", "Delivery Note", "Payment Entry", "Journal Entry"),
+	)
+
+
 def get_open_stock_reservations(sales_order_name: str) -> list[str]:
 	"""
 	The submitted Stock Reservation Entries of a Sales Order that still hold stock, which ERPNext won't close it
@@ -442,6 +533,26 @@ class SalesOrderStatusMixin:
 		elif active:
 			self.resume_sales_order()
 
+	def run_status_actions(self, status: str, actions: frozenset[str], active: bool = False) -> None:
+		"""
+		Do what the order's new `status` ticks (apply_status_actions) as a step the pull doesn't depend on
+		(run_flagged): the new status and what else the pull writes stay, and a step that fails (a cancel that
+		something linked to the Sales Order refuses, a close that reserved stock refuses, a credit limit on a
+		resume) is flagged for a person, who does it by hand, rather than rolled back with the pull and tried
+		by nothing again, as the Sales Order has seen the status by then
+		"""
+		ok = self.run_flagged(
+			lambda: self.apply_status_actions(actions, active),
+			# The error goes in {0}, filled in by run_flagged
+			_("Its status in WooCommerce is now {0}, but the Sales Order could not follow it: {1}").format(
+				status, "{0}"
+			),
+			finance=True,
+		)
+		if not ok:
+			# A cancel or close that failed may have changed the document before it was refused
+			self.sales_order.reload()
+
 	def sync_deleted_order(self) -> None:
 		"""
 		The shop deleted the order for good. Its Sales Order does what the `trash` row of the status map ticks,
@@ -459,7 +570,7 @@ class SalesOrderStatusMixin:
 		# The shop's change wins over a status still to be pushed, and there is nothing to push it to
 		clear_status_push_due(sales_order)
 		sales_order.db_set("woocommerce_status", TRASH_STATUS, update_modified=False)
-		self.apply_status_actions(row.get_actions() if row else frozenset())
+		self.run_status_actions(TRASH_STATUS, row.get_actions() if row else frozenset())
 
 	def came_back(self, active: bool) -> bool:
 		"""
@@ -481,23 +592,30 @@ class SalesOrderStatusMixin:
 		"""
 		flag_sales_order_issue(self.sales_order, message, finance=finance)
 
-	def run_flagged(self, step, message: str, *, finance: bool) -> None:
+	def run_flagged(self, step, message: str, *, finance: bool) -> bool:
 		"""
 		Run a step that the Sales Order doesn't depend on. When it fails its changes are rolled back, and it
 		is logged and flagged on the Sales Order (`message` gets the error), instead of failing the sync and
-		with it the Sales Order.
+		with it the Sales Order. Returns whether the step went through. An error that says the job can't go on
+		now (is_transient_error: a deadlock, a lock wait or a lock that timed out, a job out of time, a lost
+		connection) isn't the Sales Order's to flag: it fails the job, before anything of the pull is committed,
+		and the pull is done again whole.
 		"""
 		savepoint = "woocommerce_sync_step"
 		frappe.db.savepoint(savepoint)
 		try:
 			step()
 		except Exception as error:
+			if is_transient_error(error):
+				raise
 			frappe.db.rollback(save_point=savepoint)
 			frappe.log_error(
 				"WooCommerce Error",
 				f"{frappe.get_traceback()}\n\nSales Order: {self.sales_order.name}",
 			)
 			self.flag_sync_issue(message.format(error), finance=finance)
+			return False
+		return True
 
 	def hold_sales_order(self) -> None:
 		if self.sales_order.docstatus == 1 and self.sales_order.status not in ("On Hold", "Closed"):
@@ -537,7 +655,10 @@ class SalesOrderStatusMixin:
 		delivered. An invoice is a person's, made when its payment was processed, so the sync neither cancels
 		nor deletes one: a Sales Order with any invoice, a draft included, a payment or a delivery is closed and
 		flagged instead, for a person to decide about the money and the goods. ERPNext won't cancel a closed one,
-		nor one that a draft invoice bills.
+		nor one that a draft invoice bills. Nor one that a submitted document was made from (a Pick List, a
+		Material Request, a Purchase Order, a Work Order, a Payment Request: get_made_from), which is closed and
+		flagged as well. Another app's document that links it, polish_payments' proforma say, is that app's to
+		cancel in the Sales Order's on_cancel; if it doesn't, the cancel fails and is flagged (run_status_actions).
 		"""
 		sales_order = self.sales_order
 		if sales_order.docstatus != 1:
@@ -557,6 +678,15 @@ class SalesOrderStatusMixin:
 			self.close_sales_order()
 			self.flag_sync_issue(
 				_("Cancelled in WooCommerce, but it was already invoiced, paid or delivered. It is closed."),
+				finance=True,
+			)
+			return
+		if made_from := get_made_from(sales_order.name):
+			self.close_sales_order()
+			self.flag_sync_issue(
+				_("Cancelled in WooCommerce, but {0} were made from it. It is closed.").format(
+					", ".join(made_from)
+				),
 				finance=True,
 			)
 			return

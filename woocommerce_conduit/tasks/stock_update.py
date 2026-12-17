@@ -7,7 +7,7 @@ from frappe import _
 from frappe.utils import create_batch, cstr, escape_html, flt
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
+from woocommerce_conduit.tasks.product_push import PushResult, push_to_products, throw_unpushed
 from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
@@ -152,7 +152,8 @@ def forget_pending_stock_updates():
 
 def get_linked_items(item_codes) -> list[str]:
 	"""
-	The Items among these that are linked to a WooCommerce Product with their sync on
+	The Items among these that are linked to a WooCommerce Product with their sync on, which the shop has
+	(mark_missing_products)
 	"""
 	if not item_codes:
 		return []
@@ -160,7 +161,12 @@ def get_linked_items(item_codes) -> list[str]:
 		set(
 			frappe.get_all(
 				"Item WooCommerce Server",
-				filters={"parenttype": "Item", "parent": ["in", list(item_codes)], "enable_sync": 1},
+				filters={
+					"parenttype": "Item",
+					"parent": ["in", list(item_codes)],
+					"enable_sync": 1,
+					"woocommerce_missing": 0,
+				},
 				pluck="parent",
 			)
 		)
@@ -178,7 +184,9 @@ def update_stock_levels_for_all_enabled_items_in_background():
 	item_codes = sorted(
 		set(
 			frappe.get_all(
-				"Item WooCommerce Server", filters={"parenttype": "Item", "enable_sync": 1}, pluck="parent"
+				"Item WooCommerce Server",
+				filters={"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0},
+				pluck="parent",
 			)
 		)
 	)
@@ -227,19 +235,22 @@ def sync_item_stock_to_woocommerce(item_code: str):
 	if not stock_sync_is_enabled():
 		frappe.throw(_("Stock sync is not enabled on any WooCommerce Server"))
 	check_integrations_live()
-	return update_stock_levels_on_woocommerce_site(item_code)
+	# A person's push tries the products the shop had no more, too
+	return update_stock_levels_on_woocommerce_site(item_code, include_missing=True)
 
 
-def update_stock_levels_on_woocommerce_site(item_code: str) -> bool:
+def update_stock_levels_on_woocommerce_site(item_code: str, include_missing: bool = False) -> bool:
 	"""
 	Push an Item's stock to the WooCommerce Product of each shop it is linked to that has stock sync on, the
-	way a batch of Items is pushed (push_stock).
+	way a batch of Items is pushed (push_stock). The links to products the shop no longer has are left out
+	(mark_missing_products), unless `include_missing`, which also says so to the person who pushed.
 
 	Returns:
 		bool: whether the Item has stock to sync at all
 
 	Raises:
-		frappe.ValidationError: If a product couldn't be read or written, which is logged
+		frappe.ValidationError: If a product couldn't be read or written, which is logged, or with
+			`include_missing`, the shop no longer has one
 	"""
 	# The Item form checked it already, so this is the job, queued before the switch went off
 	if skip_while_off("the stock push"):
@@ -249,9 +260,14 @@ def update_stock_levels_on_woocommerce_site(item_code: str) -> bool:
 		return False
 
 	pushes = defaultdict(dict)
-	for server, woocommerce_id, stock_values in get_stock_pushes(item):
+	for server, woocommerce_id, stock_values in get_stock_pushes(item, include_missing):
 		pushes[server][woocommerce_id] = stock_values
-	if failed := push_stock(pushes).failed:
+	result = push_stock(pushes)
+	if include_missing:
+		throw_unpushed(
+			item_code, result, _("The stock of {0} could not be pushed to {1}. The Error Log says why.")
+		)
+	elif failed := result.failed:
 		frappe.throw(
 			_("The stock of {0} could not be pushed to {1}. The Error Log says why.").format(
 				escape_html(item_code), ", ".join(failed)
@@ -275,10 +291,10 @@ def has_stock_to_sync(item) -> bool:
 	return bool(item.get("woocommerce_servers") and item.is_stock_item and not item.has_variants)
 
 
-def get_stock_pushes(item) -> list[tuple[str, str, dict]]:
+def get_stock_pushes(item, include_missing: bool = False) -> list[tuple[str, str, dict]]:
 	"""
 	The stock to push for an Item, as (server, product id, stock values), for each shop it is linked to that
-	has stock sync on
+	has stock sync on, and has the product (mark_missing_products) unless `include_missing`
 	"""
 	bins = frappe.get_all(
 		"Bin", filters={"item_code": item.name}, fields=["warehouse", "actual_qty", "reserved_qty"]
@@ -288,6 +304,8 @@ def get_stock_pushes(item) -> list[tuple[str, str, dict]]:
 	for connection in item.woocommerce_servers:
 		# A connection can be left out of the stock (and price) sync, to manage it by hand in that shop
 		if not (connection.woocommerce_server and connection.woocommerce_id and connection.enable_sync):
+			continue
+		if connection.get("woocommerce_missing") and not include_missing:
 			continue
 		wc_server: WooCommerceServer = frappe.get_cached_doc(
 			"WooCommerce Server", connection.woocommerce_server

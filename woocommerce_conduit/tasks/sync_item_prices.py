@@ -9,13 +9,14 @@ from frappe import _, _dict, qb
 from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder import Criterion
 from frappe.query_builder.functions import IfNull
-from frappe.utils import create_batch, escape_html, get_datetime, getdate, today
+from frappe.utils import create_batch, escape_html, flt, get_datetime, getdate, today
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.product_push import PushResult, push_to_products
+from woocommerce_conduit.tasks.product_push import PushResult, push_to_products, throw_unpushed
 from woocommerce_conduit.tasks.sync import (
 	NOTIFICATION_TYPE,
 	enqueue_after_commit_unless_queued,
+	enqueue_unless_queued,
 	get_notified_users,
 	get_sales_units,
 )
@@ -67,6 +68,17 @@ def item_wide_price_conditions(ip) -> list:
 	]
 
 
+def get_templates(connections: list) -> dict[str, str]:
+	"""
+	The templates of the variants among these Items, by the variant's code
+	"""
+	return {
+		connection.item_code: connection.variant_of
+		for connection in connections
+		if connection.get("variant_of")
+	}
+
+
 def price_sync_is_enabled() -> bool:
 	"""
 	Whether any WooCommerce Server has its price sync switched on
@@ -98,7 +110,7 @@ def update_item_price_for_woocommerce_item_from_hook(doc, method=None):
 	# Only the name goes in the job. It runs after the commit, so it reads the saved price.
 	enqueue_after_commit_unless_queued(
 		"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
-		job_id=f"woocommerce_price_sync::{doc.item_code}",
+		job_id=get_price_sync_job_id(doc.item_code),
 		item_code=doc.item_code,
 	)
 
@@ -117,10 +129,13 @@ def run_item_price_sync_in_background():
 		except Exception:
 			frappe.log_error("WooCommerce Error: Price List Sync", frappe.get_traceback())
 
+	# Not those whose only links are to products the shop no longer has (mark_missing_products)
 	item_codes = sorted(
 		set(
 			frappe.get_all(
-				"Item WooCommerce Server", filters={"parenttype": "Item", "enable_sync": 1}, pluck="parent"
+				"Item WooCommerce Server",
+				filters={"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0},
+				pluck="parent",
 			)
 		)
 	)
@@ -128,33 +143,61 @@ def run_item_price_sync_in_background():
 		frappe.enqueue(run_item_price_sync, queue="long", timeout=1800, item_codes=list(item_codes_of_job))
 
 
+# How many variants a template's push from the Item form pushes in the request, past which it is a job
+MAX_VARIANTS_PUSHED_IN_REQUEST = 10
+
+
 @frappe.whitelist(methods=["POST"])
-def sync_item_price_to_woocommerce(item_code: str):
+def sync_item_price_to_woocommerce(item_code: str) -> dict | None:
 	"""
-	Push one Item's prices to WooCommerce, from the Item form
+	Push one Item's prices to WooCommerce, from the Item form. A template's goes with its variants
+	(run_item_price_sync), in a job of the Item Price hook's when it has more than MAX_VARIANTS_PUSHED_IN_REQUEST,
+	which the form is told of: `{"queued": True, "variants": n}`.
 	"""
 	frappe.has_permission("Item", "write", doc=item_code, throw=True)
 	if not price_sync_is_enabled():
 		frappe.throw(_("Price sync is not enabled on any WooCommerce Server"))
 	check_integrations_live()
-	if failed := run_item_price_sync(item_code=item_code).failed:
-		frappe.throw(
-			_("The prices of {0} could not be pushed to {1}. The Error Log says why.").format(
-				escape_html(item_code), ", ".join(failed)
-			)
+	variants = frappe.db.count("Item", {"variant_of": item_code})
+	if variants > MAX_VARIANTS_PUSHED_IN_REQUEST:
+		# A person's push tries the products the shop had no more, too
+		enqueue_unless_queued(
+			"woocommerce_conduit.tasks.sync_item_prices.run_item_price_sync",
+			get_price_sync_job_id(item_code),
+			item_code=item_code,
+			include_missing=True,
 		)
+		return {"queued": True, "variants": variants}
+	result = run_item_price_sync(item_code=item_code, include_missing=True)
+	throw_unpushed(
+		item_code, result, _("The prices of {0} could not be pushed to {1}. The Error Log says why.")
+	)
+	return None
 
 
-def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | None = None) -> PushResult:
+def get_price_sync_job_id(item_code: str) -> str:
 	"""
-	Push the prices of one Item (the Item Price hook, the Item form) or of a list of them (a job of the
-	daily push), their products read and written in batches. A product that fails is logged, and the
-	others go on.
+	The id of the job that pushes an Item's prices, of the hook and the Item form alike
+	"""
+	return f"woocommerce_price_sync::{item_code}"
+
+
+def run_item_price_sync(
+	item_code: str | None = None, item_codes: list[str] | None = None, include_missing: bool = False
+) -> PushResult:
+	"""
+	Push the prices of one Item (the Item Price hook, the Item form), with its variants when it is a template,
+	whose price they take when they have none, or of a list of them (a job of the daily push), their products
+	read and written in batches. A product that fails is logged, and the others go on. The links to products
+	the shop no longer has are left out (mark_missing_products), unless `include_missing`.
 	"""
 	# A job queued before the switch went off. The Item form checked it already.
 	if skip_while_off("the price push"):
 		return PushResult()
-	sync = SynchroniseItemPrice(item_codes=[item_code] if item_code else item_codes)
+	if item_code:
+		# A template's price is that of its variants without one of their own
+		item_codes = [item_code, *frappe.get_all("Item", filters={"variant_of": item_code}, pluck="name")]
+	sync = SynchroniseItemPrice(item_codes=item_codes, include_missing=include_missing)
 	sync.run()
 	return sync.result
 
@@ -162,7 +205,7 @@ def run_item_price_sync(item_code: str | None = None, item_codes: list[str] | No
 def notify_items_without_price(server: WooCommerceServer) -> None:
 	"""
 	Tell the System Managers of the Items linked to the shop that the price push leaves out, having no price
-	in the server's Price List today (deleted, past its Valid Upto, or never set): the shop goes on selling
+	in the server's Price List today (deleted, past its Valid Upto, never set, or of 0): the shop goes on selling
 	them at the last price ERPNext sent, and nothing else says so. The push leaves them out rather than
 	clearing the price, as WooCommerce takes a product with no regular price off sale.
 	"""
@@ -195,8 +238,8 @@ def send_items_without_price_notification(server: WooCommerceServer | _dict, ite
 				escape_html(server.name), escape_html(server.price_list), named
 			),
 			"email_content": _(
-				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price valid"
-				" today, or untick Sync Prices and Stock on their WooCommerce connection."
+				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price above 0"
+				" valid today, or untick Sync Prices and Stock on their WooCommerce connection."
 			),
 		},
 	)
@@ -215,10 +258,13 @@ class SynchroniseItemPrice:
 		self,
 		servers: list[WooCommerceServer | _dict] | None = None,
 		item_codes: list[str] | None = None,
+		include_missing: bool = False,
 	) -> None:
 		self.servers = servers or get_price_sync_servers()
 		# All the Items when there are none
 		self.item_codes = item_codes
+		# Whether the links to products the shop no longer has are pushed too (a person's push)
+		self.include_missing = include_missing
 		# What the pushes wrote, and the products that failed
 		self.result = PushResult()
 		self.wc_server = None
@@ -242,8 +288,11 @@ class SynchroniseItemPrice:
 	def get_erpnext_item_prices(self) -> None:
 		"""
 		The Items linked to products of the server, each with its price in the server's Price List: the Item
-		Price that ERPNext would charge today (valid today, for anyone, the newest). In the stock UOM, or in
-		the Item's Sales UOM when the server syncs in it, as a Sales Order line in that UOM would be priced.
+		Price that ERPNext would charge today (valid today, for anyone, the newest), which is its template's
+		for a variant without one of its own. In the stock UOM, or in the Item's Sales UOM when the server
+		syncs in it, as a Sales Order line in that UOM would be priced: a price of another unit goes times the
+		conversion factor, unless the Price List is "Price Not UOM Dependent". A price of 0 or less counts as
+		none, and its Item is one without a price.
 		"""
 		self.item_price_list = []
 		self.sales_units = {}
@@ -257,24 +306,41 @@ class SynchroniseItemPrice:
 		if server.get("sync_in_sales_uom"):
 			self.sales_units = get_sales_units(item_codes)
 
+		templates = get_templates(connections)
 		pctx = {"price_list": server.price_list, "transaction_date": today()}
-		prices = get_item_prices_for_stock_uom(
-			pctx, [item_code for item_code in item_codes if item_code not in self.sales_units]
-		)
+		in_stock_uom = [item_code for item_code in item_codes if item_code not in self.sales_units]
+		prices = get_item_prices_for_stock_uom(pctx, in_stock_uom)
 		rates = {item_code: price.price_list_rate for item_code, price in prices.items()}
-		for item_code, unit in self.sales_units.items():
-			rate = get_price_list_rate_for(
-				{
-					**pctx,
-					"uom": unit.uom,
-					"stock_uom": unit.stock_uom,
-					"conversion_factor": unit.factor,
-					"qty": 1,
-				},
-				item_code,
+		# A variant without a price of its own is charged its template's, as ERPNext prices a line
+		# (get_price_list_rate)
+		if without := [
+			item_code for item_code in in_stock_uom if item_code not in rates and item_code in templates
+		]:
+			template_prices = get_item_prices_for_stock_uom(
+				pctx, list(dict.fromkeys(templates[item_code] for item_code in without))
 			)
+			for item_code in without:
+				if price := template_prices.get(templates[item_code]):
+					rates[item_code] = price.price_list_rate
+
+		uom_dependant = frappe.get_cached_value("Price List", server.price_list, "price_not_uom_dependent")
+		for item_code, unit in self.sales_units.items():
+			ctx = {
+				**pctx,
+				"uom": unit.uom,
+				"stock_uom": unit.stock_uom,
+				"conversion_factor": unit.factor,
+				"qty": 1,
+				# ERPNext's name for a Price List's "Price Not UOM Dependent" (get_price_list_rate)
+				"price_list_uom_dependant": uom_dependant,
+			}
+			rate = get_price_list_rate_for(ctx, item_code)
+			if rate is None and (template := templates.get(item_code)):
+				rate = get_price_list_rate_for(ctx, template)
 			if rate is not None:
 				rates[item_code] = rate
+		# A price of 0 or less is none: WooCommerce would take the product off sale
+		rates = {item_code: rate for item_code, rate in rates.items() if flt(rate) > 0}
 
 		self.item_price_list = [
 			_dict(connection, price_list_rate=rates[connection.item_code])
@@ -302,6 +368,8 @@ class SynchroniseItemPrice:
 			iwc.enable_sync == 1,
 			iwc.woocommerce_id.isnotnull(),
 		]
+		if not self.include_missing:
+			conditions.append(iwc.woocommerce_missing == 0)
 		# Both price queries have to agree on this. A disabled Item that got a regular price but no sale
 		# would have its sale cleared as though the sale had been withdrawn.
 		if not self.wc_server.sync_prices_for_disabled_items:
@@ -314,7 +382,11 @@ class SynchroniseItemPrice:
 			.inner_join(item)
 			.on(item.name == iwc.parent)
 			.select(
-				iwc.parent.as_("item_code"), iwc.woocommerce_server, iwc.woocommerce_id, item.has_variants
+				iwc.parent.as_("item_code"),
+				iwc.woocommerce_server,
+				iwc.woocommerce_id,
+				item.has_variants,
+				item.variant_of,
 			)
 			.where(Criterion.all(conditions))
 			.run(as_dict=True)
@@ -323,7 +395,7 @@ class SynchroniseItemPrice:
 	def get_erpnext_sale_prices(self) -> None:
 		"""
 		Build a lookup map of woocommerce_id -> the sale (Item Price) of the server's Sales Price List to show,
-		see pick_sale
+		see pick_sale. A variant without a sale of its own takes its template's, as it does its regular price.
 		"""
 		self.sale_price_map = {}
 		server = self.wc_server
@@ -336,8 +408,16 @@ class SynchroniseItemPrice:
 		):
 			return
 
+		# The Items the regular prices go to, so both price queries agree on which (get_connections). A
+		# disabled Item that got a regular price but no sale would have its sale cleared as though the sale
+		# had been withdrawn.
+		connections = self.get_connections()
+		templates = get_templates(connections)
+		item_codes = {connection.item_code for connection in connections} | set(templates.values())
+		if not item_codes:
+			return
+
 		ip = qb.DocType("Item Price")
-		iwc = qb.DocType("Item WooCommerce Server")
 		item = qb.DocType("Item")
 		on_date = getdate(today())
 
@@ -346,26 +426,8 @@ class SynchroniseItemPrice:
 		if server.get("sync_in_sales_uom"):
 			in_unit |= ip.uom == item.sales_uom
 
-		and_conditions = [
-			ip.price_list == server.sales_price_list,
-			iwc.woocommerce_server == server.name,
-			# Same as the regular price query, see get_connections
-			iwc.enable_sync == 1,
-			iwc.woocommerce_id.isnotnull(),
-			*item_wide_price_conditions(ip),
-			in_unit,
-			# A sale that has ended doesn't count
-			IfNull(ip.valid_upto, "2500-12-31") >= on_date,
-		]
-		if not server.sync_prices_for_disabled_items:
-			and_conditions.append(item.disabled == 0)
-		if self.item_codes:
-			and_conditions.append(ip.item_code.isin(self.item_codes))
-
 		results = (  # pyright: ignore[reportCallIssue]
 			qb.from_(ip)
-			.inner_join(iwc)
-			.on(iwc.parent == ip.item_code)
 			.inner_join(item)
 			.on(item.name == ip.item_code)
 			.select(
@@ -375,18 +437,29 @@ class SynchroniseItemPrice:
 				ip.price_list_rate,
 				ip.valid_from,
 				ip.valid_upto,
-				iwc.woocommerce_id,
 			)
-			.where(Criterion.all(and_conditions))
+			.where(
+				Criterion.all(
+					[
+						ip.price_list == server.sales_price_list,
+						ip.item_code.isin(list(item_codes)),
+						*item_wide_price_conditions(ip),
+						in_unit,
+						# A sale that has ended doesn't count
+						IfNull(ip.valid_upto, "2500-12-31") >= on_date,
+					]
+				)
+			)
 			.run(as_dict=True)
 		)
 
 		sales = defaultdict(list)
 		for row in results:
-			sales[row.woocommerce_id].append(row)
-		self.sale_price_map = {
-			woocommerce_id: pick_sale(rows, on_date) for woocommerce_id, rows in sales.items()
-		}
+			sales[row.item_code].append(row)
+		for connection in connections:
+			rows = sales.get(connection.item_code) or sales.get(templates.get(connection.item_code))
+			if rows:
+				self.sale_price_map[connection.woocommerce_id] = pick_sale(rows, on_date)
 
 	def sync_items_with_woocommerce_products(self) -> None:
 		"""

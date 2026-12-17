@@ -51,6 +51,7 @@ from woocommerce_conduit.tasks.order_lines import (
 	woocommerce_charged_tax,
 )
 from woocommerce_conduit.tasks.order_status import (
+	BACK_IN_SHOP_FIELD,
 	STATUS_PUSH_METHOD,
 	SalesOrderStatusMixin,
 	clear_status_push_due,
@@ -382,6 +383,7 @@ class TestSyncHash(IntegrationTestCase):
 		with (
 			patch.object(sync, "update_sales_order_items"),
 			patch.object(sync, "get_tax_id_change", return_value=None),
+			patch.object(sync_sales_orders, "hold_tax_id_lock"),
 		):
 			sync.update_sales_order()
 
@@ -623,6 +625,16 @@ class TestLockedSync(IntegrationTestCase):
 			["lock", "commit", "load", "sync", "lock buyer", "commit", "commit", "unlock buyer", "unlock"],
 		)
 		self.assertIsNone(sync.held_locks)
+
+	def test_a_lock_held_already_is_not_taken_again(self):
+		# A lock file taken twice by one process waits for itself: the move of a Sales Order whose order's tax ID
+		# changed takes the tax ID's lock, and so does the lookup of the Customer it is moved to
+		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
+		self.assertEqual(
+			self.run_locked(lambda: (sync.hold_lock("buyer"), sync.hold_lock("buyer")), sync=sync),
+			["lock", "commit", "load", "sync", "lock buyer", "commit", "commit", "unlock buyer", "unlock"],
+		)
+		self.assertFalse(sync.held_lock_names)
 
 	def test_a_sync_that_fails_lets_the_buyers_lock_go(self):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
@@ -1147,7 +1159,7 @@ class TestCreatingOrders(IntegrationTestCase):
 
 
 class TestPullingStatus(IntegrationTestCase):
-	def pull(self, previous_status, status, actions):
+	def pull(self, previous_status, status, actions, error=None):
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		calls = []
 		sync.sales_order = MagicMock(
@@ -1174,10 +1186,13 @@ class TestPullingStatus(IntegrationTestCase):
 		with (
 			patch.object(frappe, "get_cached_doc", return_value=make_server()),
 			patch.object(
-				sync, "apply_status_actions", side_effect=lambda actions, active=False: calls.append(actions)
+				sync,
+				"apply_status_actions",
+				side_effect=error or (lambda actions, active=False: calls.append(actions)),
 			),
 			patch.object(sync, "update_sales_order_items", side_effect=lambda: calls.append("lines")),
 			patch.object(sync_sales_orders, "clear_status_push_due") as clear_status_push_due,
+			patch.object(frappe, "log_error"),
 		):
 			sync.update_sales_order(actions)
 		sync.cleared = clear_status_push_due
@@ -1199,6 +1214,22 @@ class TestPullingStatus(IntegrationTestCase):
 		# The note of an order was edited: a hold put on the Sales Order in ERPNext must stay
 		_sync, calls = self.pull("processing", "processing", SUBMIT)
 		self.assertEqual(calls, ["save", "lines"])
+
+	def test_a_status_the_sales_order_cannot_follow_is_flagged_and_the_pull_stays(self):
+		# Say a submitted proforma of another app links the Sales Order, and that app doesn't cancel it
+		error = frappe.LinkExistsError("Cannot cancel because Proforma Invoice PRO-1 is linked")
+		sync, calls = self.pull("pending", "cancelled", {ACTION_CANCEL}, error=error)
+
+		# The new status and the sync hash are written, so the order isn't pulled again for nothing, and then
+		# the flag
+		self.assertEqual(calls, ["save", "save"])
+		self.assertEqual(sync.sales_order.woocommerce_status, "cancelled")
+		self.assertTrue(sync.sales_order.woocommerce_last_sync_hash)
+		issue = sync.sales_order.woocommerce_sync_issue
+		self.assertIn("Its status in WooCommerce is now cancelled", issue)
+		self.assertIn("PRO-1", issue)
+		self.assertTrue(sync.sales_order.woocommerce_finance_issue)
+		sync.sales_order.reload.assert_called_once()
 
 	def test_a_status_the_shop_gave_wins_over_one_still_to_be_pushed(self):
 		# Staff completed the order in wp-admin after the Sales Order's push failed: the next pass mustn't push
@@ -1357,6 +1388,44 @@ class TestStatusActions(IntegrationTestCase):
 				sync.sales_order.db_set.assert_called_once()
 				self.assertTrue(flagged_issue(sync.sales_order))
 				self.assertTrue(flagged_as_finance(sync.sales_order))
+
+	def test_an_order_something_was_made_from_is_closed_and_flagged(self):
+		# Frappe won't cancel a Sales Order that a submitted document links to
+		sync = self.make()
+		with (
+			patch.object(order_status, "get_made_from", return_value=["Pick List PL-1"]) as get_made_from,
+			patch.object(order_status, "get_open_stock_reservations", return_value=[]),
+		):
+			sync.apply_status_actions({ACTION_CANCEL})
+
+		get_made_from.assert_called_once_with("SAL-ORD-1")
+		sync.sales_order.cancel.assert_not_called()
+		sync.sales_order.update_status.assert_called_once_with("Closed")
+		self.assertIn("Pick List PL-1", flagged_issue(sync.sales_order))
+		self.assertTrue(flagged_as_finance(sync.sales_order))
+
+	def test_what_was_made_from_an_order_is_what_is_submitted(self):
+		frappe.db.savepoint("made_from")
+		self.addCleanup(frappe.db.rollback, save_point="made_from")
+		for doctype, parenttype, parent, fieldname, docstatus in (
+			("Pick List Item", "Pick List", "_Test WC PL", "sales_order", 1),
+			("Purchase Order Item", "Purchase Order", "_Test WC PO", "sales_order", 0),
+			("Sales Invoice Item", "Sales Invoice", "_Test WC SI", "sales_order", 1),
+		):
+			frappe.get_doc(
+				{
+					"doctype": doctype,
+					"name": f"{parent} row",
+					"parent": parent,
+					"parenttype": parenttype,
+					"parentfield": "items",
+					fieldname: "_Test WC SO-R04",
+					"docstatus": docstatus,
+				}
+			).db_insert()
+
+		# A draft doesn't keep Frappe from cancelling it, and invoices are looked at before
+		self.assertEqual(order_status.get_made_from("_Test WC SO-R04"), ["Pick List _Test WC PL"])
 
 	def test_a_closed_order_stays_closed(self):
 		# ERPNext won't cancel a closed Sales Order
@@ -1897,7 +1966,7 @@ class TestDeletedOrders(IntegrationTestCase):
 
 		sync.sales_order.db_set.assert_called_once_with("woocommerce_status", "trash", update_modified=False)
 		self.assertTrue(sync.sales_order.flags.created_by_sync)
-		apply_status_actions.assert_called_once_with({ACTION_CANCEL})
+		apply_status_actions.assert_called_once_with({ACTION_CANCEL}, False)
 
 		# Trashed before, or synced as deleted already
 		sync = self.deleted(woocommerce_status="trash")
@@ -1916,7 +1985,7 @@ class TestDeletedOrders(IntegrationTestCase):
 	def test_a_push_takes_the_deletion_instead(self):
 		# Deleting the order is the change WooCommerce made, and there is no order to push to
 		sync = self.deleted()
-		self.sync_deleted(sync, push=True).assert_called_once_with({ACTION_CANCEL})
+		self.sync_deleted(sync, push=True).assert_called_once_with({ACTION_CANCEL}, False)
 
 
 class TestCheckedSyncIssue(IntegrationTestCase):
@@ -2101,9 +2170,12 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 				self.assertIs(parameter.default, inspect.Parameter.empty)
 
 	def test_every_function_that_writes_a_flag_writes_its_kind(self):
-		# A flag written without the helpers must say its kind as well, in the same function
+		# A flag written without the helpers must say its kind as well, in the same function. A filter
+		# on it ("woocommerce_sync_issue": ["is", "set"]) only reads it.
 		app = Path(frappe.get_app_path("woocommerce_conduit"))
-		writes = re.compile(r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:)")
+		writes = re.compile(
+			r"(\.woocommerce_sync_issue\s*=[^=]|[\"']woocommerce_sync_issue[\"']\s*:(?!\s*\[))"
+		)
 		kind = re.compile(r"woocommerce_finance_issue|\bfinance=|get_flag_values\(")
 		writers = []
 		for path in app.rglob("*.py"):
@@ -2229,11 +2301,35 @@ class TestComebacks(IntegrationTestCase):
 
 		self.assertIs(sync.sales_order, self.cancelled)
 		self.log_error.assert_called_once()
-		self.assertIn("Item MUG is disabled", flagged_issue(self.cancelled))
-		self.assertTrue(flagged_as_finance(self.cancelled))
+		(flag,) = [
+			call.args[0]
+			for call in self.cancelled.db_set.call_args_list
+			if isinstance(call.args[0], dict) and "woocommerce_sync_issue" in call.args[0]
+		]
+		self.assertIn("Item MUG is disabled", flag["woocommerce_sync_issue"])
+		self.assertEqual(flag["woocommerce_finance_issue"], 1)
+		# Counted by the Sync Issues card while the order is back (review R-08)
+		self.cancelled.db_set.assert_called_with(BACK_IN_SHOP_FIELD, 1, update_modified=False)
 		# Flagged without its status being pushed back
 		self.assertTrue(self.cancelled.flags.created_by_sync)
 		self.apply_status_actions.assert_not_called()
+
+	def test_a_cancelled_sales_order_whose_order_left_again_is_no_longer_counted(self):
+		# Back in the shop and not amended, then cancelled in the shop again
+		def get(fieldname, default=None):
+			return 1 if fieldname == BACK_IN_SHOP_FIELD else default
+
+		sync = self.pull("trash", "cancelled", docstatus=2, status="Cancelled", get=get)
+
+		self.copy_doc.assert_not_called()
+		sync.sales_order.db_set.assert_called_once_with(BACK_IN_SHOP_FIELD, 0, update_modified=False)
+		self.assertTrue(sync.sales_order.flags.created_by_sync)
+
+	def test_a_new_sales_order_is_not_back_in_the_shop(self):
+		# An amendment copies every field of the cancelled one, no-copy ones included
+		doc = _dict(woocommerce_back_in_shop=1)
+		reset_status_push_due(doc)
+		self.assertEqual(doc.woocommerce_back_in_shop, 0)
 
 	def test_a_closed_sales_order_is_reopened_and_flagged(self):
 		# Paid when it was trashed, so the trash closed it rather than cancel it
@@ -3153,7 +3249,12 @@ class TestMissingPrices(IntegrationTestCase):
 		with (
 			patch.object(sync, "get_wc_server", return_value=self.server),
 			patch.object(order_lines, "find_item_code", side_effect=lambda _server, pid: item_codes.get(pid)),
-			patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code in priced),
+			patch.object(
+				order_lines,
+				"has_item_price",
+				# A variant priced on its template counts as priced (has_item_price)
+				side_effect=lambda code, _list, or_template=False: code in priced and or_template,
+			),
 			patch.object(
 				order_lines,
 				"load_wc_product",
@@ -3244,7 +3345,11 @@ class TestMissingPrices(IntegrationTestCase):
 			{"item_code": order_lines.PLACEHOLDER_ITEM},
 		]
 		server = _dict(price_list="Shop")
-		with patch.object(order_lines, "has_item_price", side_effect=lambda code, _list: code == "CUP"):
+		with patch.object(
+			order_lines,
+			"has_item_price",
+			side_effect=lambda code, _list, or_template=False: code == "CUP" and or_template,
+		):
 			issues = order_lines.get_price_issues(rows, server, "Shop")
 
 		# Once each, and not the placeholder, whose line is flagged already
@@ -3855,6 +3960,21 @@ class TestCustomer(IntegrationTestCase):
 		_sync, name = self.run_step(customer_id=7, account=account, billing_email="ann@new.example.com")
 		self.assertEqual(name, ann)
 		self.assertEqual(len(self.get_shops(ann)), 2)
+
+	def test_a_disabled_customer_is_not_found_by_account(self):
+		# ERPNext refuses a Sales Order for a disabled Customer, so the order would fail on every retry
+		disabled = self.make_customer("Ann Disabled", "Ann Smith", "ann", disabled=1)
+		ann = self.make_customer("Ann", "Ann Smith", "Guest-5", creation="2026-02-01 10:00:00")
+		self.make_contact(ann, "Ann", "Smith", "ann@example.com")
+		account = {"username": "ann", "role": "customer"}
+
+		sync, name = self.run_step(customer_id=7, account=account)
+
+		# The order goes to the Customer of its email, which takes the account's row
+		self.assertEqual(name, ann)
+		self.assertEqual(sync.customer_issues, [])
+		self.assertEqual(self.get_shops(ann), [(SERVER, "Guest-5"), (SERVER, "ann")])
+		self.assertEqual(self.get_shops(disabled), [(SERVER, "ann")])
 
 	def test_an_account_of_a_merged_customer_goes_to_the_one_it_was_merged_into(self):
 		# A merge moves the merged Customer's rows to the one it keeps (record_merge)

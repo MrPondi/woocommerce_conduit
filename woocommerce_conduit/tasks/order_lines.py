@@ -5,10 +5,9 @@ import frappe
 from erpnext.controllers.accounts_controller import update_child_qty_rate
 from frappe import _
 from frappe.utils import cstr, flt
-from rq.timeouts import JobTimeoutException
 
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname, sanitize_text
-from woocommerce_conduit.tasks.sync import unescape_text
+from woocommerce_conduit.tasks.sync import is_transient_error, unescape_text
 from woocommerce_conduit.tasks.sync_items import (
 	add_product_prices,
 	has_item_price,
@@ -271,7 +270,7 @@ def get_price_issues(rows, wc_server, price_list: str | None) -> list[str]:
 	return [
 		_("Item {0} has no price in Price List {1}").format(item_code, price_list)
 		for item_code in item_codes
-		if not has_item_price(item_code, price_list)
+		if not has_item_price(item_code, price_list, or_template=True)
 	]
 
 
@@ -351,7 +350,8 @@ class SalesOrderLinesMixin:
 			product_id = get_product_id(line)
 			# Deleted products have "0", and the placeholder Item stands in for a line without an Item
 			item_code = find_item_code(wc_server.name, product_id) if product_id != "0" else None
-			if not item_code or has_item_price(item_code, wc_server.price_list):
+			# A variant priced on its template takes the template's price, so the shop's isn't pinned on it
+			if not item_code or has_item_price(item_code, wc_server.price_list, or_template=True):
 				continue
 			product_name = generate_woocommerce_record_name_from_domain_and_id(wc_server.name, product_id)
 			savepoint = "woocommerce_item_price"
@@ -359,13 +359,13 @@ class SalesOrderLinesMixin:
 			try:
 				# Without its meta, which the prices don't need
 				add_product_prices(item_code, load_wc_product(product_name, meta_keys=()), wc_server)
-			except JobTimeoutException:
-				# An import's job stops when it runs out of time
-				raise
 			except frappe.DoesNotExistError:
 				# The shop no longer has the product
 				frappe.db.rollback(save_point=savepoint)
-			except Exception:
+			except Exception as error:
+				# An import's job out of time stops, and a deadlock fails the job
+				if is_transient_error(error):
+					raise
 				frappe.db.rollback(save_point=savepoint)
 				frappe.log_error(
 					"WooCommerce Error",
