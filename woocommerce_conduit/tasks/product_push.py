@@ -206,7 +206,7 @@ def unmark_missing_products(server: str, woocommerce_ids) -> None:
 
 
 @frappe.whitelist()
-def count_items_missing_in_shop(filters=None) -> dict:
+def count_items_missing_in_shop(filters: str | dict | list | None = None) -> dict:
 	"""
 	The Number Card MISSING_PRODUCTS_CARD: the Items linked to a product their shop no longer has, which it
 	opens as a list

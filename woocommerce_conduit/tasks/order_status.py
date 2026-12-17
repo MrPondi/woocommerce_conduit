@@ -144,7 +144,7 @@ def get_open_sync_issues() -> list[str]:
 
 
 @frappe.whitelist()
-def count_sync_issues(filters=None) -> dict:
+def count_sync_issues(filters: str | dict | list | None = None) -> dict:
 	"""
 	The Number Card SYNC_ISSUES_CARD: the Sales Orders whose flag waits for a person (get_open_sync_issues),
 	opened as a list. While none is cancelled the list has the card's filters, which a person can change.
