@@ -1,6 +1,8 @@
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 
+from woocommerce_conduit.company_registry import EU_TERRITORY
 from woocommerce_conduit.custom_fields import get_custom_fields
 from woocommerce_conduit.unique_order_index import ensure_unique_order_index
 
@@ -13,6 +15,7 @@ def after_install():
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
 	remove_item_links_from_variant_fields()
+	set_up_companies()
 	# On the Sales Order's custom fields, so after them. A new site runs no patches.
 	ensure_unique_order_index()
 
@@ -22,8 +25,24 @@ def after_migrate():
 	create_custom_fields(get_custom_fields())
 	set_settings_defaults()
 	remove_item_links_from_variant_fields()
+	set_up_companies()
 	# Made by its patch: one query once it is there
 	ensure_unique_order_index()
+
+
+def set_up_companies() -> None:
+	"""
+	A new Customer is an Individual: ERPNext makes it a Company, which needs a tax ID (company_customer.py). And
+	the Territory of the companies of the other EU states.
+	"""
+	make_property_setter(
+		"Customer", "customer_type", "default", "Individual", "Data", validate_fields_for_doctype=False
+	)
+	root = frappe.db.get_value("Territory", {"is_group": 1, "parent_territory": ["is", "not set"]})
+	if root and not frappe.db.exists("Territory", EU_TERRITORY):
+		frappe.get_doc(
+			{"doctype": "Territory", "territory_name": EU_TERRITORY, "parent_territory": root}
+		).insert(ignore_permissions=True)
 
 
 def set_settings_defaults() -> None:

@@ -74,13 +74,17 @@ A flag whose text the Sales Order has already is added again by nothing (`add_is
 
 Start at: `add_issue` and `get_flag_values` in `tasks/order_status.py`, `reopen_sales_order`, `cancel_sales_order`.
 
-### EU VAT numbers checked in VIES
+### Retry an unavailable registry
 
-**Low priority for kosiarkiluba.pl:** The shop sells in Poland, and a foreign company's order is rare.
+A company's order whose registry couldn't be asked is flagged and waits for a person, though the registry is usually back within minutes. Start at: `get_registry_issues` in `company_registry.py`.
 
-`clean_tax_id` takes another EU state's VAT number by its pattern only, so a number of the right shape that VIES doesn't know is a company's tax ID to the sync. A foreign number typed without its country code isn't recognised at all, and is flagged as no tax ID. VIES's REST API (`ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number`) says whether a number is registered, and its name and address.
+### Lock the conversion
 
-Start at: `clean_tax_id` in `tasks/order_customer.py`.
+`convert_to_company` takes no lock of the tax ID, so an order with it synced at that very moment can make a second company Customer. Start at: `convert` in `tasks/company_customer.py`, `get_buyer_lock_name`.
+
+### Non-EU tax IDs from shop orders
+
+The sync takes only a NIP or EU VAT number, so a UK or Swiss company's order is flagged as a private purchase. Start at: `clean_tax_id` in `tasks/order_customer.py`.
 
 ## Configuration
 

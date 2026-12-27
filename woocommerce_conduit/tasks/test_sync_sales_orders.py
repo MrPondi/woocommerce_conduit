@@ -4049,7 +4049,7 @@ class TestCustomer(IntegrationTestCase):
 		self.assertEqual(name, of_shop)
 
 	def test_a_company_without_a_tax_id_never_takes_one_from_a_later_order(self):
-		# The account's first order, of a company or a sole trader without a tax ID, made a Company without one,
+		# The account's first order, of a company or a sole trader without a tax ID, made an Individual, as a company has a tax ID,
 		# whose Sales Order was placed without it. The next order of the same name with a tax ID must not give it
 		# the tax ID: the first order would then be invoiced to the company.
 		for account in ({"username": "ann", "role": "customer"}, None):
@@ -4061,7 +4061,7 @@ class TestCustomer(IntegrationTestCase):
 					billing_company="Firma X",
 				)
 				self.assertEqual(
-					frappe.db.get_value("Customer", name, ["customer_type", "tax_id"]), ("Company", None)
+					frappe.db.get_value("Customer", name, ["customer_type", "tax_id"]), ("Individual", None)
 				)
 				self.assertEqual(first.order_tax_id, "")
 

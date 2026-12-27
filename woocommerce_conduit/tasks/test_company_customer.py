@@ -1,0 +1,137 @@
+# Copyright (c) 2026, Karol Parzonka and Contributors
+# See license.txt
+
+from unittest.mock import patch
+
+import frappe
+
+from woocommerce_conduit import company_registry
+from woocommerce_conduit.company_registry import addresses_match, get_registry_issues, names_match
+from woocommerce_conduit.tasks import company_customer
+from woocommerce_conduit.tasks.company_customer import convert, plan_conversion
+from woocommerce_conduit.tasks.test_customer_tax_id import NIP, TaxIdCase, insert_customer, insert_sales_order
+
+COMPANY = {
+	"status": "found",
+	"source": "GUS",
+	"name": "FIRMA ANN SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
+	"address_line1": "ul. Długa 1/2",
+	"pincode": "30-001",
+	"city": "Kraków",
+	"territory": "",
+}
+
+
+class TestMatching(TaxIdCase):
+	def test_names_match_whatever_the_legal_form_or_the_owner(self):
+		self.assertTrue(names_match(COMPANY["name"], ["Firma Ann sp. z o.o.", "Ann Smith"]))
+		# A sole trader is often listed under their own name
+		self.assertTrue(names_match("ANN SMITH", ["Ann's Garden", "Ann Smith"]))
+		self.assertFalse(names_match(COMPANY["name"], ["Other Company", "Bob Jones"]))
+
+	def test_addresses_match_by_postcode_number_and_street(self):
+		self.assertTrue(addresses_match(COMPANY, "Długa 1 lok. 2", "30001"))
+		self.assertFalse(addresses_match(COMPANY, "Długa 3", "30-001"))
+		self.assertFalse(addresses_match(COMPANY, "Krótka 1", "30-001"))
+		self.assertFalse(addresses_match(COMPANY, "Długa 1", "00-001"))
+
+	def test_an_order_is_flagged_only_when_the_registry_disagrees(self):
+		buyer = frappe._dict(name="Firma Ann", company="Firma Ann", first_name="Ann", last_name="Smith")
+		billing = {"address_1": "Długa 1", "postcode": "30-001", "city": "Kraków"}
+		with patch.object(company_registry, "look_up_company", return_value=COMPANY):
+			self.assertEqual(get_registry_issues(NIP, buyer, billing), [])
+			(issue,) = get_registry_issues(NIP, buyer, {**billing, "postcode": "00-001"})
+			self.assertIn("00-001", issue)
+		for status in ("not_found", "unavailable"):
+			with patch.object(
+				company_registry, "look_up_company", return_value={"status": status, "source": "GUS"}
+			):
+				self.assertEqual(len(get_registry_issues(NIP, buyer, billing)), 1)
+
+
+class TestConversion(TaxIdCase):
+	def setUp(self):
+		super().setUp()
+		self.ann = insert_customer("_Test WC Ann", customer_type="Individual")
+		lookup = patch.object(company_customer, "look_up_company", return_value=None)
+		lookup.start()
+		self.addCleanup(lookup.stop)
+
+	def as_company(self, tax_id=NIP):
+		doc = frappe.get_doc("Customer", self.ann)
+		doc.customer_type = "Company"
+		doc.tax_id = tax_id
+		doc.flags.ignore_mandatory = True
+		return doc
+
+	def order(self, name, woocommerce_id, **values):
+		return insert_sales_order(
+			name, self.ann, woocommerce_id, woocommerce_tax_id="", customer_name=self.ann, **values
+		)
+
+	def test_a_company_needs_a_valid_tax_id(self):
+		for tax_id in ("", "123"):
+			with self.subTest(tax_id=tax_id), self.assertRaises(frappe.ValidationError):
+				self.as_company(tax_id).save()
+
+	def test_a_customer_with_nothing_in_progress_becomes_the_company(self):
+		order = self.order("_Test WC SO A", "41")
+
+		plan = plan_conversion(self.as_company())
+		self.assertEqual((plan["split"], plan["move"], plan["stay"]), (False, [order], []))
+		self.assertEqual(convert(self.as_company(), "Firma Ann", plan["move"]), self.ann)
+
+		self.assertEqual(
+			frappe.db.get_value("Customer", self.ann, ["customer_type", "tax_id", "customer_name"]),
+			("Company", NIP, "Firma Ann"),
+		)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Sales Order",
+				order,
+				["woocommerce_tax_id", "tax_id", "customer_name", "woocommerce_tax_id_followed"],
+			),
+			# The order in the shop still has no tax ID, which a pull leaves alone
+			(NIP, NIP, "Firma Ann", "-"),
+		)
+
+	def test_one_with_a_paid_order_stays_and_the_rest_go_to_a_new_company(self):
+		paid = self.order("_Test WC SO P", "41", advance_paid=10)
+		draft = self.order("_Test WC SO D", "42", docstatus=0)
+
+		plan = plan_conversion(self.as_company())
+		self.assertEqual((plan["split"], plan["move"], plan["stay"]), (True, [draft], [paid]))
+		# The amendment of a submitted one is covered by the sync's move; a draft is moved as it is
+		with patch("frappe.model.document.Document.save", autospec=True, side_effect=save_without_links):
+			company = convert(self.as_company(), "Firma Ann", plan["move"])
+
+		self.assertNotEqual(company, self.ann)
+		self.assertEqual(
+			frappe.db.get_value("Customer", self.ann, ["customer_type", "tax_id"]), ("Individual", None)
+		)
+		self.assertEqual(frappe.db.get_value("Sales Order", paid, "customer"), self.ann)
+
+	def test_a_tax_id_another_customer_has_is_refused(self):
+		insert_customer("_Test WC Firm", tax_id=f"PL{NIP}")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "_Test WC Firm"):
+			plan_conversion(self.as_company())
+
+	def test_orders_that_changed_meanwhile_ask_again(self):
+		self.order("_Test WC SO A", "41")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "changed"):
+			convert(self.as_company(), "Firma Ann", [])
+
+
+original_save = frappe.model.document.Document.save
+
+
+def save_without_links(doc, *args, **kwargs):
+	"""
+	The Sales Orders written as they are have none of the lines a save needs
+	"""
+	if doc.doctype == "Sales Order":
+		doc.db_update()
+		return doc
+	return original_save(doc, *args, **kwargs)

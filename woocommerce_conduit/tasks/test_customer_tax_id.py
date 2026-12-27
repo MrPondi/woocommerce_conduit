@@ -9,7 +9,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
 from woocommerce_conduit.patches.v1 import fill_order_tax_id
-from woocommerce_conduit.tasks import customer_tax_id, sync_sales_orders
+from woocommerce_conduit.tasks import company_customer, customer_tax_id, sync_sales_orders
 from woocommerce_conduit.tasks.customer_tax_id import (
 	get_linked_documents,
 	move_sales_order,
@@ -299,7 +299,10 @@ class TestCustomerGuards(TaxIdCase):
 		)
 		self.assertEqual(
 			hooks.doc_events["Customer"]["validate"],
-			"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
+			[
+				"woocommerce_conduit.tasks.company_customer.validate_company",
+				"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
+			],
 		)
 
 
@@ -419,6 +422,74 @@ def sales_order_comments(name) -> int:
 	return frappe.db.count(
 		"Comment", {"reference_doctype": "Sales Order", "reference_name": name, "comment_type": "Comment"}
 	)
+
+
+class TestConvertRealSalesOrders(SalesOrderCase):
+	"""
+	A Customer made a company with real Sales Orders (company_customer.py)
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.ann = insert_customer("_Test WC Ann", customer_type="Individual")
+		lookup = patch.object(
+			company_customer,
+			"look_up_company",
+			return_value={
+				"status": "found",
+				"source": "GUS",
+				"name": "Ann's Firm",
+				"address_line1": "Registry Street 5",
+				"pincode": "00-001",
+				"city": "Warszawa",
+				"territory": "",
+			},
+		)
+		lookup.start()
+		self.addCleanup(lookup.stop)
+
+	def as_company(self):
+		doc = frappe.get_doc("Customer", self.ann)
+		doc.customer_type = "Company"
+		doc.tax_id = OTHER_NIP
+		doc.flags.ignore_mandatory = True
+		return doc
+
+	def convert(self):
+		plan = company_customer.plan_conversion(self.as_company())
+		return plan, company_customer.convert(self.as_company(), "Ann's Firm", plan["move"])
+
+	def test_in_place_the_sales_order_takes_the_companys_details(self):
+		name = self.make_sales_order(self.ann)
+
+		_plan, customer = self.convert()
+
+		self.assertEqual(customer, self.ann)
+		values = frappe.get_doc("Sales Order", name)
+		self.assertEqual(
+			(values.docstatus, values.woocommerce_tax_id, values.tax_id, values.customer_name),
+			(1, OTHER_NIP, OTHER_NIP, "Ann's Firm"),
+		)
+		self.assertIn("Registry Street 5", values.address_display)
+
+	def test_a_split_amends_the_untouched_order_and_leaves_the_paid_one(self):
+		paid = self.make_sales_order(self.ann, woocommerce_id="32")
+		frappe.db.set_value("Sales Order", paid, "advance_paid", 10)
+		name = self.make_sales_order(self.ann, hold=True)
+
+		plan, company = self.convert()
+
+		self.assertEqual((plan["split"], plan["move"], plan["stay"]), (True, [name], [paid]))
+		self.assertNotEqual(company, self.ann)
+		self.assertEqual(frappe.db.get_value("Sales Order", paid, ["docstatus", "customer"]), (1, self.ann))
+		self.assertEqual(frappe.db.get_value("Sales Order", name, "docstatus"), 2)
+		amendment = frappe.get_doc("Sales Order", {"amended_from": name})
+		self.assertEqual(
+			(amendment.customer, amendment.tax_id, amendment.woocommerce_tax_id, amendment.status),
+			(company, OTHER_NIP, OTHER_NIP, "On Hold"),
+		)
+		self.assertIn("Registry Street 5", amendment.address_display)
+		self.assertEqual(amendment.woocommerce_tax_id_followed, "-")
 
 
 class TestStatusStepOfARealSalesOrder(SalesOrderCase):

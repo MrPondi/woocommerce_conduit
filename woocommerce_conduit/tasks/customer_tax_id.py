@@ -78,7 +78,8 @@ def validate_tax_id_change(doc, method=None) -> None:
 	orders placed with the one it had. A person who also buys for their firm has two Customers, and a company's
 	orders go to the Customer of its tax ID, so a company is given a Customer of its own instead.
 	"""
-	if doc.is_new() or not doc.has_value_changed("tax_id"):
+	# A conversion to a company puts the Sales Orders right itself (company_customer.convert_to_company)
+	if doc.flags.woocommerce_company_conversion or doc.is_new() or not doc.has_value_changed("tax_id"):
 		return
 	before = (doc.get_doc_before_save() or frappe._dict()).get("tax_id")
 	names = get_moved_off_tax_id(get_shop_sales_orders([doc.name]), before, doc.tax_id)
@@ -87,7 +88,7 @@ def validate_tax_id_change(doc, method=None) -> None:
 	frappe.throw(
 		_(
 			"Customer {0} has Sales Orders of shop orders placed with tax ID {1}: {2}. They would be invoiced as"
-			" placed with {3}. Give the company a Customer of its own, with its tax ID, whose orders go to it."
+			" placed with {3}. To make it a company, set its Customer Type to Company with the tax ID, and save."
 		).format(
 			doc.name,
 			cstr(before) or _("none"),
@@ -214,7 +215,33 @@ def move_sales_order(sales_order, sync) -> str:
 	"""
 	Put a submitted Sales Order on the Customer of its order, which `sync`, a SynchroniseSalesOrder with the
 	order loaded whole, finds or makes as for a new order: the Customer of the order's tax ID, else the person's.
-	Returns the amendment.
+	Returns the amendment (amend_for_customer).
+	"""
+	old_customer = sales_order.customer
+	customer = sync.create_or_link_customer_and_address()
+	if not customer or customer == old_customer:
+		frappe.throw(_("No other Customer was found or made for its order"))
+
+	def put_on_customer(amendment):
+		sync.set_customer_in_sales_order(amendment)
+		issues = [cstr(sales_order.woocommerce_sync_issue), *sync.customer_issues]
+		amendment.woocommerce_sync_issue = "; ".join(issue for issue in issues if issue) or None
+		# Whether the buyer is the Customer's may make the invoice wrong, and is new to whoever dealt with the flag
+		if sync.customer_issues:
+			amendment.woocommerce_finance_issue = 1
+			amendment.woocommerce_sync_issue_checked_by = None
+			amendment.woocommerce_sync_issue_checked_on = None
+
+	comment = _(
+		"Moved from Customer {0} by cancelling {1}: its order was placed with tax ID {2}, which {0} doesn't have."
+	).format(old_customer, sales_order.name, sync.order_tax_id or _("none"))
+	return amend_for_customer(sales_order, put_on_customer, comment)
+
+
+def amend_for_customer(sales_order, put_on_customer, comment: str) -> str:
+	"""
+	Cancel a submitted Sales Order and amend it for another Customer, which `put_on_customer` sets on the
+	amendment with its addresses and Contact. Returns the amendment.
 
 	ERPNext doesn't change the Customer of a submitted Sales Order, so it is cancelled and amended, as the form's
 	Cancel and Amend do and as the sync amends one whose order came back: ERPNext validates the amendment for its
@@ -222,11 +249,6 @@ def move_sales_order(sales_order, sync) -> str:
 	it was on, and its Stock Reservation Entries are cancelled and made again for the amendment. Only for a
 	Sales Order nothing was made of or pays (get_unmovable_reason), which a cancel would leave behind.
 	"""
-	old_customer = sales_order.customer
-	customer = sync.create_or_link_customer_and_address()
-	if not customer or customer == old_customer:
-		frappe.throw(_("No other Customer was found or made for its order"))
-
 	with without_item_price_writes():
 		on_hold = sales_order.status == "On Hold"
 		# Nothing of the move is pushed to the shop
@@ -251,14 +273,7 @@ def move_sales_order(sales_order, sync) -> str:
 			"contact_phone",
 		):
 			amendment.set(fieldname, None)
-		sync.set_customer_in_sales_order(amendment)
-		issues = [cstr(sales_order.woocommerce_sync_issue), *sync.customer_issues]
-		amendment.woocommerce_sync_issue = "; ".join(issue for issue in issues if issue) or None
-		# Whether the buyer is the Customer's may make the invoice wrong, and is new to whoever dealt with the flag
-		if sync.customer_issues:
-			amendment.woocommerce_finance_issue = 1
-			amendment.woocommerce_sync_issue_checked_by = None
-			amendment.woocommerce_sync_issue_checked_on = None
+		put_on_customer(amendment)
 		amendment.flags.ignore_mandatory = True
 		amendment.flags.created_by_sync = True
 		amendment.insert()
@@ -267,13 +282,7 @@ def move_sales_order(sales_order, sync) -> str:
 		amendment.flags.created_by_sync = True
 		if on_hold:
 			amendment.update_status("On Hold")
-		amendment.add_comment(
-			"Comment",
-			_(
-				"Moved from Customer {0} by cancelling {1}: its order was placed with tax ID {2}, which {0} doesn't"
-				" have."
-			).format(old_customer, sales_order.name, sync.order_tax_id or _("none")),
-		)
+		amendment.add_comment("Comment", comment)
 	return amendment.name
 
 
