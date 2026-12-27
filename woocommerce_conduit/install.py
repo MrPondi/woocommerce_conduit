@@ -32,12 +32,20 @@ def after_migrate():
 
 def set_up_companies() -> None:
 	"""
-	A new Customer is an Individual: ERPNext makes it a Company, which needs a tax ID (company_customer.py). And
-	the Territory of the companies of the other EU states.
+	A new Customer is an Individual: ERPNext makes it a Company, which needs a tax ID (company_customer.py), so
+	the form asks for it, Quick Entry too. And the Territory of the companies of the other EU states.
 	"""
 	make_property_setter(
 		"Customer", "customer_type", "default", "Individual", "Data", validate_fields_for_doctype=False
 	)
+	# Frappe checks it in the form only, not on the server
+	for prop, value, property_type in (
+		("mandatory_depends_on", "eval:doc.customer_type != 'Individual'", "Data"),
+		("allow_in_quick_entry", "1", "Check"),
+	):
+		make_property_setter(
+			"Customer", "tax_id", prop, value, property_type, validate_fields_for_doctype=False
+		)
 	root = frappe.db.get_value("Territory", {"is_group": 1, "parent_territory": ["is", "not set"]})
 	if root and not frappe.db.exists("Territory", EU_TERRITORY):
 		frappe.get_doc(

@@ -7,8 +7,8 @@ const DUPLICATES_API = "woocommerce_conduit.tasks.customer_duplicates";
 
 const COMPANY_API = "woocommerce_conduit.tasks.company_customer";
 
-// A company has a tax ID, mandatory once the type is changed to it. The server moves the orders
-// (tasks/company_customer.py), after the person confirms what it would do.
+// A company has a tax ID (the field is mandatory for one). Making a Customer one moves its orders
+// (tasks/company_customer.py), after the person confirms what that would do.
 function is_company(type) {
 	return type === "Company" || type === "Partnership";
 }
@@ -17,10 +17,6 @@ function becomes_company(frm) {
 	const saved = frm.doc.__onload?.woocommerce_saved || {};
 	if (!is_company(frm.doc.customer_type)) return false;
 	return frm.is_new() || !is_company(saved.customer_type) || (!saved.tax_id && !!frm.doc.tax_id);
-}
-
-function toggle_tax_id(frm) {
-	frm.toggle_reqd("tax_id", becomes_company(frm));
 }
 
 function confirm_conversion(frm, plan) {
@@ -87,9 +83,6 @@ function confirm_conversion(frm, plan) {
 }
 
 frappe.ui.form.on("Customer", {
-	customer_type: toggle_tax_id,
-	tax_id: toggle_tax_id,
-
 	before_save(frm) {
 		if (!becomes_company(frm) || !frm.doc.tax_id) return;
 		// The dialog saves it instead
@@ -103,7 +96,6 @@ frappe.ui.form.on("Customer", {
 	},
 
 	refresh(frm) {
-		toggle_tax_id(frm);
 		const field = frm.get_field("woocommerce_duplicates");
 		if (!field) return;
 		// The field shows only when there are some (its depends_on)

@@ -49,10 +49,7 @@ doc_events = {
 	# A tax ID given or merged in never puts orders placed without it on a company's Customer
 	"Customer": {
 		"onload": "woocommerce_conduit.tasks.customer_duplicates.add_possible_duplicates",
-		"validate": [
-			"woocommerce_conduit.tasks.company_customer.validate_company",
-			"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
-		],
+		"validate": "woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
 		"before_rename": [
 			"woocommerce_conduit.tasks.customer_tax_id.validate_merge",
 			"woocommerce_conduit.tasks.customer_duplicates.remember_kept_customer_name",

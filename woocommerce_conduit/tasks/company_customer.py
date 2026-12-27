@@ -85,18 +85,6 @@ def get_company_tax_id(doc) -> str:
 	return typed
 
 
-def validate_company(doc, method=None) -> None:
-	"""
-	Customer validate: a Customer a person makes a company has a tax ID. Only the change is checked, so the
-	Customers there already save as before, and only a request's, not what code or a job inserts.
-	"""
-	if doc.flags.woocommerce_company_conversion or not becomes_company(doc):
-		return
-	if doc.is_new() and not getattr(frappe.local, "request", None):
-		return
-	doc.tax_id = get_company_tax_id(doc)
-
-
 def get_history(customer: str) -> bool:
 	"""
 	Whether anything of the Customer's has progressed, which stays with it as it is: an invoice, a delivery or a
@@ -240,8 +228,6 @@ def new_company_customer(customer, plan: dict, company_name: str):
 			},
 		)
 	company.flags.ignore_mandatory = True
-	# The tax ID was checked against the old Customer's billing Address (plan_conversion)
-	company.flags.woocommerce_company_conversion = True
 	company.insert()
 	return company
 

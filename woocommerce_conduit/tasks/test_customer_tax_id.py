@@ -299,10 +299,7 @@ class TestCustomerGuards(TaxIdCase):
 		)
 		self.assertEqual(
 			hooks.doc_events["Customer"]["validate"],
-			[
-				"woocommerce_conduit.tasks.company_customer.validate_company",
-				"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
-			],
+			"woocommerce_conduit.tasks.customer_tax_id.validate_tax_id_change",
 		)
 
 

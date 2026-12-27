@@ -69,10 +69,10 @@ class TestConversion(TaxIdCase):
 			name, self.ann, woocommerce_id, woocommerce_tax_id="", customer_name=self.ann, **values
 		)
 
-	def test_a_company_needs_a_valid_tax_id(self):
+	def test_the_conversion_needs_a_valid_tax_id(self):
 		for tax_id in ("", "123"):
 			with self.subTest(tax_id=tax_id), self.assertRaises(frappe.ValidationError):
-				self.as_company(tax_id).save()
+				plan_conversion(self.as_company(tax_id))
 
 	def test_a_customer_with_nothing_in_progress_becomes_the_company(self):
 		order = self.order("_Test WC SO A", "41")

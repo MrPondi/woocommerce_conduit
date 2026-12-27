@@ -860,7 +860,7 @@ class SalesOrderCustomerMixin:
 			},
 		)
 		customer.customer_name = buyer.name
-		# A company always has a tax ID: a company name alone makes none (company_customer.validate_company)
+		# A company has a tax ID: a company name alone makes none
 		customer.customer_type = "Company" if buyer.tax_id else "Individual"
 		if buyer.tax_id:
 			company = look_up_company(buyer.tax_id) or {}
