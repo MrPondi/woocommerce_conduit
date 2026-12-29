@@ -12,13 +12,12 @@ import frappe
 from frappe import _
 from frappe.utils import cstr, now
 
+from woocommerce_conduit.tasks.sync import LOOKUP_BATCH_SIZE
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
 )
 
 DELETED_ORDER_DOCTYPE = "WooCommerce Deleted Order"
-# How many order ids a lookup reads at once
-LOOKUP_BATCH_SIZE = 500
 
 
 def record_deleted_sales_order(doc, method=None) -> None:

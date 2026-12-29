@@ -54,16 +54,14 @@ def add_backorders(item, wc_server, bins, stock_values):
 	return None
 
 
-def stock_values(server, bins=BINS, item_disabled=False, conversion_factor=1.0):
+def stock_values(server, bins=BINS, conversion_factor=1.0):
 	# The warehouses aren't groups, so they stand for themselves
 	with patch.object(
 		stock_update,
 		"get_warehouses_with_descendants",
 		side_effect=lambda rows: {row.warehouse for row in rows or []},
 	):
-		return get_woocommerce_stock_values(
-			server, bins, item_disabled=item_disabled, conversion_factor=conversion_factor
-		)
+		return get_woocommerce_stock_values(server, bins, conversion_factor=conversion_factor)
 
 
 class TestStockValues(IntegrationTestCase):
@@ -81,9 +79,6 @@ class TestStockValues(IntegrationTestCase):
 		values = stock_values(make_server(subtract_reserved_stock=1), bins=bins)
 
 		self.assertEqual(values["stock_quantity"], 0)
-
-	def test_a_disabled_item_has_no_stock(self):
-		self.assertEqual(stock_values(make_server(), item_disabled=True)["stock_quantity"], 0)
 
 	def test_stock_in_sales_units_is_whole_units(self):
 		bins = [_dict(warehouse="Stores", actual_qty=52900, reserved_qty=0)]

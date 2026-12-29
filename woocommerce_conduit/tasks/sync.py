@@ -7,6 +7,7 @@ import frappe
 import pymysql
 from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _, _dict
+from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.utils import flt
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.file_lock import LockTimeoutError
@@ -24,6 +25,10 @@ ITEM_PRICE_WRITES = ("auto_insert_price_list_rate_if_missing", "update_existing_
 # The type of the syncs' notifications: shown in the desk's bell and sent by no email (Frappe's
 # notification_skip_email_types), also to its own actor
 NOTIFICATION_TYPE = "Alert"
+# The most documents a notification names, the rest are counted
+MAX_NAMED = 20
+# Documents are looked up by this many ids or names at a time
+LOOKUP_BATCH_SIZE = 1000
 
 
 @contextmanager
@@ -222,3 +227,30 @@ def get_notified_users() -> list[str]:
 	"""
 	users = ["Administrator", *get_users_with_role("System Manager")]
 	return frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="email")
+
+
+def name_and_count(names: list[str], limit: int = MAX_NAMED) -> str:
+	"""
+	The first `limit` of these names, and how many more there are
+	"""
+	named = ", ".join(names[:limit])
+	if len(names) > limit:
+		named += " " + _("and {0} more").format(len(names) - limit)
+	return named
+
+
+def notify_system_managers(woocommerce_server: str, link: str, subject: str, email_content: str) -> None:
+	"""
+	A notification about a shop in the desk's bell, without an email, that leads to `link`. The subject is HTML.
+	"""
+	enqueue_create_notification(
+		get_notified_users(),
+		{
+			"type": NOTIFICATION_TYPE,
+			"document_type": "WooCommerce Server",
+			"document_name": woocommerce_server,
+			"link": link,
+			"subject": subject,
+			"email_content": email_content,
+		},
+	)

@@ -16,9 +16,9 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, flt, formatdate, getdate
 
+from woocommerce_conduit.tasks.sync import LOOKUP_BATCH_SIZE
+
 HEADER = ["order_number", "serial_no"]
-# Serial Nos and Sales Orders are looked up this many at a time
-LOOKUP_BATCH_SIZE = 1000
 # The most problems one message lists. The rest are counted.
 MAX_LISTED_PROBLEMS = 50
 

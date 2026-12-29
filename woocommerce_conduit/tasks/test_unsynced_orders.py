@@ -7,7 +7,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from woocommerce_conduit.tasks import order_import, unsynced_orders
+from woocommerce_conduit.tasks import sync, unsynced_orders
 from woocommerce_conduit.tasks.sync_sales_orders import get_order_sync_job_id
 from woocommerce_conduit.tasks.unsynced_orders import (
 	RETRY_JOB_ID,
@@ -87,7 +87,7 @@ class Shop:
 				return_value=[{"status": "processing", **record} for record in self.records],
 			) as listing,
 			patch.object(
-				order_import,
+				unsynced_orders,
 				"leave_out_imported",
 				side_effect=lambda server, names: [n for n in names if n not in self.with_sales_order],
 			),
@@ -240,7 +240,7 @@ class TestRetryingOrders(IntegrationTestCase):
 		self.assertEqual(shop.cache, {})
 
 	def test_the_notice_of_an_order_back_says_its_sales_order_is_cancelled(self):
-		with patch.object(unsynced_orders, "enqueue_create_notification") as notify:
+		with patch.object(sync, "enqueue_create_notification") as notify:
 			unsynced_orders.send_unsynced_orders_notification(
 				SERVER, [{"name": f"{SERVER}~2", "number": "2"}], came_back=True
 			)
@@ -367,8 +367,8 @@ class TestRetryJob(IntegrationTestCase):
 class TestUnsyncedOrdersNotification(IntegrationTestCase):
 	def notify(self, records):
 		with (
-			patch.object(unsynced_orders, "get_notified_users", return_value=["admin@example.com"]),
-			patch.object(unsynced_orders, "enqueue_create_notification") as enqueue,
+			patch.object(sync, "get_notified_users", return_value=["admin@example.com"]),
+			patch.object(sync, "enqueue_create_notification") as enqueue,
 		):
 			send_unsynced_orders_notification(SERVER, records)
 		return enqueue.call_args.args

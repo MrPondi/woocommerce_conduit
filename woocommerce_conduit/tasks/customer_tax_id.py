@@ -25,11 +25,11 @@ from woocommerce_conduit.tasks.order_customer import (
 	tax_id_key,
 )
 from woocommerce_conduit.tasks.order_status import get_order_invoices
-from woocommerce_conduit.tasks.sync import without_item_price_writes
+from woocommerce_conduit.tasks.sync import name_and_count, without_item_price_writes
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import get_address_data
 
 # How many Sales Orders a refusal names
-MAX_NAMED = 10
+MAX_SALES_ORDERS_NAMED = 10
 
 
 def get_shop_sales_orders(customers: list[str]) -> list:
@@ -67,10 +67,7 @@ def get_moved_off_tax_id(sales_orders: list, before, after) -> list[str]:
 
 
 def name_sales_orders(names: list[str]) -> str:
-	named = ", ".join(names[:MAX_NAMED])
-	if len(names) > MAX_NAMED:
-		named += " " + _("and {0} more").format(len(names) - MAX_NAMED)
-	return named
+	return name_and_count(names, MAX_SALES_ORDERS_NAMED)
 
 
 def validate_tax_id_change(doc, method=None) -> None:

@@ -13,16 +13,16 @@ from urllib.parse import quote
 
 import frappe
 from frappe import _
-from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.utils import cint, cstr, escape_html, get_datetime, now_datetime
 
 from woocommerce_conduit.integrations import skip_while_off
-from woocommerce_conduit.tasks.deleted_orders import LOOKUP_BATCH_SIZE
+from woocommerce_conduit.tasks.order_import import get_order_number, leave_out_imported
 from woocommerce_conduit.tasks.sync import (
-	NOTIFICATION_TYPE,
-	get_notified_users,
+	LOOKUP_BATCH_SIZE,
 	is_queued_or_running,
 	logs_its_errors,
+	name_and_count,
+	notify_system_managers,
 )
 from woocommerce_conduit.tasks.sync_sales_orders import (
 	MAX_ORDERS_PER_SYNC,
@@ -55,8 +55,6 @@ STUCK_RETRY_INTERVAL = timedelta(minutes=55)
 CAME_BACK_RETRY_INTERVAL = timedelta(days=1)
 # What a pass knows of an order without a Sales Order, by its name
 STATE_KEY = "woocommerce_unsynced_order::{}"
-MAX_ORDERS_NAMED = 20
-
 
 # The job of a pass, one at a time
 RETRY_JOB_ID = "woocommerce_unsynced_order_retry"
@@ -155,9 +153,6 @@ def retry_unsynced_orders_of_server(woocommerce_server: str, since: datetime, da
 	if not records:
 		forget_orders_not_listed(woocommerce_server, set())
 		return
-
-	# Imported here, as the import imports the order sync, and the order sync this module
-	from woocommerce_conduit.tasks.order_import import leave_out_imported
 
 	# A cancelled Sales Order counts: the sync knows what to do with its order (find_sales_order). So does one a
 	# person deleted, which stays deleted. An active status that makes no Sales Order (completed) is left to an
@@ -281,27 +276,12 @@ def send_unsynced_orders_notification(
 	the order, whose form syncs it and shows the error, or to the shop's orders when there are several. Those
 	`came_back` are back in the shop, and their Sales Order is cancelled, which the sync couldn't amend.
 	"""
-	numbers = [
-		cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
-		for record in records
-	]
-	named = ", ".join(f"#{escape_html(number)}" for number in numbers[:MAX_ORDERS_NAMED])
-	if len(numbers) > MAX_ORDERS_NAMED:
-		named += " " + _("and {0} more").format(len(numbers) - MAX_ORDERS_NAMED)
+	named = name_and_count([f"#{escape_html(get_order_number(record))}" for record in records])
 	if len(records) == 1:
 		link = f"/app/woocommerce-order/{quote(records[0]['name'])}"
 	else:
 		link = f"/app/woocommerce-order?woocommerce_server={quote(woocommerce_server)}"
-	enqueue_create_notification(
-		get_notified_users(),
-		{
-			"type": NOTIFICATION_TYPE,
-			"document_type": "WooCommerce Server",
-			"document_name": woocommerce_server,
-			"link": link,
-			**get_notice_text(woocommerce_server, named, came_back),
-		},
-	)
+	notify_system_managers(woocommerce_server, link, **get_notice_text(woocommerce_server, named, came_back))
 
 
 def get_notice_text(woocommerce_server: str, named: str, came_back: bool) -> dict:
