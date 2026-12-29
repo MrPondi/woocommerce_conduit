@@ -3,9 +3,8 @@
 
 from frappe.model.document import Document
 
-# When the invoice and payment of an order paid with a method are dated: when WooCommerce took the order as
-# paid, or when it was completed, for money that comes in after WooCommerce's paid date
-PAYMENT_DATE_PAID = "When Paid"
+# The Payment Date of a method whose money comes in after WooCommerce's paid date: its orders' invoices and
+# payments are dated when the order was completed, rather than When Paid
 PAYMENT_DATE_COMPLETED = "When Completed"
 
 
