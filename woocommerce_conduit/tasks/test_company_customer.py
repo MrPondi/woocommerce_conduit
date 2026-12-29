@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Karol Parzonka and Contributors
 # See license.txt
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
@@ -9,6 +10,8 @@ from woocommerce_conduit import company_registry
 from woocommerce_conduit.company_registry import addresses_match, get_registry_issues, names_match
 from woocommerce_conduit.tasks import company_customer
 from woocommerce_conduit.tasks.company_customer import convert, plan_conversion
+from woocommerce_conduit.tasks.order_customer import get_buyer_lock_name
+from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder
 from woocommerce_conduit.tasks.test_customer_tax_id import NIP, TaxIdCase, insert_customer, insert_sales_order
 
 COMPANY = {
@@ -122,6 +125,29 @@ class TestConversion(TaxIdCase):
 
 		with self.assertRaisesRegex(frappe.ValidationError, "changed"):
 			convert(self.as_company(), "Firma Ann", [])
+
+	def test_it_holds_the_orders_locks_and_the_tax_ids_around_its_commit(self):
+		order = self.order("_Test WC SO A", "41")
+		events = []
+
+		@contextmanager
+		def filelock(name, timeout):
+			events.append(name)
+			yield
+			events.append(f"released {name}")
+
+		with (
+			patch.object(company_customer, "filelock", filelock),
+			patch.object(company_customer, "commit_order_sync", side_effect=lambda: events.append("commit")),
+		):
+			convert(self.as_company(), "Firma Ann", [order], commit=True)
+
+		order_lock = SynchroniseSalesOrder(sales_order_name=order).get_lock_name()
+		buyer_lock = get_buyer_lock_name("", NIP, None, None)
+		self.assertEqual(
+			events,
+			[order_lock, buyer_lock, "commit", "commit", f"released {buyer_lock}", f"released {order_lock}"],
+		)
 
 
 original_save = frappe.model.document.Document.save

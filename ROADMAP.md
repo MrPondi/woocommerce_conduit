@@ -78,10 +78,6 @@ Start at: `add_issue` and `get_flag_values` in `tasks/order_status.py`, `reopen_
 
 A company's order whose registry couldn't be asked is flagged and waits for a person, though the registry is usually back within minutes. Start at: `get_registry_issues` in `company_registry.py`.
 
-### Lock the conversion
-
-`convert_to_company` takes no lock of the tax ID, so an order with it synced at that very moment can make a second company Customer. Start at: `convert` in `tasks/company_customer.py`, `get_buyer_lock_name`.
-
 ### Non-EU tax IDs from shop orders
 
 The sync takes only a NIP or EU VAT number, so a UK or Swiss company's order is flagged as a private purchase. Start at: `clean_tax_id` in `tasks/order_customer.py`.

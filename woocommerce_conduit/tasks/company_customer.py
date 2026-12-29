@@ -10,10 +10,13 @@ moves them with it, once the person confirms (public/js/customer.js):
 A new company Customer goes the same way, with no orders.
 """
 
+from contextlib import ExitStack
+
 import frappe
 from frappe import _
 from frappe.contacts.doctype.address.address import get_address_display, get_default_address
 from frappe.utils import cstr
+from frappe.utils.synchronization import filelock
 
 from woocommerce_conduit.company_registry import EU_TERRITORY, FOUND, addresses_match, look_up_company
 from woocommerce_conduit.tasks.customer_tax_id import (
@@ -28,9 +31,14 @@ from woocommerce_conduit.tasks.order_customer import (
 	SHOP_ROWS_FIELD,
 	TAX_ID_PREFIX,
 	clean_tax_id,
+	get_buyer_lock_name,
 	get_territory,
 	normalise_tax_id,
 )
+from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder, commit_order_sync
+
+# A person waits for the request, so it gives up on a lock sooner than a sync's job does
+LOCK_TIMEOUT = 30
 
 
 def is_company(customer_type: str | None) -> bool:
@@ -302,12 +310,38 @@ def move_order(name: str, company, old_customer: str, address: str | None) -> st
 	return name
 
 
-def convert(doc, company_name: str, orders: list[str]) -> str:
+def get_conversion_locks(doc, orders: list[str]) -> list[str]:
+	"""
+	The locks a conversion holds: those of the orders it moves, so no sync changes one meanwhile, then the tax
+	ID's buyer lock, so an order with it doesn't make a second company Customer. In this order, as a sync takes
+	its order's lock before its buyer's.
+	"""
+	locks = sorted(SynchroniseSalesOrder(sales_order_name=name).get_lock_name() for name in set(orders))
+	return [*locks, get_buyer_lock_name("", get_company_tax_id(doc), None, None)]
+
+
+def convert(doc, company_name: str, orders: list[str], commit: bool = False) -> str:
 	"""
 	Make the Customer, as the form has it, a company, as plan_conversion says. `orders` are the Sales Orders
 	the person was shown to move, so one made or invoiced meanwhile asks them again. Returns the company
 	Customer.
+
+	`commit` is for a caller with nothing of its own to commit, the form, as for run_locked: once it holds the
+	locks, it commits, to read what a sync that held them committed, and commits the conversion before it lets
+	them go, so a sync that waits for it sees the company.
 	"""
+	with ExitStack() as held_locks:
+		for lock_name in get_conversion_locks(doc, orders):
+			held_locks.enter_context(filelock(lock_name, timeout=LOCK_TIMEOUT))
+		if commit:
+			commit_order_sync()
+		company = convert_locked(doc, company_name, orders)
+		if commit:
+			commit_order_sync()
+	return company
+
+
+def convert_locked(doc, company_name: str, orders: list[str]) -> str:
 	plan = plan_conversion(doc)
 	if not plan:
 		frappe.throw(_("This Customer doesn't become a company"))
@@ -360,4 +394,4 @@ def get_company_conversion(doc: str) -> dict | None:
 
 @frappe.whitelist(methods=["POST"])
 def convert_to_company(doc: str, company_name: str, orders: str) -> str:
-	return convert(get_form_doc(doc), company_name, frappe.parse_json(orders))
+	return convert(get_form_doc(doc), company_name, frappe.parse_json(orders), commit=True)
