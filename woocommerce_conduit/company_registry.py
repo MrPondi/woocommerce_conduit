@@ -48,9 +48,9 @@ def look_up_company(tax_id: str) -> dict | None:
 		return cached
 
 	if tax_id.isdigit():
-		result = next(
-			filter(None, (frappe.get_attr(method)(tax_id) for method in frappe.get_hooks(HOOK))), None
-		)
+		# The first app that answers
+		answers = (frappe.get_attr(method)(tax_id) for method in frappe.get_hooks(HOOK))
+		result = next((answer for answer in answers if answer), None)
 	else:
 		result = look_up_vies(tax_id)
 
@@ -115,7 +115,9 @@ def names_match(registry_name: str, names: list[str]) -> bool:
 	registry = get_words(registry_name)
 	if not registry:
 		return True
-	return any(words and (words <= registry or registry <= words) for words in map(get_words, names))
+	return any(
+		words and (words <= registry or registry <= words) for words in (get_words(name) for name in names)
+	)
 
 
 def addresses_match(company: dict, line1: str, pincode: str) -> bool:
@@ -165,7 +167,7 @@ def get_registry_issues(tax_id: str, buyer, billing: dict) -> list[str]:
 			)
 		]
 	names = [buyer.company, f"{buyer.first_name} {buyer.last_name}".strip()]
-	line1 = " ".join(filter(None, (cstr(billing.get("address_1")), cstr(billing.get("address_2")))))
+	line1 = " ".join(cstr(billing[key]) for key in ("address_1", "address_2") if billing.get(key))
 	if names_match(company.get("name"), names) and addresses_match(company, line1, billing.get("postcode")):
 		return []
 	return [
