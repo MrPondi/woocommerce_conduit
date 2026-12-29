@@ -625,9 +625,10 @@ class TestPrimaryConnection(IntegrationTestCase):
 	def test_without_a_mark_the_first_connection_is_primary(self):
 		item = self.item_with_connections(0, 0)
 
-		self.assertEqual(get_primary_connection(item).idx, 1)
 		validate_primary_connection(item)
+
 		self.assertEqual([row.is_primary for row in item.woocommerce_servers], [1, 0])
+		self.assertEqual(get_primary_connection(item).idx, 1)
 
 	def test_only_one_connection_can_be_primary(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -1120,9 +1121,7 @@ class TestParentOfAVariation(IntegrationTestCase):
 		with (
 			patch.object(sync_items, "get_linked_item_code", return_value=linked_item_code),
 			patch.object(frappe, "get_doc", return_value=_dict(item_code=linked_item_code)),
-			patch.object(
-				sync_items, "run_item_sync", return_value=(_dict(item_code="NEW"), None)
-			) as run_item_sync,
+			patch.object(sync_items, "run_item_sync", return_value=_dict(item_code="NEW")) as run_item_sync,
 		):
 			parent = make_sync(woocommerce_product=product)._get_or_create_parent_item()  # type: ignore
 		return parent, run_item_sync

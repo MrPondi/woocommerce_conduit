@@ -635,9 +635,10 @@ class WooCommerceDocument(Document):
 		only those keys (`include_meta`). The keys go as a PHP array, `include_meta[0]`, `include_meta[1]`, ...:
 		a record's own endpoint (products/{id}) doesn't register the parameter, so WordPress doesn't split a
 		comma-separated list there and takes it for one key. Each is a plain parameter, which the client can
-		sign on a shop without https, where it would garble a list. A WooCommerce that doesn't know `include_meta` ignores it and sends all, and so does
-		the variations endpoint of a product (products/{id}/variations), which is no harm, as a variation's
-		record is small. `_fields=meta_data.key` doesn't help: WordPress then sends no meta at all.
+		sign on a shop without https, where it would garble a list. A WooCommerce that doesn't know
+		`include_meta` ignores it and sends all, and so does the variations endpoint of a product
+		(products/{id}/variations), which is no harm, as a variation's record is small. `_fields=meta_data.key`
+		doesn't help: WordPress then sends no meta at all.
 		"""
 		fields = cls.get_wc_fields(frappe_fields, extra).split(",")
 		if isinstance(meta_keys, str):

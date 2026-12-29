@@ -457,7 +457,7 @@ class TestOrderLookup(IntegrationTestCase):
 		with (
 			patch.object(order_lines, "find_item_code", return_value=None),
 			patch.object(
-				order_lines, "run_item_sync", side_effect=[frappe.DoesNotExistError, (None, None)]
+				order_lines, "run_item_sync", side_effect=[frappe.DoesNotExistError, None]
 			) as run_item_sync,
 		):
 			sync.create_missing_items()

@@ -92,7 +92,7 @@ class TestPrimaryLinks(IntegrationTestCase):
 			if pluck:
 				return ["MOWER-1", "MOWER-2", "MOWER-3"]
 			return [
-				_dict(parent="MOWER-1", woocommerce_server=SERVER, woocommerce_id="1", is_primary=0, idx=1),
+				_dict(parent="MOWER-1", woocommerce_server=SERVER, woocommerce_id="1", is_primary=1, idx=1),
 				_dict(
 					parent="MOWER-2",
 					woocommerce_server="two.example.com",
@@ -101,15 +101,14 @@ class TestPrimaryLinks(IntegrationTestCase):
 					idx=1,
 				),
 				_dict(parent="MOWER-2", woocommerce_server=SERVER, woocommerce_id="2", is_primary=0, idx=2),
-				# Without a mark, the first connection is the primary one
+				_dict(parent="MOWER-3", woocommerce_server=SERVER, woocommerce_id="3", is_primary=0, idx=1),
 				_dict(
 					parent="MOWER-3",
 					woocommerce_server="two.example.com",
 					woocommerce_id="8",
-					is_primary=0,
-					idx=1,
+					is_primary=1,
+					idx=2,
 				),
-				_dict(parent="MOWER-3", woocommerce_server=SERVER, woocommerce_id="3", is_primary=0, idx=2),
 			]
 
 		with patch("frappe.get_all", side_effect=get_all):
