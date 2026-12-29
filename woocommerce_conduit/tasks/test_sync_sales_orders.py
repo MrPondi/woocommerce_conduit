@@ -657,7 +657,7 @@ class TestLockedSync(IntegrationTestCase):
 		)
 
 	def test_nothing_is_locked_outside_a_locked_run(self):
-		# The fill_order_tax_id patch, which runs alone
+		# A step called on its own, as the tests here do
 		sync = make_sync(woocommerce_order_name=f"{SERVER}~12")
 		with patch.object(sync_sales_orders, "filelock") as filelock:
 			sync.hold_lock("buyer")
