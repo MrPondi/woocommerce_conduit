@@ -229,7 +229,7 @@ class WooCommerceServer(Document):
 		# Imported here, as the sync imports this module
 		from woocommerce_conduit.tasks.sync_sales_orders import enqueue_paused_order_sync
 
-		enqueue_paused_order_sync(self.name, self.order_sync_paused_since, after_commit=True)
+		enqueue_paused_order_sync(self.name, after_commit=True)
 		# The sync makes no Sales Order for an order it first sees completed
 		frappe.msgprint(
 			_(

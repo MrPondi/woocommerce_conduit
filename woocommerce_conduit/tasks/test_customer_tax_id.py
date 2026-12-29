@@ -8,16 +8,19 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
-from woocommerce_conduit.patches.v1 import fill_order_tax_id
 from woocommerce_conduit.tasks import company_customer, customer_tax_id, sync_sales_orders
 from woocommerce_conduit.tasks.customer_tax_id import (
 	get_linked_documents,
 	move_sales_order,
 	validate_merge,
 )
-from woocommerce_conduit.tasks.order_customer import clean_tax_id, get_buyer_lock_name, normalise_tax_id
+from woocommerce_conduit.tasks.order_customer import (
+	clean_tax_id,
+	get_buyer_lock_name,
+	normalise_tax_id,
+	tax_id_key,
+)
 from woocommerce_conduit.tasks.test_sync_sales_orders import SERVER, TAX_ID_ROW, make_server, make_sync, nip
-from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 
 # A NIP with its check digit right, which the tests' companies have
 NIP = "1234567883"
@@ -330,7 +333,7 @@ class SalesOrderCase(TaxIdCase):
 			).insert()
 		self.firm = insert_customer("_Test WC Firm", tax_id=NIP)
 
-	def make_sales_order(self, customer, woocommerce_id="31", hold=False) -> str:
+	def make_sales_order(self, customer, woocommerce_id="31", hold=False, tax_id="") -> str:
 		sales_order = frappe.get_doc(
 			{
 				"doctype": "Sales Order",
@@ -341,7 +344,8 @@ class SalesOrderCase(TaxIdCase):
 				"po_no": f"10{woocommerce_id}",
 				"woocommerce_server": SERVER,
 				"woocommerce_id": woocommerce_id,
-				"woocommerce_tax_id": "",
+				"woocommerce_tax_id": tax_id,
+				"woocommerce_tax_id_followed": tax_id_key(tax_id),
 				"woocommerce_status": "processing",
 				"items": [{"item_code": self.item, "qty": 1, "rate": 100}],
 			}
@@ -396,6 +400,29 @@ class TestMoveSalesOrder(SalesOrderCase):
 				frappe.db.set_value(
 					"Sales Order", amendment.name, {"woocommerce_id": f"moved-{hold}", "po_no": "moved"}
 				)
+
+	def test_a_customer_issue_of_the_move_holds_the_invoice(self):
+		name = self.make_sales_order(self.firm)
+		frappe.db.set_value(
+			"Sales Order",
+			name,
+			{"woocommerce_sync_issue": "Totals differ", "woocommerce_sync_issue_checked_on": nowdate()},
+		)
+
+		sync = self.make_sync(meta_data=nip("12345"))
+		amendment = move_sales_order(frappe.get_doc("Sales Order", name), sync)
+
+		values = frappe.db.get_value(
+			"Sales Order",
+			amendment,
+			["woocommerce_sync_issue", "woocommerce_finance_issue", "woocommerce_sync_issue_checked_on"],
+			as_dict=True,
+		)
+		# What it had, and the tax ID that isn't one, which is new to whoever dealt with the flag
+		self.assertTrue(values.woocommerce_sync_issue.startswith("Totals differ; "))
+		self.assertIn("12345", values.woocommerce_sync_issue)
+		self.assertEqual(values.woocommerce_finance_issue, 1)
+		self.assertIsNone(values.woocommerce_sync_issue_checked_on)
 
 	def test_what_links_to_a_sales_order_keeps_it_where_it_is(self):
 		name = self.make_sales_order(self.firm)
@@ -555,212 +582,6 @@ class TestStatusStepOfARealSalesOrder(SalesOrderCase):
 		values = frappe.db.get_value("Sales Order", name, ["status", "woocommerce_sync_issue"], as_dict=True)
 		self.assertEqual(values.status, "Closed")
 		self.assertIn("Pick List _Test WC PL were made from it", values.woocommerce_sync_issue)
-
-
-class TestFillOrderTaxId(SalesOrderCase):
-	"""
-	The patch that puts every Sales Order of a shop order on a Customer of its order's tax ID
-	"""
-
-	def run_patch(self, listed=None, whole=None, error=None):
-		"""
-		The patch, with `listed` the orders the shop lists by id, and `whole` those it gives one by one
-		"""
-		whole = whole or {}
-
-		def load_wc_order(name):
-			if name not in whole:
-				raise frappe.DoesNotExistError
-			return whole[name]
-
-		with (
-			patch.object(
-				WooCommerceOrder, "load_records", return_value=listed or {}, side_effect=error
-			) as load,
-			patch.object(sync_sales_orders, "load_wc_order", side_effect=load_wc_order),
-		):
-			fill_order_tax_id.execute()
-		return load
-
-	def get(self, name, *fields):
-		return frappe.db.get_value("Sales Order", name, list(fields))
-
-	def test_a_sales_order_placed_with_its_customers_tax_id_gets_it(self):
-		name = insert_sales_order("_Test WC SO 1", self.firm, "21")
-
-		load = self.run_patch({"21": _dict(name=f"{SERVER}~21", meta_data=nip("PL 123-456-78-83"))})
-
-		args, kwargs = next(call for call in load.call_args_list if call.args[0] == SERVER)
-		self.assertEqual(args[1], {"21"})
-		self.assertEqual((kwargs["fields"], kwargs["meta_keys"]), (["meta_data"], ["_billing_nip"]))
-		self.assertEqual(
-			self.get(name, "woocommerce_tax_id", "docstatus", "woocommerce_sync_issue"), (NIP, 1, None)
-		)
-
-	def test_one_placed_without_it_is_moved_to_the_orders_customer(self):
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", None)
-
-		self.run_patch({"31": _dict(name=f"{SERVER}~31", meta_data="[]")}, {f"{SERVER}~31": make_wc_order()})
-
-		self.assertEqual(self.get(name, "docstatus", "woocommerce_tax_id"), (2, ""))
-		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
-		self.assertNotEqual(amendment, name)
-		customer = frappe.db.get_value("Sales Order", amendment, "customer")
-		self.assertEqual(
-			frappe.db.get_value("Customer", customer, ["customer_name", "tax_id"]), ("Ann Smith", None)
-		)
-		self.assertEqual(self.get(amendment, "woocommerce_tax_id", "woocommerce_sync_issue"), ("", None))
-
-	def test_one_placed_with_another_tax_id_goes_to_that_companys_customer(self):
-		other = insert_customer("_Test WC Other", tax_id=OTHER_NIP)
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", OTHER_NIP)
-
-		self.run_patch(
-			whole={f"{SERVER}~31": make_wc_order(billing_company="Other", meta_data=nip(OTHER_NIP))}
-		)
-
-		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
-		self.assertEqual(self.get(amendment, "customer", "woocommerce_tax_id"), (other, OTHER_NIP))
-
-	def test_what_was_typed_for_a_tax_id_on_a_customer_of_it_is_no_tax_id(self):
-		brak = insert_customer("_Test WC Brak", tax_id="brak")
-		name = self.make_sales_order(brak)
-		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", "brak")
-
-		self.run_patch(whole={f"{SERVER}~31": make_wc_order(meta_data=nip("brak"))})
-
-		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
-		customer = frappe.db.get_value("Sales Order", amendment, "customer")
-		self.assertNotEqual(customer, brak)
-		self.assertIsNone(frappe.db.get_value("Customer", customer, "tax_id"))
-
-	def test_a_moved_sales_order_that_gets_a_customer_issue_holds_its_invoice(self):
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value(
-			"Sales Order",
-			name,
-			{
-				"woocommerce_tax_id": "12345",
-				"woocommerce_sync_issue": "Totals differ",
-				"woocommerce_sync_issue_checked_on": "2026-12-01 10:00:00",
-			},
-		)
-
-		self.run_patch(whole={f"{SERVER}~31": make_wc_order(meta_data=nip("12345"))})
-
-		amendment = sync_sales_orders.find_sales_order(SERVER, "31")
-		self.assertNotEqual(amendment, name)
-		issue, finance, checked_on = self.get(
-			amendment,
-			"woocommerce_sync_issue",
-			"woocommerce_finance_issue",
-			"woocommerce_sync_issue_checked_on",
-		)
-		# What it had, and the tax ID that isn't one, which is new to whoever dealt with the flag
-		self.assertTrue(issue.startswith("Totals differ; "))
-		self.assertIn("12345", issue)
-		self.assertEqual(finance, 1)
-		self.assertIsNone(checked_on)
-
-	def test_one_that_something_links_to_or_pays_is_flagged_not_moved(self):
-		paid = insert_sales_order("_Test WC SO 2", self.firm, "22", advance_paid=100)
-		linked = insert_sales_order(
-			"_Test WC SO 3",
-			self.firm,
-			"23",
-			woocommerce_sync_issue="Totals differ",
-			woocommerce_sync_issue_checked_on="2026-12-01 10:00:00",
-		)
-		frappe.get_doc(
-			{
-				"doctype": "Sales Invoice Item",
-				"name": "_Test WC SII",
-				"parent": "_Test WC SINV",
-				"parenttype": "Sales Invoice",
-				"parentfield": "items",
-				"sales_order": linked,
-				"docstatus": 1,
-			}
-		).db_insert()
-		listed = {
-			"22": _dict(name=f"{SERVER}~22", meta_data="[]"),
-			"23": _dict(name=f"{SERVER}~23", meta_data=nip(OTHER_NIP)),
-		}
-
-		self.run_patch(listed)
-		self.run_patch(listed)
-
-		self.assertEqual(self.get(paid, "docstatus", "woocommerce_tax_id"), (1, ""))
-		self.assertEqual(
-			self.get(paid, "woocommerce_sync_issue"),
-			fill_order_tax_id.UNMOVED_ISSUE.format(
-				"none", self.firm, NIP, "it is billed, delivered or paid in part"
-			),
-		)
-		flagged = frappe.db.get_value(
-			"Sales Order",
-			linked,
-			["woocommerce_tax_id", "woocommerce_sync_issue", "woocommerce_sync_issue_checked_on"],
-			as_dict=True,
-		)
-		self.assertEqual(flagged.woocommerce_tax_id, OTHER_NIP)
-		# Flagged once, after what it had, and to be looked at again
-		self.assertEqual(
-			flagged.woocommerce_sync_issue,
-			"Totals differ; "
-			+ fill_order_tax_id.UNMOVED_ISSUE.format(
-				OTHER_NIP, self.firm, NIP, "Sales Invoice _Test WC SINV link to it"
-			),
-		)
-		self.assertIsNone(flagged.woocommerce_sync_issue_checked_on)
-		# Who to invoice is in question, for both
-		self.assertEqual(self.get(paid, "woocommerce_finance_issue"), 1)
-		self.assertEqual(self.get(linked, "woocommerce_finance_issue"), 1)
-
-	def test_an_order_the_shop_deleted_is_flagged(self):
-		name = insert_sales_order("_Test WC SO 4", self.firm, "24")
-
-		self.run_patch()
-
-		self.assertEqual(
-			self.get(name, "woocommerce_sync_issue"),
-			fill_order_tax_id.UNREAD_TAX_ID_ISSUE.format("the shop has deleted the order", self.firm),
-		)
-
-	def test_an_order_in_the_trash_is_read_on_its_own(self):
-		name = insert_sales_order("_Test WC SO 5", self.firm, "25")
-
-		self.run_patch(whole={f"{SERVER}~25": _dict(name=f"{SERVER}~25", meta_data=nip(NIP))})
-
-		self.assertEqual(self.get(name, "woocommerce_tax_id", "woocommerce_sync_issue"), (NIP, None))
-
-	def test_a_shop_that_can_not_be_read_fails_the_migrate(self):
-		name = insert_sales_order("_Test WC SO 6", self.firm, "26")
-
-		with self.assertRaises(ConnectionError):
-			self.run_patch(error=ConnectionError("The shop is down"))
-
-		self.assertEqual(self.get(name, "woocommerce_tax_id", "woocommerce_sync_issue"), (None, None))
-
-	def test_a_disabled_shop_or_one_whose_map_reads_no_tax_id_is_flagged(self):
-		name = insert_sales_order("_Test WC SO 7", self.firm, "27")
-		frappe.db.set_value("WooCommerce Server", SERVER, "enabled", 0)
-
-		self.run_patch()
-
-		self.assertIn("is disabled", self.get(name, "woocommerce_sync_issue"))
-
-		frappe.db.set_value("WooCommerce Server", SERVER, "enabled", 1)
-		frappe.db.delete("WooCommerce Server Customer Field", {"parent": SERVER})
-		frappe.clear_document_cache("WooCommerce Server", SERVER)
-		frappe.db.set_value("Sales Order", name, "woocommerce_sync_issue", None)
-
-		load = self.run_patch()
-
-		self.assertIn("reads no tax ID", self.get(name, "woocommerce_sync_issue"))
-		self.assertFalse([call for call in load.call_args_list if call.args[0] == SERVER])
 
 
 class TestStaleFormKeepsTheFlag(SalesOrderCase):
@@ -989,8 +810,7 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		self.assertEqual(sync.sales_order.name, name)
 
 	def test_a_tax_id_taken_away_is_flagged(self):
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", NIP)
+		name = self.make_sales_order(self.firm, tax_id=NIP)
 
 		self.pull(name, tax_id=None)
 
@@ -1003,8 +823,7 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		# Amended for the Customer of the order's tax ID, or of none, with the tax ID it copied
 		for customer, made_with, tax_id, kept in ((self.firm, "", NIP, NIP), (self.person, NIP, None, "")):
 			with self.subTest(customer=customer):
-				name = self.make_sales_order(customer, woocommerce_id=f"moved-{customer}")
-				frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", made_with)
+				name = self.make_sales_order(customer, woocommerce_id=f"moved-{customer}", tax_id=made_with)
 
 				self.pull(name, tax_id=tax_id)
 
@@ -1079,10 +898,7 @@ class TestFollowTaxIdChange(SalesOrderCase):
 
 	def test_a_nip_typed_by_mistake_stays_off_the_customer_a_person_picked(self):
 		# The sync made the order a company's; a person amended it for the buyer, who has no company
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value(
-			"Sales Order", name, {"woocommerce_tax_id": NIP, "woocommerce_tax_id_followed": NIP}
-		)
+		name = self.make_sales_order(self.firm, tax_id=NIP)
 		amendment = self.amend_for(name, self.person)
 		self.assertEqual(
 			frappe.db.get_value(
@@ -1105,17 +921,6 @@ class TestFollowTaxIdChange(SalesOrderCase):
 		# Another tax ID on the order is followed again
 		self.pull(amendment, tax_id=OTHER_NIP)
 		self.assertEqual(self.customer(self.person).tax_id, OTHER_NIP)
-
-	def test_a_sales_order_made_before_the_record_was_kept_is_amended_so_too(self):
-		# Nothing in woocommerce_tax_id_followed: the tax ID it was made with stands in for it
-		name = self.make_sales_order(self.firm)
-		frappe.db.set_value("Sales Order", name, "woocommerce_tax_id", NIP)
-		amendment = self.amend_for(name, self.person)
-
-		self.pull(amendment, tax_id=NIP)
-
-		self.assertEqual(self.sales_order(amendment).customer, self.person)
-		self.assertIsNone(self.customer(self.person).tax_id)
 
 	def test_a_tax_id_changed_twice_is_followed_each_time(self):
 		name = self.make_sales_order(self.person)

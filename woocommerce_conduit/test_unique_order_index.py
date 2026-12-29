@@ -1,15 +1,11 @@
 from unittest.mock import patch
 
 import frappe
-from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
-from woocommerce_conduit import unique_order_index
 from woocommerce_conduit.unique_order_index import (
 	COLUMN,
 	ensure_unique_order_index,
-	find_duplicates,
-	get_duplicates_message,
 	has_index,
 	validate_one_sales_order_per_order,
 )
@@ -83,39 +79,6 @@ class TestUniqueOrderIndex(IntegrationTestCase):
 		with patch.object(frappe.db, "sql_ddl") as sql_ddl:
 			ensure_unique_order_index()
 		sql_ddl.assert_not_called()
-
-	def test_duplicates_stop_the_migrate_and_are_named(self):
-		duplicates = [
-			_dict(woocommerce_server=SERVER, woocommerce_id="12", sales_orders="SO-1, SO-2"),
-			_dict(woocommerce_server="two.example.com", woocommerce_id="7", sales_orders="SO-3, SO-4"),
-		]
-		with (
-			patch.object(unique_order_index, "has_index", return_value=False),
-			patch.object(unique_order_index, "find_duplicates", return_value=duplicates),
-			patch.object(frappe.db, "sql_ddl") as sql_ddl,
-			self.assertRaises(frappe.ValidationError) as refused,
-		):
-			ensure_unique_order_index()
-		sql_ddl.assert_not_called()
-		message = str(refused.exception)
-		self.assertIn(f"order 12 of {SERVER}: SO-1, SO-2", message)
-		self.assertIn("order 7 of two.example.com: SO-3, SO-4", message)
-
-	def test_many_duplicates_are_counted(self):
-		duplicates = [
-			_dict(woocommerce_server=SERVER, woocommerce_id=str(i), sales_orders=f"A-{i}, B-{i}")
-			for i in range(25)
-		]
-		message = get_duplicates_message(duplicates)
-		self.assertIn("order 19 of", message)
-		self.assertNotIn("order 20 of", message)
-		self.assertIn("and 5 more", message)
-
-	def test_cancelled_ones_are_no_duplicates(self):
-		self.insert("_T-SO-1", docstatus=2)
-		self.insert("_T-SO-2", docstatus=2)
-		self.insert("_T-SO-3")
-		self.assertEqual(find_duplicates(), [])
 
 	def test_a_person_is_told_which_sales_order_the_order_has(self):
 		self.insert("_T-SO-1")

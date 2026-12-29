@@ -1,7 +1,6 @@
 # Copyright (c) 2026, Karol Parzonka and Contributors
 # See license.txt
 
-import json
 from unittest.mock import patch
 
 import frappe
@@ -9,13 +8,11 @@ from frappe import _dict
 from frappe.core.doctype.deleted_document.deleted_document import restore
 from frappe.tests import IntegrationTestCase
 
-from woocommerce_conduit.patches.v1 import record_deleted_orders
 from woocommerce_conduit.tasks import order_import, sync_sales_orders
 from woocommerce_conduit.tasks.deleted_orders import (
 	DELETED_ORDER_DOCTYPE,
 	forget_deleted_order,
 	is_deleted_order,
-	leave_out_deleted,
 	make_sales_order_again,
 	record_deleted_sales_order,
 )
@@ -103,38 +100,6 @@ class TestRecordingDeletions(DeletedOrderCase):
 
 		self.assertFalse(is_deleted_order(ORDER))
 
-	def test_deletions_from_before_are_kept_from_deleted_documents(self):
-		def deleted_document(name, woocommerce_id, restored=0):
-			frappe.get_doc(
-				{
-					"doctype": "Deleted Document",
-					"deleted_doctype": "Sales Order",
-					"deleted_name": name,
-					"restored": restored,
-					"data": json.dumps(
-						{
-							"name": name,
-							"woocommerce_server": SERVER,
-							"woocommerce_id": woocommerce_id,
-							"po_no": f"10{woocommerce_id}",
-							"customer": "_Test WC Ann",
-						}
-					),
-				}
-			).insert(ignore_permissions=True)
-
-		deleted_document("_Test WC SO 4", "54")
-		# Made again since, and restored
-		deleted_document("_Test WC SO 5", "55")
-		insert_sales_order("_Test WC SO 5-again", "55")
-		deleted_document("_Test WC SO 6", "56", restored=1)
-
-		record_deleted_orders.execute()
-		record_deleted_orders.execute()
-
-		self.assertEqual(frappe.get_all(DELETED_ORDER_DOCTYPE, pluck="name"), [f"{SERVER}~54"])
-		self.assertEqual(frappe.db.get_value(DELETED_ORDER_DOCTYPE, f"{SERVER}~54", "order_number"), "1054")
-
 
 class TestSyncLeavesThemOut(DeletedOrderCase):
 	def setUp(self):
@@ -173,9 +138,7 @@ class TestSyncLeavesThemOut(DeletedOrderCase):
 			sync.sync_wc_order_with_erpnext_order()
 
 	def test_the_retry_the_imports_and_their_notices_leave_it_out(self):
-		names = [ORDER, f"{SERVER}~52"]
-		self.assertEqual(leave_out_imported(SERVER, names), [f"{SERVER}~52"])
-		self.assertEqual(leave_out_deleted(names), [f"{SERVER}~52"])
+		self.assertEqual(leave_out_imported(SERVER, [ORDER, f"{SERVER}~52"]), [f"{SERVER}~52"])
 
 	def test_an_order_import_skips_it(self):
 		importer = make_importer(wc_order=_dict(name=ORDER, woocommerce_id="51", status="completed"))

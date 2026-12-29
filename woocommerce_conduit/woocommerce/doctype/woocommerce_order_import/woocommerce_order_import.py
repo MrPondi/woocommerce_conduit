@@ -73,8 +73,8 @@ class WooCommerceOrderImport(Document):
 	# end: auto-generated types
 
 	def before_insert(self):
-		# A patch brings the rows it moves, and tests build their own without calling the shop
-		if self.payment_method_map or frappe.in_test or frappe.flags.in_patch:
+		# Tests build their own rows without calling the shop
+		if self.payment_method_map or frappe.in_test:
 			return
 		self.add_payment_methods()
 

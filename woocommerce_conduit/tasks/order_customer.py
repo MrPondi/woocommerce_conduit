@@ -151,8 +151,8 @@ NO_TAX_ID_KEY = "-"
 def tax_id_key(tax_id) -> str:
 	"""
 	A tax ID as the order tax ID a pull dealt with is kept and compared (FOLLOWED_FIELD): normalised, as a valid
-	one (clean_tax_id), else NO_TAX_ID_KEY. A Sales Order's woocommerce_tax_id may hold one as it was typed,
-	before the sync took only a valid one.
+	one (clean_tax_id), else NO_TAX_ID_KEY. A Sales Order's woocommerce_tax_id may hold a number as it was
+	typed, that of a company outside the EU (company_customer.get_company_tax_id).
 	"""
 	return normalise_tax_id(clean_tax_id(tax_id)) or NO_TAX_ID_KEY
 
@@ -314,10 +314,9 @@ def find_customer_by_account(woocommerce_server: str, identifier: str) -> str | 
 	"""
 	The enabled Customer without a tax ID whose row names the account in the shop: its username, or its email
 	when the shop no longer has the account. A disabled one is passed over, as ERPNext refuses a Sales Order for
-	it: the order then goes to the Customer of its email, or a new one. A merge moves the merged Customer's rows to the one it keeps, so the
-	account's orders go there rather than to a new one. A Customer with a tax ID is a company's, which only the
-	tax ID finds, though it may have the account's row: made by an order of the account before the sync kept them
-	apart, or by a merge.
+	it: the order then goes to the Customer of its email, or a new one. A merge moves the merged Customer's rows
+	to the one it keeps, so the account's orders go there rather than to a new one. A Customer with a tax ID is
+	a company's, which only the tax ID finds, though it may have the account's row, by a merge say.
 	"""
 	row = frappe.qb.DocType(SHOP_ROW_DOCTYPE)
 	customer = frappe.qb.DocType("Customer")
@@ -428,23 +427,35 @@ def get_order_data(order) -> dict:
 	return WooCommerceOrder.deserialize_attributes_of_type_dict_or_list(data)
 
 
+def get_customers_with_tax_id(tax_id: str | None, **filters) -> list[str]:
+	"""
+	The Customers with this tax ID, however either of them is written, the oldest first
+	"""
+	key = normalise_tax_id(tax_id)
+	customers = frappe.get_all(
+		"Customer",
+		filters={"tax_id": ["is", "set"], **filters},
+		fields=["name", "tax_id"],
+		order_by="creation asc",
+	)
+	return [row.name for row in customers if normalise_tax_id(row.tax_id) == key]
+
+
+def reads_tax_id(wc_server) -> bool:
+	"""
+	Whether the server's Customer Field Map reads a tax ID, without which the sync never knows one
+	"""
+	return any(get_target_fieldname(row) == "tax_id" for row in wc_server.get("customer_field_map") or [])
+
+
 def find_customer_by_tax_id(woocommerce_server: str, tax_id: str | None) -> str | None:
 	"""
 	The oldest enabled Customer with this tax ID, however either of them is written, one of the order's shop
 	first: a tax ID names one company, in every shop and offline
 	"""
-	key = normalise_tax_id(tax_id)
-	if not key:
+	if not normalise_tax_id(tax_id):
 		return None
-	customers = frappe.get_all(
-		"Customer",
-		filters={"disabled": 0, "tax_id": ["is", "set"]},
-		fields=["name", "tax_id"],
-		order_by="creation asc",
-	)
-	return get_shop_first(
-		[row.name for row in customers if normalise_tax_id(row.tax_id) == key], woocommerce_server
-	)
+	return get_shop_first(get_customers_with_tax_id(tax_id, disabled=0), woocommerce_server)
 
 
 def find_customer_by_email(woocommerce_server: str, email: str | None) -> str | None:
@@ -619,6 +630,27 @@ def create_contact(person, address: str, customer: Customer, is_primary_contact=
 	return contact.name
 
 
+def get_contact_fields(contact: str) -> dict:
+	"""
+	A Contact on a Sales Order, as ERPNext fills it in
+	"""
+	return (
+		frappe.db.get_value(
+			"Contact",
+			contact,
+			[
+				"name as contact_person",
+				"full_name as contact_display",
+				"email_id as contact_email",
+				"mobile_no as contact_mobile",
+				"phone as contact_phone",
+			],
+			as_dict=True,
+		)
+		or {}
+	)
+
+
 class SalesOrderCustomerMixin:
 	"""
 	The Customer of a new Sales Order, and the Address and Contact of its order, which the Sales Order links
@@ -639,6 +671,7 @@ class SalesOrderCustomerMixin:
 	recipient_contact: str | None
 	# Takes a lock until the sync of the order is done (SynchroniseSalesOrder.hold_lock)
 	hold_lock: Callable[[str], None]
+	get_wc_server: Callable[[], WooCommerceServer]
 
 	def create_or_link_customer_and_address(self) -> str | None:
 		"""
@@ -794,22 +827,17 @@ class SalesOrderCustomerMixin:
 	def get_tax_id_change(self, sales_order) -> str | None:
 		"""
 		What to flag on the Sales Order of an order seen before, when the tax ID the order gives now isn't the one
-		its Sales Order was made with (woocommerce_tax_id): the buyer asked for a company's invoice after placing
-		it, say, and the shop's staff added its tax ID, or took it away. The Sales Order keeps its Customer, as
-		whose order it is for a person to say, so it is flagged for them. None when it is the same, or when the
-		server's Customer Field Map reads no tax ID, as then the sync never knew it. A tax ID the buyer typed
-		that isn't one (clean_tax_id) is flagged as when the Sales Order was made.
+		its Sales Order was made with (woocommerce_tax_id), unless the pull can follow the change
+		(customer_tax_id.follow_tax_id_change). None when it is the same, or when the server's Customer Field Map
+		reads no tax ID, as then the sync never knew it. A tax ID the buyer typed that isn't one (clean_tax_id) is
+		flagged as when the Sales Order was made.
 		"""
-		order = self.woocommerce_order
-		wc_server = frappe.get_cached_doc("WooCommerce Server", order.woocommerce_server)
-		if not any(
-			get_target_fieldname(row) == "tax_id" for row in wc_server.get("customer_field_map") or []
-		):
+		if not reads_tax_id(self.get_wc_server()):
 			return None
 		values, typed = self.get_customer_values()
 		tax_id = cstr(values.get("tax_id"))
 		made_with = cstr(sales_order.get("woocommerce_tax_id")).strip()
-		# Kept as it was typed before the sync took only a valid one
+		# As it was typed for a company outside the EU, which no order's valid one matches (tax_id_key)
 		if normalise_tax_id(tax_id) != normalise_tax_id(clean_tax_id(made_with)):
 			return _(
 				"The order's tax ID is now {0}, but the Sales Order was made with {1} for Customer {2}: check who"
@@ -825,8 +853,7 @@ class SalesOrderCustomerMixin:
 		keeps in the order's meta data, say
 		"""
 		order = self.woocommerce_order
-		wc_server: WooCommerceServer = frappe.get_cached_doc("WooCommerce Server", order.woocommerce_server)  # type: ignore
-		field_map = wc_server.get("customer_field_map") or []
+		field_map = self.get_wc_server().get("customer_field_map") or []
 		if not field_map:
 			return {}
 		return get_mapped_values(field_map, get_order_data(order), frappe.get_meta("Customer"), order.name)
@@ -1072,19 +1099,5 @@ class SalesOrderCustomerMixin:
 		sales_order.customer_address = self.billing_address
 		sales_order.shipping_address_name = self.shipping_address
 		sales_order.woocommerce_recipient_contact = self.recipient_contact
-		if not self.contact:
-			return
-		# As ERPNext fills them in for a Contact
-		contact_fields = frappe.db.get_value(
-			"Contact",
-			self.contact,
-			[
-				"name as contact_person",
-				"full_name as contact_display",
-				"email_id as contact_email",
-				"mobile_no as contact_mobile",
-				"phone as contact_phone",
-			],
-			as_dict=True,
-		)
-		sales_order.update(contact_fields or {})
+		if self.contact:
+			sales_order.update(get_contact_fields(self.contact))

@@ -391,7 +391,6 @@ class TestWooCommerceServer(IntegrationTestCase):
 
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(kwargs["woocommerce_server"], "shop.example.com")
-		self.assertEqual(kwargs["since"], "2026-10-30 09:00:00")
 		self.assertEqual(kwargs["job_id"], "woocommerce_paused_orders::shop.example.com")
 		self.assertTrue(kwargs["enqueue_after_commit"])
 		# Kept until the job has listed the orders, so the hourly sync tries again when it fails

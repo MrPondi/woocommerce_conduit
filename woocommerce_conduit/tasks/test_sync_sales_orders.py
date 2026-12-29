@@ -721,7 +721,7 @@ class TestIntegrationsSwitch(IntegrationTestCase):
 		with in_test, conf, patch.object(frappe, "enqueue") as enqueue:
 			enqueue_sales_order_sync(woocommerce_order_name=f"{SERVER}~12")
 			sync_woocommerce_orders_modified_since()
-			sync_paused_orders(SERVER, "2026-10-30 10:00:00")
+			sync_paused_orders(SERVER)
 		enqueue.assert_not_called()
 
 	def test_a_job_queued_before_does_nothing(self):
@@ -802,7 +802,7 @@ class TestPausedSync(IntegrationTestCase):
 		):
 			sync.run()
 
-	def sync_paused_orders(self, since="2026-10-30 09:00:00", kept=None, paused=False):
+	def sync_paused_orders(self, kept="2026-10-30 09:00:00", paused=False):
 		"""
 		Run the job enqueued when SERVER was unpaused, with the date of the pause the server keeps
 		"""
@@ -816,11 +816,11 @@ class TestPausedSync(IntegrationTestCase):
 			patch.object(sync_sales_orders, "get_statuses_to_sync", return_value=["pending"]),
 			patch.object(sync_sales_orders, "enqueue_sales_order_sync") as enqueue,
 		):
-			sync_sales_orders.sync_paused_orders(SERVER, since=since)
+			sync_sales_orders.sync_paused_orders(SERVER)
 		return get_names, enqueue, set_value
 
 	def test_unpausing_syncs_the_orders_of_that_server(self):
-		get_names, enqueue, _set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00")
+		get_names, enqueue, _set_value = self.sync_paused_orders()
 
 		self.assertEqual(get_names.call_args.kwargs["date_time_from"], "2026-10-30 09:00:00")
 		# Only that server is read, so the other shops' orders don't count against the limit of a sync
@@ -831,7 +831,7 @@ class TestPausedSync(IntegrationTestCase):
 		)
 
 	def test_the_date_of_the_pause_is_cleared_once_the_orders_are_listed(self):
-		_get_names, _enqueue, set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00")
+		_get_names, _enqueue, set_value = self.sync_paused_orders()
 
 		# Only while it is the date listed from, and the server isn't paused again
 		set_value.assert_called_once_with(
@@ -854,32 +854,25 @@ class TestPausedSync(IntegrationTestCase):
 			patch.object(sync_sales_orders, "get_statuses_to_sync", return_value=["pending"]),
 			self.assertRaises(ConnectionError),
 		):
-			sync_sales_orders.sync_paused_orders(SERVER, since="2026-10-30 09:00:00")
+			sync_sales_orders.sync_paused_orders(SERVER)
 		set_value.assert_not_called()
 
-	def test_the_date_the_server_keeps_wins(self):
-		# Paused again and unpaused before a job listed the orders: the earlier date is the one kept
-		get_names, _enqueue, _set_value = self.sync_paused_orders(
-			since="2026-11-02 09:00:00", kept="2026-10-30 09:00:00"
-		)
-		self.assertEqual(get_names.call_args.kwargs["date_time_from"], "2026-10-30 09:00:00")
-
 	def test_a_server_paused_again_waits_for_its_next_unpausing(self):
-		get_names, enqueue, set_value = self.sync_paused_orders(kept="2026-10-30 09:00:00", paused=True)
+		get_names, enqueue, set_value = self.sync_paused_orders(paused=True)
 
 		get_names.assert_not_called()
 		enqueue.assert_not_called()
 		set_value.assert_not_called()
 
 	def test_unpausing_without_a_date_does_not_sync_the_whole_shop(self):
-		get_names, enqueue, set_value = self.sync_paused_orders(since=None, kept=None)
+		get_names, enqueue, set_value = self.sync_paused_orders(kept=None)
 
 		get_names.assert_not_called()
 		enqueue.assert_not_called()
 		set_value.assert_not_called()
 
 	def test_the_hourly_sync_tries_again_where_the_orders_werent_listed(self):
-		servers = [_dict(name=SERVER, order_sync_paused_since="2026-10-30 09:00:00")]
+		servers = [SERVER]
 		with (
 			patch.object(frappe, "get_all", return_value=servers) as get_all,
 			patch.object(tasks_sync, "get_job_status", return_value=None),
@@ -897,10 +890,10 @@ class TestPausedSync(IntegrationTestCase):
 		)
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(kwargs["job_id"], f"woocommerce_paused_orders::{SERVER}")
-		self.assertEqual((kwargs["woocommerce_server"], kwargs["since"]), (SERVER, "2026-10-30 09:00:00"))
+		self.assertEqual(kwargs["woocommerce_server"], SERVER)
 
 	def test_a_waiting_job_isnt_queued_again(self):
-		servers = [_dict(name=SERVER, order_sync_paused_since="2026-10-30 09:00:00")]
+		servers = [SERVER]
 		with (
 			patch.object(frappe, "get_all", return_value=servers),
 			patch.object(tasks_sync, "get_job_status", return_value=JobStatus.QUEUED),
@@ -2193,29 +2186,6 @@ class TestCheckedSyncIssue(IntegrationTestCase):
 		# The check finds the writers it is meant for
 		self.assertIn("create_sales_order", writers)
 		self.assertIn("get_flag_values", writers)
-
-	def test_older_flags_not_dealt_with_hold_the_invoice(self):
-		from woocommerce_conduit.patches.v1 import classify_sync_issues
-
-		frappe.db.set_value("Sales Order", self.name, "woocommerce_finance_issue", 0)
-		checked = "WC-TEST-FLAGGED-2"
-		frappe.get_doc(
-			{
-				"doctype": "Sales Order",
-				"name": checked,
-				"docstatus": 1,
-				"woocommerce_server": SERVER,
-				"woocommerce_id": "13",
-				"woocommerce_sync_issue": "Totals differ",
-				"woocommerce_sync_issue_checked_on": "2026-11-01 10:00:00",
-			}
-		).db_insert()
-
-		with patch.object(classify_sync_issues, "create_custom_fields"):
-			classify_sync_issues.execute()
-
-		self.assertTrue(self.holds_invoice())
-		self.assertEqual(frappe.db.get_value("Sales Order", checked, "woocommerce_finance_issue"), 0)
 
 
 class TestComebacks(IntegrationTestCase):
