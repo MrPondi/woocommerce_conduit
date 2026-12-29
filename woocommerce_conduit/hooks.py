@@ -134,6 +134,18 @@ doc_events = {
 # as WooCommerce has it (HTML-escaped text is unescaped afterwards), the row, and the record the path ran
 # on. It returns the value to set, or None to leave the field as it is.
 
+# Who a Polish NIP belongs to, for turning a Customer into a company and checking a company's order. Declare in
+# the app that knows the registries:
+#
+# woocommerce_company_registry = ["polish_app.registry.look_up"]
+#
+# def look_up(nip: str) -> dict | None:
+# 	return {"status": "found", "source": "GUS", "name": ..., "address_line1": ..., "pincode": ...,
+# 		"city": ..., "territory": ...}
+#
+# `status` is found, not_found or unavailable (company_registry.py). Return None to leave it to the next
+# method. It runs in web requests and order syncs, so keep its timeouts short.
+
 # Scheduled Tasks
 # ---------------
 

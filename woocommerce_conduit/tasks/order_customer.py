@@ -41,6 +41,7 @@ from frappe.contacts.doctype.contact.contact import Contact
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, cstr, validate_phone_number
 
+from woocommerce_conduit.company_registry import get_registry_issues, look_up_company
 from woocommerce_conduit.tasks.field_map import get_mapped_values, get_target_fieldname
 from woocommerce_conduit.tasks.sync import is_transient_error
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import (
@@ -279,6 +280,13 @@ def get_country_code(country: str | None) -> str | None:
 	"""
 	code = frappe.get_cached_value("Country", country, "code") if country else None
 	return cstr(code).upper() or None
+
+
+def get_territory(name: str | None) -> str | None:
+	"""
+	The Territory a registry names, when the site has it
+	"""
+	return name if name and frappe.db.exists("Territory", name) else None
 
 
 def get_shop_first(names: list[str], woocommerce_server: str) -> str | None:
@@ -745,6 +753,8 @@ class SalesOrderCustomerMixin:
 			updates["customer_primary_contact"] = self.contact
 		if updates or rows:
 			self.update_customer(updates, rows)
+		if buyer.tax_id:
+			self.customer_issues += get_registry_issues(buyer.tax_id, buyer, billing)
 
 		return self.customer.name
 
@@ -850,7 +860,12 @@ class SalesOrderCustomerMixin:
 			},
 		)
 		customer.customer_name = buyer.name
-		customer.customer_type = "Company" if buyer.company else "Individual"
+		# A company has a tax ID: a company name alone makes none
+		customer.customer_type = "Company" if buyer.tax_id else "Individual"
+		if buyer.tax_id:
+			company = look_up_company(buyer.tax_id) or {}
+			if territory := get_territory(company.get("territory")):
+				customer.territory = territory
 		if avatar_url:
 			customer.image = avatar_url
 		customer.flags.ignore_mandatory = True

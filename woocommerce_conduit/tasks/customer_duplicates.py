@@ -181,6 +181,7 @@ def add_possible_duplicates(doc, method=None):
 	Customer onload: the Customers that may be the same buyer, which the form's Possible Duplicates field lists
 	for a person to review
 	"""
+	doc.set_onload("woocommerce_saved", {"customer_type": doc.customer_type, "tax_id": doc.tax_id})
 	if doc.is_new() or doc.disabled:
 		return
 	doc.set_onload("woocommerce_duplicates", get_possible_duplicates(doc.name))
