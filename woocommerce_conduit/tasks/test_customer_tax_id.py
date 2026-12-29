@@ -518,7 +518,7 @@ class TestConvertRealSalesOrders(SalesOrderCase):
 
 class TestStatusStepOfARealSalesOrder(SalesOrderCase):
 	"""
-	What the shop's new status does to a real Sales Order, when Frappe refuses it (review R-04). Here for the
+	What the shop's new status does to a real Sales Order, when Frappe refuses it. Here for the
 	real Sales Orders these tests make.
 	"""
 
@@ -610,7 +610,7 @@ class TestStaleFormKeepsTheFlag(SalesOrderCase):
 
 class TestFollowTaxIdChange(SalesOrderCase):
 	"""
-	A tax ID added or changed in the shop after the Sales Order was made, which a pull follows (review R-11)
+	A tax ID added or changed in the shop after the Sales Order was made, which a pull follows
 	"""
 
 	def setUp(self):
@@ -991,7 +991,7 @@ class TestFollowTaxIdChange(SalesOrderCase):
 
 class TestTaxIdLock(SalesOrderCase):
 	"""
-	The lock of a tax ID a pull may follow is taken before the pull writes anything (review R-11)
+	The lock of a tax ID a pull may follow is taken before the pull writes anything
 	"""
 
 	def lock_taken(self, tax_id, **values) -> list:

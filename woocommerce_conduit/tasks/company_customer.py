@@ -308,6 +308,9 @@ def convert(doc, company_name: str, orders: list[str], commit: bool = False) -> 
 	`commit` is for a caller with nothing of its own to commit, the form, as for run_locked: once it holds the
 	locks, it commits, to read what a sync that held them committed, and commits the conversion before it lets
 	them go, so a sync that waits for it sees the company.
+
+	Known gap, as give_customer_tax_id's: no lock of the account or email is held, so a private order synced at
+	that very moment can land on the Customer.
 	"""
 	with ExitStack() as held_locks:
 		for lock_name in get_conversion_locks(doc, orders):

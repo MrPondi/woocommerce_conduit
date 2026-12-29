@@ -2278,7 +2278,7 @@ class TestComebacks(IntegrationTestCase):
 		]
 		self.assertIn("Item MUG is disabled", flag["woocommerce_sync_issue"])
 		self.assertEqual(flag["woocommerce_finance_issue"], 1)
-		# Counted by the Sync Issues card while the order is back (review R-08)
+		# Counted by the Sync Issues card while the order is back
 		self.cancelled.db_set.assert_called_with(BACK_IN_SHOP_FIELD, 1, update_modified=False)
 		# Flagged without its status being pushed back
 		self.assertTrue(self.cancelled.flags.created_by_sync)

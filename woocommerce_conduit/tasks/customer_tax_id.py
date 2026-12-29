@@ -404,6 +404,10 @@ def give_customer_tax_id(sync, tax_id: str, before) -> None:
 	(follow_tax_id_change), so it is the company's now. The Sales Order takes the tax ID, and the Customer's
 	name and tax ID that ERPNext fetches onto it, and is noted, without holding the invoice. Its rows of the
 	shops stay, which the account's lookup doesn't find it by any more, as it has a tax ID.
+
+	Known gap: only the new tax ID's lock is held, not the account's or email's, so a private order of the same
+	account synced at that very moment can land on the Customer. Its invoice then waits for a person, as
+	polish_payments sees an order without a tax ID on a company.
 	"""
 	sales_order = sync.sales_order
 	company = cstr(get_address_data(sync.woocommerce_order, "billing").get("company")).strip()

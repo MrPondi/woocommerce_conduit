@@ -8,7 +8,7 @@ amends, replaces it, as `amend_sales_order` and the form's Amend do. MariaDB has
 generated column (`woocommerce_order_key`) holds `{server}~{id}` for a Sales Order of an order that isn't
 cancelled, and NULL for a cancelled one or one of no order, and a unique index is on it: NULLs never clash. The
 column isn't a field of the doctype, so Frappe never writes it, and the database keeps it whatever writes the
-Sales Order.
+Sales Order. Frappe's trim-tables leaves a generated column alone, and a backup restores it.
 
 A person who amends a cancelled Sales Order, or makes one with the order's fields, while the order has another
 gets a message naming it (`validate_one_sales_order_per_order`, a Sales Order validate hook), rather than the
