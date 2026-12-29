@@ -1,7 +1,7 @@
 name: App lint
 
 # An app's linters: its pre-commit hooks and Frappe's Semgrep rules on a pull request, and pip-audit of its
-# dependencies on every run. An app's linter.yml calls it (.github/shared-ci/callers/<app>/linter.yml).
+# dependencies on every run. An app's linter.yml calls it.
 
 on:
   workflow_call:
