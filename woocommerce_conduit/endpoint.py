@@ -57,10 +57,10 @@ def validate_request() -> tuple[WooCommerceServer | None, Response | None]:
 
 # Open to guests, as webhooks come without a login. Only a signed one gets past validate_request.
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
-def order_created(*args, **kwargs):
+def receive_order(*args, **kwargs):
 	"""
 	Accepts payload data from the WooCommerce "Order created", "Order updated", "Order deleted" and
-	"Order restored" webhooks. The name is that of the first, and part of the delivery URL.
+	"Order restored" webhooks. The name is part of the delivery URL, which the shop keeps.
 	"""
 	data = frappe.request.data if frappe.request else None
 	if not data:

@@ -787,9 +787,15 @@ class SalesOrderCustomerMixin:
 		if updates or rows:
 			self.update_customer(updates, rows)
 		if buyer.tax_id:
-			self.customer_issues += get_registry_issues(buyer.tax_id, buyer, billing)
+			self.customer_issues += self.check_registry(buyer, billing)
 
 		return self.customer.name
+
+	def check_registry(self, buyer, billing: dict) -> list[str]:
+		"""
+		What to flag on the Sales Order of a company's order, by the registries (get_registry_issues)
+		"""
+		return get_registry_issues(buyer.tax_id, buyer, billing)
 
 	def get_missing_rows(self, buyer, account: str | None) -> list[dict]:
 		"""

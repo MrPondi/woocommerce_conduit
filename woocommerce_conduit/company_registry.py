@@ -6,7 +6,8 @@ Polish registries, which registers a method under the `woocommerce_company_regis
 
 A lookup gives a dict with `status` (FOUND, NOT_FOUND or UNAVAILABLE), `source` (the registry's name) and, when
 found, `name`, `address_line1`, `pincode`, `city` and `territory` (a Territory's name), each empty when the
-registry doesn't say. None means no registry knows this kind of number, so there is nothing to check.
+registry doesn't say, and `ended`, the day the company closed, when it has. None means no registry knows this
+kind of number, so there is nothing to check.
 """
 
 import re
@@ -14,7 +15,7 @@ import re
 import frappe
 import requests
 from frappe import _
-from frappe.utils import cstr
+from frappe.utils import cstr, format_date
 
 from woocommerce_conduit.integrations import integrations_live
 
@@ -26,6 +27,11 @@ TIMEOUT = 15
 CACHE_KEY = "woocommerce_company_registry::"
 # A registry limits its requests (the Ministry of Finance's: 100 searches a day)
 CACHE_SECONDS = 24 * 60 * 60
+# Any other answer is kept only while the order that asked is synced, which reads it more than once: a registry
+# that is down would be waited for each time, with the order's and the buyer's locks held
+OTHER_ANSWER_CACHE_SECONDS = 60
+# VIES's code of a state whose VAT numbers are typed with another too
+VIES_COUNTRY_CODES = {"GR": "EL"}
 EU_TERRITORY = "EU"
 
 # Words that say what kind of company it is, or are part of a street's prefix, which buyers write every which way
@@ -39,12 +45,12 @@ STREET_PREFIXES = {"ul", "al", "os", "pl", "ulica", "aleja", "osiedle", "plac"}
 def look_up_company(tax_id: str) -> dict | None:
 	"""
 	What the registries say of a valid tax ID (order_customer.clean_tax_id): the hooked apps' for a Polish NIP,
-	VIES for another EU state's number. A found one is kept for a day.
+	VIES for another EU state's number. A found one is kept for a day, any other answer for a minute.
 	"""
 	tax_id = cstr(tax_id)
 	if not tax_id:
 		return None
-	if cached := frappe.cache.get_value(CACHE_KEY + tax_id):
+	if cached := frappe.cache.get_value(CACHE_KEY + tax_id, use_local_cache=False):
 		return cached
 
 	if tax_id.isdigit():
@@ -54,8 +60,9 @@ def look_up_company(tax_id: str) -> dict | None:
 	else:
 		result = look_up_vies(tax_id)
 
-	if result and result.get("status") == FOUND:
-		frappe.cache.set_value(CACHE_KEY + tax_id, result, expires_in_sec=CACHE_SECONDS)
+	if result:
+		seconds = CACHE_SECONDS if result.get("status") == FOUND else OTHER_ANSWER_CACHE_SECONDS
+		frappe.cache.set_value(CACHE_KEY + tax_id, result, expires_in_sec=seconds)
 	return result
 
 
@@ -67,9 +74,10 @@ def look_up_vies(tax_id: str) -> dict | None:
 	if (frappe.in_test and not frappe.flags.live_test) or not integrations_live():
 		return None
 	unavailable = {"status": UNAVAILABLE, "source": "VIES"}
+	country_code = VIES_COUNTRY_CODES.get(tax_id[:2], tax_id[:2])
 	try:
 		response = requests.post(
-			VIES_URL, json={"countryCode": tax_id[:2], "vatNumber": tax_id[2:]}, timeout=TIMEOUT
+			VIES_URL, json={"countryCode": country_code, "vatNumber": tax_id[2:]}, timeout=TIMEOUT
 		)
 		response.raise_for_status()
 		body = response.json()
@@ -164,6 +172,12 @@ def get_registry_issues(tax_id: str, buyer, billing: dict) -> list[str]:
 		return [
 			_("Registry check: {0} has no company with tax ID {1}: check the buyer before invoicing").format(
 				company["source"], tax_id
+			)
+		]
+	if company.get("ended"):
+		return [
+			_("Registry check: {0} says {1} closed on {2}: check the buyer before invoicing").format(
+				company["source"], company.get("name") or tax_id, format_date(company["ended"])
 			)
 		]
 	names = [buyer.company, f"{buyer.first_name} {buyer.last_name}".strip()]

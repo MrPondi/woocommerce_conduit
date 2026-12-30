@@ -21,6 +21,7 @@ from frappe.query_builder.functions import Count
 from frappe.utils import add_days, cstr, escape_html, flt, get_datetime, getdate, strip_html
 from rq.timeouts import JobTimeoutException
 
+from woocommerce_conduit.company_registry import UNAVAILABLE, look_up_company
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
 from woocommerce_conduit.tasks.deleted_orders import get_deleted_order_ids, is_deleted_order
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
@@ -583,6 +584,21 @@ class OrderImport(SynchroniseSalesOrder):
 		# doesn't stop it.
 		self.run_locked(self.import_wc_order, while_paused=True, commit=True)
 		return self.result or ImportResult(RESULT_SKIPPED, _("Nothing was done"))
+
+	def check_registry(self, buyer, billing: dict) -> list[str]:
+		"""
+		A registry that can't be asked fails the order, so the next run of the import asks again. Flagged, as the
+		sync does, the order would be left without its invoice and payment for good. One the registry doesn't
+		bear out is flagged, for a person.
+		"""
+		company = look_up_company(buyer.tax_id)
+		if company and company["status"] == UNAVAILABLE:
+			frappe.throw(
+				_("{0} couldn't be asked about tax ID {1}. Start the import again later.").format(
+					company["source"], buyer.tax_id
+				)
+			)
+		return super().check_registry(buyer, billing)
 
 	def skip(self, message: str) -> None:
 		self.result = ImportResult(RESULT_SKIPPED, message)

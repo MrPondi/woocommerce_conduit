@@ -10,6 +10,7 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from rq.timeouts import JobTimeoutException
 
+from woocommerce_conduit import company_registry
 from woocommerce_conduit.tasks import order_import, order_lines, order_status, sync
 from woocommerce_conduit.tasks.order_import import (
 	ImportResult,
@@ -526,6 +527,23 @@ class TestImportingAnOrder(IntegrationTestCase):
 		stubs.make_invoice.assert_called_once_with(paid_at)
 		stubs.deliver.assert_not_called()
 		stubs.close.assert_called_once()
+
+	def test_an_order_whose_registry_cant_be_asked_fails_to_be_tried_again(self):
+		importer, buyer = make_importer(), _dict(tax_id="1234567883")
+		with (
+			patch.object(
+				order_import, "look_up_company", return_value={"status": "unavailable", "source": "GUS"}
+			),
+			self.assertRaisesRegex(frappe.ValidationError, "GUS"),
+		):
+			importer.check_registry(buyer, {})
+		# One the registry doesn't know is flagged, for a person
+		answer = {"status": "not_found", "source": "GUS"}
+		with (
+			patch.object(order_import, "look_up_company", return_value=answer),
+			patch.object(company_registry, "look_up_company", return_value=answer),
+		):
+			self.assertEqual(len(importer.check_registry(buyer, {})), 1)
 
 	def test_an_import_that_delivers_delivers_after_the_invoice(self):
 		order = []

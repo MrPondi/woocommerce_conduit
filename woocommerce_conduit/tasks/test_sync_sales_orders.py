@@ -2382,7 +2382,7 @@ class TestWebhook(IntegrationTestCase):
 			patch.object(frappe, "set_user") as set_user,
 			patch.object(endpoint, "enqueue_sales_order_sync") as enqueue,
 		):
-			response = endpoint.order_created()
+			response = endpoint.receive_order()
 		self.validate_request, self.set_user = validate_request, set_user
 		return response, enqueue
 

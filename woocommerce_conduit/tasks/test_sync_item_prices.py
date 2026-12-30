@@ -318,6 +318,10 @@ class TestPriceChoice(IntegrationTestCase):
 		sync = SynchroniseItemPrice(servers=[_dict(name="one.example.com")])
 		sync.sales_units = {"MUG-1": _dict(uom="Box", stock_uom="Nos", factor=12)}
 
+		sync.wc_server = _dict(sales_price_list="Sale")
+		with patch.object(frappe, "get_cached_value", return_value=1):
+			# A list whose prices don't depend on the unit
+			self.assertEqual(sync.get_sale_rate("MUG-1", _dict(price_list_rate=2.0, uom="")), 2.0)
 		self.assertEqual(sync.get_sale_rate("MUG-1", _dict(price_list_rate=2.0, uom="")), 24.0)
 		self.assertEqual(sync.get_sale_rate("MUG-1", _dict(price_list_rate=20.0, uom="Box")), 20.0)
 		self.assertEqual(sync.get_sale_rate("CUP-1", _dict(price_list_rate=2.0, uom="")), 2.0)

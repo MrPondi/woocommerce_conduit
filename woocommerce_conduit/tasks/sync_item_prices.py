@@ -474,9 +474,13 @@ class SynchroniseItemPrice:
 	def get_sale_rate(self, item_code: str, sale) -> float:
 		"""
 		The rate of a sale in the unit the product is sold in: a price of the stock UOM goes times the
-		factor when the Item sells in its Sales UOM, as ERPNext prices a Sales Order line in that UOM
+		factor when the Item sells in its Sales UOM, as ERPNext prices a Sales Order line in that UOM, unless the
+		Sales Price List is "Price Not UOM Dependent"
 		"""
 		rate = frappe.utils.flt(sale.price_list_rate)
-		if (unit := self.sales_units.get(item_code)) and sale.get("uom") != unit.uom:
-			rate *= unit.factor
-		return rate
+		unit = self.sales_units.get(item_code)
+		if not unit or sale.get("uom") == unit.uom:
+			return rate
+		if frappe.get_cached_value("Price List", self.wc_server.sales_price_list, "price_not_uom_dependent"):
+			return rate
+		return rate * unit.factor

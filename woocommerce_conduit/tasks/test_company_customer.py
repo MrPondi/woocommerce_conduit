@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
+from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
 
 from woocommerce_conduit import company_registry
 from woocommerce_conduit.company_registry import addresses_match, get_registry_issues, names_match
@@ -51,6 +52,42 @@ class TestMatching(TaxIdCase):
 			):
 				self.assertEqual(len(get_registry_issues(NIP, buyer, billing)), 1)
 
+	def test_an_order_of_a_company_that_closed_is_flagged(self):
+		buyer = frappe._dict(name="Firma Ann", company="Firma Ann", first_name="Ann", last_name="Smith")
+		closed = {**COMPANY, "ended": "2026-01-31"}
+		with patch.object(company_registry, "look_up_company", return_value=closed):
+			(issue,) = get_registry_issues(NIP, buyer, {"address_1": "Długa 1", "postcode": "30-001"})
+		self.assertIn("closed on", issue)
+
+	def test_an_answer_is_kept_and_one_that_isnt_a_company_only_for_a_minute(self):
+		for status, seconds in (("found", 24 * 60 * 60), ("not_found", 60), ("unavailable", 60)):
+			answer = {"status": status, "source": "VIES"}
+			with (
+				self.subTest(status=status),
+				patch.object(company_registry, "look_up_vies", return_value=answer) as ask,
+			):
+				frappe.cache.delete_value(company_registry.CACHE_KEY + "DE123456789")
+				# The Customer's territory and the check of the order both ask
+				for _time in range(2):
+					self.assertEqual(company_registry.look_up_company("DE123456789"), answer)
+				ask.assert_called_once()
+				ttl = frappe.cache.ttl(frappe.cache.make_key(company_registry.CACHE_KEY + "DE123456789"))
+				self.assertTrue(0 < ttl <= seconds, ttl)
+		frappe.cache.delete_value(company_registry.CACHE_KEY + "DE123456789")
+
+	def test_vies_takes_a_greek_number_under_its_own_code(self):
+		with (
+			patch.object(frappe, "in_test", False),
+			patch.object(company_registry, "integrations_live", return_value=True),
+			patch.object(company_registry.requests, "post") as post,
+		):
+			post.return_value.json.return_value = {"valid": False, "userError": "INVALID"}
+			for tax_id in ("GR123456789", "EL123456789"):
+				self.assertEqual(company_registry.look_up_vies(tax_id)["status"], "not_found")
+				self.assertEqual(
+					post.call_args.kwargs["json"], {"countryCode": "EL", "vatNumber": "123456789"}
+				)
+
 
 class TestConversion(TaxIdCase):
 	def setUp(self):
@@ -88,7 +125,10 @@ class TestConversion(TaxIdCase):
 
 		plan = plan_conversion(self.as_company())
 		self.assertEqual((plan["split"], plan["move"], plan["stay"]), (False, [order], []))
-		self.assertEqual(convert(self.as_company(), "Firma Ann", plan["move"]), self.ann)
+		with patch.object(SalesOrder, "run_method", autospec=True, side_effect=SalesOrder.run_method) as run:
+			self.assertEqual(convert(self.as_company(), "Firma Ann", plan["move"]), self.ann)
+		# What tells other apps, whose documents may name the old buyer
+		self.assertIn("woocommerce_buyer_changed", [call.args[1] for call in run.call_args_list])
 
 		self.assertEqual(
 			frappe.db.get_value("Customer", self.ann, ["customer_type", "tax_id", "customer_name"]),
