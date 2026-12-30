@@ -88,7 +88,10 @@ class TestConversion(TaxIdCase):
 
 		plan = plan_conversion(self.as_company())
 		self.assertEqual((plan["split"], plan["move"], plan["stay"]), (False, [order], []))
-		self.assertEqual(convert(self.as_company(), "Firma Ann", plan["move"]), self.ann)
+		with patch.object(SalesOrder, "run_method", autospec=True, side_effect=SalesOrder.run_method) as run:
+			self.assertEqual(convert(self.as_company(), "Firma Ann", plan["move"]), self.ann)
+		# What tells other apps, whose documents may name the old buyer
+		self.assertIn("woocommerce_buyer_changed", [call.args[1] for call in run.call_args_list])
 
 		self.assertEqual(
 			frappe.db.get_value("Customer", self.ann, ["customer_type", "tax_id", "customer_name"]),

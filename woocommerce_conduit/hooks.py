@@ -143,6 +143,12 @@ doc_events = {
 # `status` is found, not_found or unavailable (company_registry.py). Return None to leave it to the next
 # method. It runs in web requests and order syncs, so keep its timeouts short.
 
+# When a Customer made a company in place takes its open Sales Orders with it (company_customer.py), each gets its
+# name, tax ID and address without a save, and then runs the event `woocommerce_buyer_changed`. An app that made
+# something of the Sales Order with the old buyer on it can make it again:
+#
+# doc_events = {"Sales Order": {"woocommerce_buyer_changed": "my_app.orders.on_buyer_changed"}}
+
 # Scheduled Tasks
 # ---------------
 

@@ -33,7 +33,7 @@ A worker keeps the code it started with: restart bench after changing code a job
 
 ## Used by other apps
 
-Search the bench's other apps before renaming anything. polish_payments builds on the order sync, the import and `has_open_finance_issue`; prestige_garden on the stock push, the retry's state and the Number Cards, by name; polish_shipping reads the parcel's recipient (below). Extension hooks (`hooks.py`): `woocommerce_stock_values`, `woocommerce_field_transforms`, `woocommerce_company_registry`. Keep company-specific rules (supplier stock, say) out of this app: they belong behind these hooks.
+Search the bench's other apps before renaming anything. polish_payments builds on the order sync, the import and `has_open_finance_issue`; prestige_garden on the stock push, the retry's state and the Number Cards, by name; polish_shipping reads the parcel's recipient (below). Extension hooks (`hooks.py`): `woocommerce_stock_values`, `woocommerce_field_transforms`, `woocommerce_company_registry`, and the Sales Order event `woocommerce_buyer_changed`. Keep company-specific rules (supplier stock, say) out of this app: they belong behind these hooks.
 
 ## Architecture
 

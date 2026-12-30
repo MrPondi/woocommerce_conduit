@@ -248,7 +248,8 @@ def get_order_values(company, address: str | None) -> dict:
 def take_over_order(name: str, company, address: str | None) -> None:
 	"""
 	Put a Sales Order of the Customer, converted in place, on the company's details. Its order in the shop keeps
-	the tax ID it had, which a pull leaves alone (FOLLOWED_FIELD stays as it is).
+	the tax ID it had, which a pull leaves alone (FOLLOWED_FIELD stays as it is). Other apps are told, as nothing
+	is saved (hooks.py: `woocommerce_buyer_changed`).
 	"""
 	sales_order = frappe.get_doc("Sales Order", name)
 	values = get_order_values(company, address)
@@ -257,6 +258,7 @@ def take_over_order(name: str, company, address: str | None) -> None:
 	if sales_order.get("title") == sales_order.customer_name:
 		values["title"] = company.customer_name
 	sales_order.db_set(values)
+	sales_order.run_method("woocommerce_buyer_changed")
 
 
 def move_order(name: str, company, old_customer: str, address: str | None) -> str:
