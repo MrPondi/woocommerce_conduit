@@ -28,11 +28,8 @@ doctype_js = {
 # Installation
 # ------------
 
-# Make and update the custom fields of custom_fields.py, and give WooCommerce Settings the defaults of its fields
-# that have nothing stored. after_migrate runs after the patches, so a patch that needs a new field makes it
-# itself.
-after_install = "woocommerce_conduit.install.after_install"
-after_migrate = "woocommerce_conduit.install.after_migrate"
+after_install = "woocommerce_conduit.install.set_up"
+after_migrate = "woocommerce_conduit.install.set_up"
 
 # Testing
 # -------

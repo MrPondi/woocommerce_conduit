@@ -140,15 +140,10 @@ class WooCommerceServer(Document):
 
 	def autoname(self):
 		"""
-		Set name from woocommerce_server_url field
+		Named after the domain of the shop
 		"""
-		parsed_url = urlparse(self.woocommerce_server_url)
-
-		if not parsed_url.netloc and not parsed_url.scheme:
-			parsed_url = urlparse(f"https://{self.woocommerce_server_url}")
-
-		if parsed_url.netloc:
-			self.name = parsed_url.netloc
+		if url := normalise_server_url(self.woocommerce_server_url):
+			self.name = urlparse(url).netloc
 
 	def before_insert(self):
 		# A new server starts with what the core statuses mean, which the user can then change
@@ -229,7 +224,7 @@ class WooCommerceServer(Document):
 		# Imported here, as the sync imports this module
 		from woocommerce_conduit.tasks.sync_sales_orders import enqueue_paused_order_sync
 
-		enqueue_paused_order_sync(self.name, self.order_sync_paused_since, after_commit=True)
+		enqueue_paused_order_sync(self.name, after_commit=True)
 		# The sync makes no Sales Order for an order it first sees completed
 		frappe.msgprint(
 			_(
@@ -405,7 +400,7 @@ class WooCommerceServer(Document):
 		"""
 		return self.fetch_names("reports/orders/totals", "slug", "name")
 
-	def add_default_order_statuses(self) -> list[dict]:
+	def add_default_order_statuses(self) -> None:
 		"""
 		Add a row for each status that the Sales Order Status Map lacks. Rows that are there stay as they are.
 		The core statuses are known without the shop, so a shop that can't be reached isn't an error here.
@@ -416,7 +411,6 @@ class WooCommerceServer(Document):
 		)
 		for row in rows:
 			self.append("sales_order_status_map", row)
-		return rows
 
 	@frappe.whitelist()
 	def get_missing_order_status_rows(self) -> dict:
@@ -574,14 +568,12 @@ class WooCommerceServer(Document):
 				)
 		return gone
 
-	def add_missing_shipping_methods(self) -> list[dict]:
+	def add_missing_shipping_methods(self) -> None:
 		"""
 		Add a row, without a Shipping Rule, for each method of the shop's shipping zones the map lacks
 		"""
-		rows = self.get_shipping_method_rows(self.fetch_shipping_methods()[0])
-		for row in rows:
+		for row in self.get_shipping_method_rows(self.fetch_shipping_methods()[0]):
 			self.append("shipping_rule_map", row)
-		return rows
 
 	@frappe.whitelist()
 	def get_missing_shipping_method_rows(self) -> dict:
@@ -667,14 +659,12 @@ class WooCommerceServer(Document):
 			if tax_class and tax_class not in existing
 		]
 
-	def add_missing_tax_classes(self) -> list[dict]:
+	def add_missing_tax_classes(self) -> None:
 		"""
 		Add a row, without an Item Tax Template, for each tax class of the shop the map lacks
 		"""
-		rows = self.get_tax_class_rows(self.fetch_tax_classes()[0])
-		for row in rows:
+		for row in self.get_tax_class_rows(self.fetch_tax_classes()[0]):
 			self.append("tax_class_map", row)
-		return rows
 
 	@frappe.whitelist()
 	def get_missing_tax_class_rows(self) -> dict:

@@ -21,7 +21,6 @@ from frappe.utils.synchronization import filelock
 from woocommerce_conduit.company_registry import EU_TERRITORY, FOUND, addresses_match, look_up_company
 from woocommerce_conduit.tasks.customer_tax_id import (
 	amend_for_customer,
-	get_followed_key,
 	get_shop_sales_orders,
 	get_unmovable_reason,
 	name_sales_orders,
@@ -32,6 +31,8 @@ from woocommerce_conduit.tasks.order_customer import (
 	TAX_ID_PREFIX,
 	clean_tax_id,
 	get_buyer_lock_name,
+	get_contact_fields,
+	get_customers_with_tax_id,
 	get_territory,
 	normalise_tax_id,
 )
@@ -124,13 +125,7 @@ def plan_conversion(doc) -> dict | None:
 		return None
 	tax_id = get_company_tax_id(doc)
 
-	key = normalise_tax_id(tax_id)
-	others = [
-		row.name
-		for row in frappe.get_all("Customer", filters={"tax_id": ["is", "set"]}, fields=["name", "tax_id"])
-		if row.name != doc.name and normalise_tax_id(row.tax_id) == key
-	]
-	if others:
+	if others := [name for name in get_customers_with_tax_id(tax_id) if name != doc.name]:
 		frappe.throw(
 			_("Customer {0} has tax ID {1} already: its orders go to that Customer.").format(
 				", ".join(others), tax_id
@@ -253,11 +248,10 @@ def get_order_values(company, address: str | None) -> dict:
 def take_over_order(name: str, company, address: str | None) -> None:
 	"""
 	Put a Sales Order of the Customer, converted in place, on the company's details. Its order in the shop keeps
-	the tax ID it had, which a pull then leaves alone (FOLLOWED_FIELD), set before the Sales Order's changes.
+	the tax ID it had, which a pull leaves alone (FOLLOWED_FIELD stays as it is).
 	"""
 	sales_order = frappe.get_doc("Sales Order", name)
 	values = get_order_values(company, address)
-	values["woocommerce_tax_id_followed"] = get_followed_key(sales_order)
 	values["customer_name"] = company.customer_name
 	values["tax_id"] = company.tax_id
 	if sales_order.get("title") == sales_order.customer_name:
@@ -274,29 +268,14 @@ def move_order(name: str, company, old_customer: str, address: str | None) -> st
 		("Contact", sales_order.get("woocommerce_recipient_contact")),
 	):
 		link_to_customer(doctype, linked, company.name)
-	followed = get_followed_key(sales_order)
 	contact = sales_order.contact_person
 
 	def put_on_company(doc):
 		doc.customer = company.name
 		doc.update(get_order_values(company, address))
-		doc.woocommerce_tax_id_followed = followed
 		doc.title = company.customer_name
 		if contact:
-			doc.contact_person = contact
-			doc.update(
-				frappe.db.get_value(
-					"Contact",
-					contact,
-					[
-						"full_name as contact_display",
-						"email_id as contact_email",
-						"mobile_no as contact_mobile",
-						"phone as contact_phone",
-					],
-					as_dict=True,
-				)
-			)
+			doc.update(get_contact_fields(contact))
 
 	comment = _("Moved from Customer {0} to the company {1}, by cancelling {2}.").format(
 		old_customer, company.name, name
@@ -329,6 +308,9 @@ def convert(doc, company_name: str, orders: list[str], commit: bool = False) -> 
 	`commit` is for a caller with nothing of its own to commit, the form, as for run_locked: once it holds the
 	locks, it commits, to read what a sync that held them committed, and commits the conversion before it lets
 	them go, so a sync that waits for it sees the company.
+
+	Known gap, as give_customer_tax_id's: no lock of the account or email is held, so a private order synced at
+	that very moment can land on the Customer.
 	"""
 	with ExitStack() as held_locks:
 		for lock_name in get_conversion_locks(doc, orders):

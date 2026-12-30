@@ -6,29 +6,30 @@ from urllib.parse import quote
 import frappe
 from erpnext.stock.get_item_details import get_item_prices_for_stock_uom, get_price_list_rate_for
 from frappe import _, _dict, qb
-from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder import Criterion
 from frappe.query_builder.functions import IfNull
 from frappe.utils import create_batch, escape_html, flt, get_datetime, getdate, today
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.product_push import PushResult, push_to_products, throw_unpushed
+from woocommerce_conduit.tasks.product_push import (
+	ITEMS_PER_JOB,
+	PushResult,
+	get_linked_items,
+	push_to_products,
+	throw_unpushed,
+)
 from woocommerce_conduit.tasks.sync import (
-	NOTIFICATION_TYPE,
 	enqueue_after_commit_unless_queued,
 	enqueue_unless_queued,
-	get_notified_users,
 	get_sales_units,
+	name_and_count,
+	notify_system_managers,
 )
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
 )
 
-# The Items one job of the daily push takes: as many as one WooCommerce batch request takes
-ITEMS_PER_JOB = 100
-# The Items a notice of Items without a price names, the rest are counted
-MAX_ITEMS_NAMED = 20
-# The most Items the notice's link lists by name, beyond which it lists the shop's linked Items
+# The most Items the link of a notice of Items without a price lists by name, beyond which it lists the shop's linked Items
 MAX_ITEMS_LINKED = 100
 
 
@@ -129,17 +130,7 @@ def run_item_price_sync_in_background():
 		except Exception:
 			frappe.log_error("WooCommerce Error: Price List Sync", frappe.get_traceback())
 
-	# Not those whose only links are to products the shop no longer has (mark_missing_products)
-	item_codes = sorted(
-		set(
-			frappe.get_all(
-				"Item WooCommerce Server",
-				filters={"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0},
-				pluck="parent",
-			)
-		)
-	)
-	for item_codes_of_job in create_batch(item_codes, ITEMS_PER_JOB):
+	for item_codes_of_job in create_batch(get_linked_items(), ITEMS_PER_JOB):
 		frappe.enqueue(run_item_price_sync, queue="long", timeout=1800, item_codes=list(item_codes_of_job))
 
 
@@ -218,30 +209,24 @@ def notify_items_without_price(server: WooCommerceServer) -> None:
 
 def send_items_without_price_notification(server: WooCommerceServer | _dict, item_codes: list[str]) -> None:
 	"""
-	A notification in the desk's bell, without an email, that leads to the Items
+	The notification of notify_items_without_price, which leads to the Items
 	"""
-	named = ", ".join(escape_html(item_code) for item_code in item_codes[:MAX_ITEMS_NAMED])
-	if len(item_codes) > MAX_ITEMS_NAMED:
-		named += " " + _("and {0} more").format(len(item_codes) - MAX_ITEMS_NAMED)
 	if len(item_codes) <= MAX_ITEMS_LINKED:
 		link = "/app/item?name=" + quote(json.dumps(["in", item_codes], separators=(",", ":")))
 	else:
 		link = f"/app/item?woocommerce_server={quote(server.name)}"
-	enqueue_create_notification(
-		get_notified_users(),
-		{
-			"type": NOTIFICATION_TYPE,
-			"document_type": "WooCommerce Server",
-			"document_name": server.name,
-			"link": link,
-			"subject": _("Items of {0} without a price in {1}, left out of the price push: {2}").format(
-				escape_html(server.name), escape_html(server.price_list), named
-			),
-			"email_content": _(
-				"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price above 0"
-				" valid today, or untick Sync Prices and Stock on their WooCommerce connection."
-			),
-		},
+	notify_system_managers(
+		server.name,
+		link,
+		subject=_("Items of {0} without a price in {1}, left out of the price push: {2}").format(
+			escape_html(server.name),
+			escape_html(server.price_list),
+			name_and_count([escape_html(item_code) for item_code in item_codes]),
+		),
+		email_content=_(
+			"The shop goes on selling them at the last price ERPNext sent. Give them an Item Price above 0"
+			" valid today, or untick Sync Prices and Stock on their WooCommerce connection."
+		),
 	)
 
 

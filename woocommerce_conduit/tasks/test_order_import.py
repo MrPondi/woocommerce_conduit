@@ -10,7 +10,7 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 from rq.timeouts import JobTimeoutException
 
-from woocommerce_conduit.tasks import order_import, order_lines, order_status
+from woocommerce_conduit.tasks import order_import, order_lines, order_status, sync
 from woocommerce_conduit.tasks.order_import import (
 	ImportResult,
 	OrderImport,
@@ -19,7 +19,6 @@ from woocommerce_conduit.tasks.order_import import (
 	get_brought_up_key,
 	get_date_filters,
 	get_ksef_block,
-	get_notified_users,
 	get_orders_to_import,
 	import_orders,
 	list_orders_to_import,
@@ -1221,8 +1220,8 @@ class TestOrdersWaitingForAnImport(IntegrationTestCase):
 
 	def test_the_notification_leads_to_the_shops_imports_and_sends_no_email(self):
 		with (
-			patch.object(order_import, "get_notified_users", return_value=["admin@example.com"]),
-			patch.object(order_import, "enqueue_create_notification") as enqueue,
+			patch.object(sync, "get_notified_users", return_value=["admin@example.com"]),
+			patch.object(sync, "enqueue_create_notification") as enqueue,
 		):
 			send_orders_to_import_notification("a.example.com", [str(number) for number in range(1, 23)])
 
@@ -1244,4 +1243,4 @@ class TestOrdersWaitingForAnImport(IntegrationTestCase):
 
 	def test_the_system_managers_are_told_administrator_among_them(self):
 		# Administrator is left out of Frappe's lookup by role, but is the only one on a site one person set up
-		self.assertIn(frappe.db.get_value("User", "Administrator", "email"), get_notified_users())
+		self.assertIn(frappe.db.get_value("User", "Administrator", "email"), sync.get_notified_users())

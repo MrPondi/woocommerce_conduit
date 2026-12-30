@@ -11,7 +11,7 @@ from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
 from woocommerce_conduit import hooks
-from woocommerce_conduit.tasks import product_push, sync_item_prices
+from woocommerce_conduit.tasks import product_push, sync, sync_item_prices
 from woocommerce_conduit.tasks.product_push import PushResult
 from woocommerce_conduit.tasks.sync_item_prices import (
 	SynchroniseItemPrice,
@@ -649,8 +649,8 @@ class TestItemsWithoutPrice(IntegrationTestCase):
 
 	def send(self, item_codes: list[str]) -> dict:
 		with (
-			patch.object(sync_item_prices, "get_notified_users", return_value=["admin@example.com"]),
-			patch.object(sync_item_prices, "enqueue_create_notification") as enqueue,
+			patch.object(sync, "get_notified_users", return_value=["admin@example.com"]),
+			patch.object(sync, "enqueue_create_notification") as enqueue,
 		):
 			send_items_without_price_notification(self.server, item_codes)
 

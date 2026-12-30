@@ -18,6 +18,7 @@ from frappe.utils import cstr, flt
 from woocommerce_conduit.tasks.order_customer import (
 	SHOP_ROW_DOCTYPE,
 	get_addresses_linking_to,
+	get_customers_with_tax_id,
 	normalise_phone,
 	normalise_tax_id,
 )
@@ -142,11 +143,8 @@ def get_matches(customer: str) -> dict[str, set[str]]:
 				matches[other].add(PHONE)
 
 	if tax_id := normalise_tax_id(frappe.db.get_value("Customer", customer, "tax_id")):
-		for row in frappe.get_all(
-			"Customer", filters={"tax_id": ["is", "set"]}, fields=["name", "tax_id"], order_by="creation asc"
-		):
-			if normalise_tax_id(row.tax_id) == tax_id:
-				matches[row.name].add(TAX_ID)
+		for other in get_customers_with_tax_id(tax_id):
+			matches[other].add(TAX_ID)
 
 	matches.pop(customer, None)
 	return matches

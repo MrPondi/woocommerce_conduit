@@ -2,7 +2,7 @@
 
 What is still to be built in woocommerce_conduit, by area. Each entry says why it matters and where to start. Priorities follow the one shop it runs for, kosiarkiluba.pl (a 3-person company, Poland only, whose staff move their work to ERPNext): an entry marked low priority matters little there. When you find something to do later, add it here (see CLAUDE.md), and remove the entry in the commit that does it.
 
-woocommerce_fusion ([dvdl16/woocommerce_fusion](https://github.com/dvdl16/woocommerce_fusion)) has a working version of several of these. Port the idea, not the code, as the sync classes differ.
+[woocommerce_fusion](https://github.com/dvdl16/woocommerce_fusion) has a working version of several of these. Port the idea, not the code, as the sync classes differ.
 
 ## Items
 
@@ -18,7 +18,7 @@ Start at: `public/js/item.js`, `sync_item_from_woocommerce`, `SynchroniseItem.up
 
 ### Order edits after sync, both ways (before go-live)
 
-**Before go-live:** the user plans the two-way sync of order edits before kosiarkiluba.pl's orders go through ERPNext (review finding R-09, 2026-12-16).
+**Before go-live:** the user plans the two-way sync of order edits before kosiarkiluba.pl's orders go through ERPNext.
 
 What a pull writes into an existing Sales Order today (`update_sales_order` in `tasks/sync_sales_orders.py`): the order's status (and what its row of the Order Status Map does when it changes), the customer note, the payment method's title and id, the sync hash, and the lines while nothing is delivered or invoiced (`update_sales_order_items`, Update Items, flagged after that). A tax ID added or changed is followed, and one taken away flagged (`follow_tax_id_change`). Everything else of the order is read only when its Sales Order is made:
 
@@ -33,13 +33,13 @@ Start at: `update_sales_order` in `tasks/sync_sales_orders.py`, `set_customer_in
 
 ### Shipping as lines of the Sales Order
 
-**On hold:** the user put it aside on 2026-12-13. It waits on the open questions below.
+**On hold:** it waits on the points to settle below.
 
-Asked by polish_payments (its ROADMAP.md, "Changes asked of woocommerce_conduit"). Today shipping and fees are Actual charges on the freight (or fee) account, with their VAT split across the goods' rates by each rate's share (`build_charges`, `get_vat_shares`, `split_vat_by_share`), or charged by a Shipping Rule. polish_payments wants them on item lines instead: a shipping Item (a service, not stocked), one line per VAT rate of the goods, each with that rate's Item Tax Template, together what the shop charged. Then an invoice's items add up to its total, and its fiscal receipt shows the shipping and its VAT as lines. polish_payments would refuse to print an invoice that has charges.
+Asked by polish_payments. Today shipping and fees are Actual charges on the freight (or fee) account, with their VAT split across the goods' rates by each rate's share (`build_charges`, `get_vat_shares`, `split_vat_by_share`), or charged by a Shipping Rule. polish_payments wants them on item lines instead: a shipping Item (a service, not stocked), one line per VAT rate of the goods, each with that rate's Item Tax Template, together what the shop charged. Then an invoice's items add up to its total, and its fiscal receipt shows the shipping and its VAT as lines. polish_payments would refuse to print an invoice that has charges.
 
 ksef_bridge's ROADMAP.md says the opposite: shipping stays as charges, and ksef_bridge turns them into FA(3) lines itself. The two plans have to agree first.
 
-kosiarkiluba.pl's last 300 orders (read 2026-12-13):
+kosiarkiluba.pl's last 300 orders (December 2026):
 
 - one shipping line each, mostly free (DHL, InPost), 31 at 20 zł ("Kurier małe paczki"), and two typed in wp-admin;
 - no fees;
@@ -51,7 +51,6 @@ Points to settle:
 - **One Item per VAT rate,** set on the WooCommerce Server (Item Tax Template → Item), or one Item for every rate. ERPNext's Update Items takes a new row's template from its Item or Item Group (`set_order_defaults`), and the fiscal printer refuses a name it has sold at another VAT rate. Both favour one Item per rate.
 - **The Shipping Method Map and its Shipping Rules:** remove them, map each method to an Item, or keep the rules (an order with a rule keeps a charge).
 - **Fees:** as lines on the same Items, with the fee's name as the description. A negative fee would be flagged, as ERPNext refuses negative rates.
-- **Sales Orders made before:** leave them, flag the open ones, or convert those not yet invoiced.
 - **Update Items:** the shipping lines need a key, like `woocommerce_line_item_id`, so that `lines_match` and `update_sales_order_items` keep them in step when the goods change.
 
 Start at: `order_lines.py` (`set_items_in_sales_order`, `build_charges`, `update_sales_order_items`), `WooCommerceServer.get_shipping_rule`.
@@ -96,15 +95,9 @@ Start at: the `permissions` of `woocommerce_order.json`, `woocommerce_product.js
 
 ### Migrate warns while integrations_live is off
 
-A site whose config doesn't turn `integrations_live` on calls no shop, and its jobs skip with one warning a run in the app's log, which nobody reads. prestige_garden's `warn_if_off` prints a warning in the migrate's output while the switch is off. Conduit could do the same in `after_migrate`, so a production site migrated without its switch, or one whose config lost it, is noticed at once rather than when orders stop arriving.
+A site whose config doesn't turn `integrations_live` on calls no shop, and its jobs skip with one warning a run in the app's log, which nobody reads. prestige_garden's `warn_if_off` prints a warning in the migrate's output while the switch is off. Conduit could do the same after a migrate, so a production site migrated without its switch, or one whose config lost it, is noticed at once rather than when orders stop arriving.
 
-Start at: `integrations.py`, `install.after_migrate`.
-
-### Virtual doctypes load without Frappe's deprecated constructor
-
-`WooCommerceDocument.load_from_db` fills the document with `super(Document, self).__init__(record)`, which Frappe 16.54 deprecates for removal in v17 (`V17FrappeDeprecationWarning`, shown by every test that loads a WooCommerce Product or Order). Frappe's replacement is `self.init_from_dict(record)`. Switch when the pinned Frappe has it on every bench the app runs on.
-
-Start at: `load_from_db` in `woocommerce/woocommerce_api.py`, `_DocumentBase` in `frappe/model/document.py`.
+Start at: `integrations.py`, `install.set_up`.
 
 ## Testing and documentation
 
@@ -112,7 +105,7 @@ Start at: `load_from_db` in `woocommerce/woocommerce_api.py`, `_DocumentBase` in
 
 The tests mock WooCommerce, so the API behaviour the code relies on was only checked by hand, and nothing notices when a WooCommerce update changes it: that a batch answers 200 with an `error` per refused record, that `_fields` drops a batch's records, `include_meta` on lists and `products/{id}` but not on the variations list, `_fields=meta_data.key` sending no meta, the fields a variation lacks in its parent's list (`fields_not_in_variation_list`), `date_on_sale_to` kept as sent, every save moving `date_modified`, the 404 codes of `is_invalid_id`, names coming HTML-escaped, prices with a dot though the shop's separator is a comma.
 
-The stack is done: `live_tests/` (see its README) runs a shop like kosiarkiluba.pl and a bench of the pinned Frappe and ERPNext in Docker on GitHub Actions only, where Fusion runs WordPress Playground on SQLite. `woocommerce_conduit/tests/live/shop.py` has the base class (skipped without `WOOCOMMERCE_TEST_URL`, as Frappe's `--test-service` takes only its own services, and refusing a shop not named "Conduit Test Shop"), and `.github/workflows/live.yml` runs it at night when version-16 changed, weekly, and on demand. What is left:
+The stack to run them on is there ([live_tests/README.md](live_tests/README.md)), with the base class in `woocommerce_conduit/tests/live/shop.py`. What is left:
 
 - **Factories:** variable products, orders (with the attribution meta the block checkout writes, and a reservation's line without a product as `rezerwacja-luba4` makes), customers and coupons, made with a plain `woocommerce.API`, not the code under test, named with the run's id and force-deleted after (`make`). Tests call the jobs (`run_sales_order_sync`, `push_to_products`, `import_products`) rather than the hooks that enqueue them.
 - **The latest WooCommerce:** a second run of the workflow with `WOOCOMMERCE_VERSION` set to it, which says what the shop's next update breaks.

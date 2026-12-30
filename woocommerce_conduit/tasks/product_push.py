@@ -16,6 +16,8 @@ from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
 )
 
+# The Items one job of a price or stock push takes: as many as one WooCommerce batch request takes
+ITEMS_PER_JOB = WC_BATCH_LIMIT
 # The Number Card of the Items linked to products the shop no longer has
 MISSING_PRODUCTS_CARD = "WooCommerce Products Missing in the Shop"
 
@@ -158,6 +160,17 @@ def load_products(
 		except Exception:
 			frappe.log_error(error_title, f"{frappe.get_traceback()}\n\nProduct: {name}")
 	return products
+
+
+def get_linked_items(item_codes: Collection[str] | None = None) -> list[str]:
+	"""
+	The Items, all or among these, that are linked to a WooCommerce Product with their sync on, which the shop
+	has (mark_missing_products)
+	"""
+	filters = {"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0}
+	if item_codes is not None:
+		filters["parent"] = ["in", list(item_codes)]
+	return sorted(set(frappe.get_all("Item WooCommerce Server", filters=filters, pluck="parent")))
 
 
 def mark_missing_products(server: str, woocommerce_ids) -> None:

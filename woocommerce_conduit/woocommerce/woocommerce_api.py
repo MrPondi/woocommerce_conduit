@@ -437,7 +437,7 @@ class WooCommerceDocument(Document):
 		)
 		record = self.after_load_from_db(record)
 
-		super(Document, self).__init__(record)
+		self.init_from_dict(record)
 		return self
 
 	def after_load_from_db(self, record: dict):
@@ -510,7 +510,8 @@ class WooCommerceDocument(Document):
 		Send updates of records of one server to a batch endpoint (get_batch_endpoint) in one request, at
 		most WC_BATCH_LIMIT of them, each with the `id` of its record and shaped by before_db_update. Every
 		write goes this way: the pushes (push_to_products), which only send what differs from the record
-		they just loaded, as WooCommerce dates every save as a change, and a save (db_update).
+		they just loaded, as WooCommerce dates every save as a change, and a save (db_update). WooCommerce asks
+		for `edit_others_*` to batch, so the API keys' user is a shop manager or an administrator.
 
 		Returns:
 			WooCommerce's answer for each id, as text: the record as it is now, or {"id", "error"} for one it
@@ -635,9 +636,10 @@ class WooCommerceDocument(Document):
 		only those keys (`include_meta`). The keys go as a PHP array, `include_meta[0]`, `include_meta[1]`, ...:
 		a record's own endpoint (products/{id}) doesn't register the parameter, so WordPress doesn't split a
 		comma-separated list there and takes it for one key. Each is a plain parameter, which the client can
-		sign on a shop without https, where it would garble a list. A WooCommerce that doesn't know `include_meta` ignores it and sends all, and so does
-		the variations endpoint of a product (products/{id}/variations), which is no harm, as a variation's
-		record is small. `_fields=meta_data.key` doesn't help: WordPress then sends no meta at all.
+		sign on a shop without https, where it would garble a list. A WooCommerce that doesn't know
+		`include_meta` ignores it and sends all, and so does the variations endpoint of a product
+		(products/{id}/variations), which is no harm, as a variation's record is small. `_fields=meta_data.key`
+		doesn't help: WordPress then sends no meta at all.
 		"""
 		fields = cls.get_wc_fields(frappe_fields, extra).split(",")
 		if isinstance(meta_keys, str):

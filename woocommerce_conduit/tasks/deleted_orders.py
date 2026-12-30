@@ -12,14 +12,12 @@ import frappe
 from frappe import _
 from frappe.utils import cstr, now
 
+from woocommerce_conduit.tasks.sync import LOOKUP_BATCH_SIZE
 from woocommerce_conduit.woocommerce.woocommerce_api import (
 	generate_woocommerce_record_name_from_domain_and_id,
-	get_domain_and_id_from_woocommerce_record_name,
 )
 
 DELETED_ORDER_DOCTYPE = "WooCommerce Deleted Order"
-# How many order ids a lookup reads at once
-LOOKUP_BATCH_SIZE = 500
 
 
 def record_deleted_sales_order(doc, method=None) -> None:
@@ -99,22 +97,6 @@ def get_deleted_order_ids(woocommerce_server: str, order_ids: Iterable) -> set[s
 			)
 		)
 	return deleted
-
-
-def leave_out_deleted(names: list[str]) -> list[str]:
-	"""
-	The WooCommerce Orders, by name, whose Sales Order no person deleted
-	"""
-	ids_by_server: dict[str, set[str]] = {}
-	for name in names:
-		server, order_id = get_domain_and_id_from_woocommerce_record_name(name)
-		ids_by_server.setdefault(server, set()).add(cstr(order_id))
-	deleted = {
-		generate_woocommerce_record_name_from_domain_and_id(server, order_id)
-		for server, order_ids in ids_by_server.items()
-		for order_id in get_deleted_order_ids(server, order_ids)
-	}
-	return [name for name in names if name not in deleted]
 
 
 @frappe.whitelist(methods=["POST"])

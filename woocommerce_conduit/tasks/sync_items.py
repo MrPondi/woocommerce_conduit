@@ -109,13 +109,9 @@ def validate_unique_connections(doc, method=None):
 
 def get_primary_connection(item) -> ItemWooCommerceServer | None:
 	"""
-	The connection whose WooCommerce Product the Item takes its fields from. Items saved before the Primary
-	flag existed have none set, so fall back to the first row, as validate_primary_connection does.
+	The connection whose WooCommerce Product the Item takes its fields from
 	"""
-	connections = item.get("woocommerce_servers") or []
-	return next(
-		(row for row in connections if row.get("is_primary")), connections[0] if connections else None
-	)
+	return next((row for row in item.get("woocommerce_servers") or [] if row.is_primary), None)
 
 
 def find_item_by_sku(woocommerce_server: str, sku: str | None, has_variants: bool = False) -> str | None:
@@ -351,10 +347,10 @@ def get_next_products(products: list[tuple[str, str | None]], start: int) -> lis
 def read_products(woocommerce_server: str, names: list[str]) -> dict[str, WooCommerceProduct]:
 	"""
 	These products of a server with every field, and the meta the Item sync reads (get_product_meta_keys), by
-	name, read WC_PAGE_LIMIT a request (load_records). Only
-	products: a variation's record at its parent's endpoint isn't the one `products/{id}` gives, which the sync
-	reads (it has no `type`, for one). A product the shop no longer lists is left out, and all of them when
-	the shop can't be read, which is logged. The import reads those on their own.
+	name, read WC_PAGE_LIMIT a request (load_records). Only products: a variation's record at its parent's
+	endpoint isn't the one `products/{id}` gives, which the sync reads (it has no `type`, for one). A product
+	the shop no longer lists is left out, and all of them when the shop can't be read, which is logged. The
+	import reads those on their own.
 	"""
 	ids = [get_domain_and_id_from_woocommerce_record_name(name)[1] for name in names]
 	try:
@@ -474,113 +470,50 @@ def add_product_prices(item_code: str, product: WooCommerceProduct, wc_server: W
 
 def run_item_sync(
 	item_code: str | None = None,
-	item: SyncedItem | None = None,
 	woocommerce_product_name: str | None = None,
 	woocommerce_product: WooCommerceProduct | None = None,
-	enqueue: bool = False,
 	force_update: bool = False,
-) -> tuple[SyncedItem | None, WooCommerceProduct | None]:
+) -> SyncedItem | None:
 	"""
-	Synchronize an ERPNext Item with its corresponding WooCommerce Product.
-
-	This function serves as a central dispatcher for item synchronization operations.
-	It can be initiated from either the ERPNext side (using item_code/item) or
-	the WooCommerce side (using woocommerce_product_name/woocommerce_product).
+	Sync a WooCommerce Product, given by name or read already, with its Item, or an Item with the product of
+	each shop it is linked to. Returns the Item.
 
 	A product is pulled once: a missing Item is created, an Item that is already linked is left alone
 	unless force_update is set (a manual sync). After that only prices and stock change, and they go from
 	ERPNext to WooCommerce.
-
-	Parameters:
-	    item_code: ERPNext Item Code to synchronize
-	    item: ERPNext Item document to synchronize
-	    woocommerce_product_name: Name of WooCommerce Product to synchronize
-	    woocommerce_product: WooCommerce Product document to synchronize
-	    enqueue: Whether to process synchronization in background
-	    force_update: Update an Item that already exists from its WooCommerce Product
-
-	Returns:
-	    tuple: (ERPNext Item, WooCommerce Product) after synchronization
-
-	Raises:
-	    ValueError: If no valid input parameters are provided
-	    ValidationError: If no WooCommerce Servers are defined for the item
 	"""
-	if not any([item_code, item, woocommerce_product_name, woocommerce_product]):
-		raise ValueError(
-			"At least one of item_code, item, woocommerce_product_name, or woocommerce_product parameters is required"
-		)
-	if enqueue:
-		# Only pass names, documents (and the API clients they hold) don't belong in a job payload.
-		# The job loads the product again, which also gives it every field and not just the list's.
-		if woocommerce_product_name or woocommerce_product:
-			kwargs = {"woocommerce_product_name": woocommerce_product_name or woocommerce_product.name}  # type: ignore
-		else:
-			kwargs = {"item_code": item_code or item.name}  # type: ignore
-		frappe.enqueue(
-			run_item_sync,
-			queue="long",
-			timeout=300,
-			now=bool(frappe.in_test),
-			force_update=force_update,
-			**kwargs,
-		)
-		return None, None
-
-	sync = None
-	erpnext_item = item
-
-	# Case 1: Sync initiated from WooCommerce side
 	if woocommerce_product_name or woocommerce_product:
-		wc_product = woocommerce_product
-		if not wc_product:
-			wc_product = load_product_to_sync(woocommerce_product_name)  # type: ignore
-
-		sync = SynchroniseItem(woocommerce_product=wc_product, force_update=force_update)
-		sync.run()
-
-	# Case 2: Sync initiated from ERPNext side
-	elif item_code or erpnext_item:
-		if not erpnext_item:
-			erpnext_item: SyncedItem = frappe.get_doc("Item", item_code)  # type: ignore
-
-		if not erpnext_item.woocommerce_servers:
-			frappe.throw(_("No WooCommerce Servers defined for Item {0}").format(erpnext_item.name))
-
-		# Sync with each linked WooCommerce server. run() logs its own errors, so carry on with the other
-		# servers and raise afterwards.
-		errors = []
-		for wc_server in erpnext_item.woocommerce_servers:
-			if not wc_server.woocommerce_server:
-				frappe.msgprint(
-					_("WooCommerce Server not specified for entry #{0} in Item {1}").format(
-						wc_server.idx, erpnext_item.name
-					),
-					indicator="red",
-					alert=True,
-				)
-				continue
-
-			sync = SynchroniseItem(
-				item=ERPNextItemToSync(item=erpnext_item, item_woocommerce_server_idx=wc_server.idx),
-				force_update=force_update,
-			)
-			try:
-				sync.run()
-			except Exception as err:
-				errors.append(err)
-		if errors:
-			raise errors[0]
-
-	# Return the synchronized item and product
-	# If multiple servers were synced, returns the last one processed
-	if sync:
-		return (
-			sync.item.item if sync.item else None,
-			sync.woocommerce_product if sync.woocommerce_product else None,
+		sync = SynchroniseItem(
+			woocommerce_product=woocommerce_product or load_product_to_sync(woocommerce_product_name),  # type: ignore
+			force_update=force_update,
 		)
-	else:
-		return None, None
+		sync.run()
+		return sync.item.item if sync.item else None
+
+	item: SyncedItem = frappe.get_doc("Item", item_code)  # type: ignore
+	if not item.woocommerce_servers:
+		frappe.throw(_("No WooCommerce Servers defined for Item {0}").format(item.name))
+
+	# run() logs its own errors, so carry on with the other servers and raise afterwards
+	errors = []
+	for row in item.woocommerce_servers:
+		if not row.woocommerce_server:
+			frappe.msgprint(
+				_("WooCommerce Server not specified for entry #{0} in Item {1}").format(row.idx, item.name),
+				indicator="red",
+				alert=True,
+			)
+			continue
+		sync = SynchroniseItem(
+			item=ERPNextItemToSync(item=item, item_woocommerce_server_idx=row.idx), force_update=force_update
+		)
+		try:
+			sync.run()
+		except Exception as err:
+			errors.append(err)
+	if errors:
+		raise errors[0]
+	return item
 
 
 @dataclass
@@ -721,11 +654,10 @@ class SynchroniseItem:
 				# Only WooCommerce updates the Item. An Item is shared by every shop it is linked to, so
 				# its fields are never written back; prices go to WooCommerce through the price sync.
 				# A newer Item means it was edited in ERPNext since, which a pull must not undo.
-				if self.get_wc_modified_in_system_timezone() > get_datetime(self.item.item.modified):
+				if get_modified_in_system_timezone(self.woocommerce_product) > get_datetime(
+					self.item.item.modified
+				):
 					self.update_item()
-
-	def get_wc_modified_in_system_timezone(self) -> datetime:
-		return get_modified_in_system_timezone(self.woocommerce_product)  # type: ignore
 
 	def update_item(self):
 		"""
@@ -971,10 +903,9 @@ class SynchroniseItem:
 		# A linked parent is left alone by its sync, which would only ask the shop for it again
 		if item_code := get_linked_item_code(server, parent_id):
 			return frappe.get_doc("Item", item_code)
-		parent_item, _parent_wc_product = run_item_sync(
+		return run_item_sync(
 			woocommerce_product_name=generate_woocommerce_record_name_from_domain_and_id(server, parent_id)
 		)
-		return parent_item
 
 	def _set_core_item_fields(self, item: SyncedItem, wc_server: WooCommerceServer):
 		"""

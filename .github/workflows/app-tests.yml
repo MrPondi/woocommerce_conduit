@@ -2,7 +2,7 @@ name: App tests
 
 # The server tests of an app: a bench of the versions versions.yml names, ERPNext, the apps this one needs,
 # this checkout, one site with all of them installed in order, and `bench run-tests` for each app of
-# `test-apps`. An app's ci.yml calls it (.github/shared-ci/callers/<app>/ci.yml); so does prestige_garden's Integration, with every app.
+# `test-apps`. An app's ci.yml calls it; so does prestige_garden's Integration, with every app.
 # app-live.yml makes the same bench: keep the two in step.
 
 on:

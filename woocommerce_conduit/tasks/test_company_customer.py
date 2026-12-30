@@ -10,7 +10,7 @@ from woocommerce_conduit import company_registry
 from woocommerce_conduit.company_registry import addresses_match, get_registry_issues, names_match
 from woocommerce_conduit.tasks import company_customer
 from woocommerce_conduit.tasks.company_customer import convert, plan_conversion
-from woocommerce_conduit.tasks.order_customer import get_buyer_lock_name
+from woocommerce_conduit.tasks.order_customer import NO_TAX_ID_KEY, get_buyer_lock_name
 from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder
 from woocommerce_conduit.tasks.test_customer_tax_id import NIP, TaxIdCase, insert_customer, insert_sales_order
 
@@ -69,7 +69,13 @@ class TestConversion(TaxIdCase):
 
 	def order(self, name, woocommerce_id, **values):
 		return insert_sales_order(
-			name, self.ann, woocommerce_id, woocommerce_tax_id="", customer_name=self.ann, **values
+			name,
+			self.ann,
+			woocommerce_id,
+			woocommerce_tax_id="",
+			woocommerce_tax_id_followed=NO_TAX_ID_KEY,
+			customer_name=self.ann,
+			**values,
 		)
 
 	def test_the_conversion_needs_a_valid_tax_id(self):

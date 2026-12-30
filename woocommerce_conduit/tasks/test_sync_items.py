@@ -8,7 +8,6 @@ import frappe
 from frappe import _dict
 from frappe.tests import IntegrationTestCase
 
-from woocommerce_conduit.install import ITEM_LINK_FIELDS, remove_item_links_from_variant_fields
 from woocommerce_conduit.tasks import field_map, sync_items
 from woocommerce_conduit.tasks.sync_items import (
 	ERPNextItemToSync,
@@ -626,9 +625,10 @@ class TestPrimaryConnection(IntegrationTestCase):
 	def test_without_a_mark_the_first_connection_is_primary(self):
 		item = self.item_with_connections(0, 0)
 
-		self.assertEqual(get_primary_connection(item).idx, 1)
 		validate_primary_connection(item)
+
 		self.assertEqual([row.is_primary for row in item.woocommerce_servers], [1, 0])
+		self.assertEqual(get_primary_connection(item).idx, 1)
 
 	def test_only_one_connection_can_be_primary(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -651,12 +651,13 @@ class TestPrimaryConnection(IntegrationTestCase):
 
 class TestItemLinks(IntegrationTestCase):
 	"""
-	Items saved for real, on a site whose Item Variant Settings listed the WooCommerce links for copying to
-	variants, as ERPNext's setup did before they were no-copy
+	Items saved for real, on a site whose Item Variant Settings list the fields ERPNext's setup does
 	"""
 
 	SERVER = "one.example.com"
 	ATTRIBUTE = "_Test WC Mower Size"
+	# The Item fields of its shops, which ERPNext must never copy from a template to its variants
+	LINK_FIELDS = ("woocommerce_tab", "woocommerce_servers")
 
 	def setUp(self):
 		frappe.db.savepoint("test_item_links")
@@ -685,21 +686,10 @@ class TestItemLinks(IntegrationTestCase):
 					],
 				}
 			).insert()
-		listed = frappe.get_all(
-			"Variant Field", filters={"parent": "Item Variant Settings"}, pluck="field_name"
-		)
-		for idx, field in enumerate(ITEM_LINK_FIELDS, start=len(listed) + 1):
-			if field not in listed:
-				frappe.get_doc(
-					{
-						"doctype": "Variant Field",
-						"parent": "Item Variant Settings",
-						"parenttype": "Item Variant Settings",
-						"parentfield": "fields",
-						"field_name": field,
-						"idx": idx,
-					}
-				).db_insert()
+		# The fields ERPNext copies from a template to its variants, as its setup lists them
+		settings = frappe.get_doc("Item Variant Settings")
+		settings.set_default_fields()
+		settings.save()
 
 	def make_item(self, item_code, woocommerce_id=None, **values):
 		item = frappe.get_doc(
@@ -745,22 +735,16 @@ class TestItemLinks(IntegrationTestCase):
 			for row in frappe.get_doc("Item", item_code).woocommerce_servers
 		]
 
-	def test_migrate_takes_the_links_out_of_the_fields_copied_to_variants(self):
-		remove_item_links_from_variant_fields()
-
+	def test_the_links_are_not_among_the_fields_copied_to_variants(self):
 		listed = frappe.get_all(
 			"Variant Field", filters={"parent": "Item Variant Settings"}, pluck="field_name"
 		)
-		self.assertFalse(set(listed) & set(ITEM_LINK_FIELDS))
-		# And ERPNext's Set Default Fields doesn't list them again, as they are no-copy
-		settings = frappe.get_doc("Item Variant Settings")
-		settings.set_default_fields()
-		self.assertFalse({row.field_name for row in settings.fields} & set(ITEM_LINK_FIELDS))
+		self.assertTrue(listed)
+		self.assertFalse(set(listed) & set(self.LINK_FIELDS))
 
 	def test_a_template_save_leaves_its_variants_links(self):
-		remove_item_links_from_variant_fields()
 		# A template linked to its variable product, and one linked to nothing, which some families made in
-		# ERPNext are: before, the first gave every variant its link, the second wiped theirs
+		# ERPNext are
 		for template_id in ("100", None):
 			with self.subTest(template_id=template_id):
 				frappe.db.savepoint("test_item_links_family")
@@ -779,7 +763,7 @@ class TestItemLinks(IntegrationTestCase):
 	def test_a_duplicate_of_an_item_has_no_links(self):
 		item = self.make_item("_Test WC Mug", "7")
 
-		for field in ITEM_LINK_FIELDS:
+		for field in self.LINK_FIELDS:
 			self.assertTrue(frappe.get_meta("Item").get_field(field).no_copy, field)
 		# As the desk's Duplicate copies it
 		self.assertFalse(frappe.copy_doc(item, ignore_no_copy=False).get("woocommerce_servers"))
@@ -1137,9 +1121,7 @@ class TestParentOfAVariation(IntegrationTestCase):
 		with (
 			patch.object(sync_items, "get_linked_item_code", return_value=linked_item_code),
 			patch.object(frappe, "get_doc", return_value=_dict(item_code=linked_item_code)),
-			patch.object(
-				sync_items, "run_item_sync", return_value=(_dict(item_code="NEW"), None)
-			) as run_item_sync,
+			patch.object(sync_items, "run_item_sync", return_value=_dict(item_code="NEW")) as run_item_sync,
 		):
 			parent = make_sync(woocommerce_product=product)._get_or_create_parent_item()  # type: ignore
 		return parent, run_item_sync

@@ -17,7 +17,6 @@ from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_ent
 from erpnext.accounts.party import get_due_date
 from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note, make_sales_invoice
 from frappe import _
-from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.query_builder.functions import Count
 from frappe.utils import add_days, cstr, escape_html, flt, get_datetime, getdate, strip_html
 from rq.timeouts import JobTimeoutException
@@ -26,7 +25,7 @@ from woocommerce_conduit.integrations import check_integrations_live, skip_while
 from woocommerce_conduit.tasks.deleted_orders import get_deleted_order_ids, is_deleted_order
 from woocommerce_conduit.tasks.order_import_serials import assign_serial_numbers, check_serial_numbers
 from woocommerce_conduit.tasks.order_lines import get_json_lines, get_line_name
-from woocommerce_conduit.tasks.sync import NOTIFICATION_TYPE, get_notified_users
+from woocommerce_conduit.tasks.sync import LOOKUP_BATCH_SIZE, name_and_count, notify_system_managers
 from woocommerce_conduit.tasks.sync_sales_orders import SynchroniseSalesOrder, is_order_sync_paused
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
 from woocommerce_conduit.woocommerce.doctype.woocommerce_order_import.woocommerce_order_import import (
@@ -63,14 +62,10 @@ NOT_SENT_KSEF_STATUSES = ("", "Skipped")
 ORDER_IMPORT_TIMEOUT = 2 * 60 * 60
 # The most orders one import lists, read 100 a request
 MAX_ORDERS_TO_IMPORT = 100_000
-# Sales Orders are looked up for this many order ids at a time
-LOOKUP_BATCH_SIZE = 1000
 # Rolled back to when an order is skipped for a line without a product, undoing the Items of its other lines
 ITEMS_SAVEPOINT = "woocommerce_import_items"
 # The longest reference a Payment Entry takes
 REFERENCE_NO_LENGTH = 140
-# The order numbers a notification of orders waiting for an import names, the rest are counted
-MAX_ORDERS_NAMED = 20
 # How long the cache remembers that an order, as WooCommerce last modified it, was brought up: longer than the
 # order sync's overlap and the hour between its runs, so the next runs, which list it again, leave it out
 BROUGHT_UP_FOR = 24 * 60 * 60
@@ -470,14 +465,19 @@ def notify_orders_to_import(records: list[dict]) -> None:
 		new = [
 			record for record in server_records if record["name"] in waiting and not was_brought_up(record)
 		]
-		numbers = [
-			cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
-			for record in new
-		]
-		if numbers:
-			send_orders_to_import_notification(woocommerce_server, numbers)
+		if new:
+			send_orders_to_import_notification(
+				woocommerce_server, [get_order_number(record) for record in new]
+			)
 			for record in new:
 				frappe.cache.set_value(get_brought_up_key(record), 1, expires_in_sec=BROUGHT_UP_FOR)
+
+
+def get_order_number(record: dict) -> str:
+	"""
+	What a listed order is called: its number, or without one its id
+	"""
+	return cstr(record.get("number") or get_domain_and_id_from_woocommerce_record_name(record["name"])[1])
 
 
 def get_brought_up_key(record: dict) -> str:
@@ -494,26 +494,18 @@ def was_brought_up(record: dict) -> bool:
 
 def send_orders_to_import_notification(woocommerce_server: str, numbers: list[str]) -> None:
 	"""
-	A notification in the desk's bell, without an email, that leads to the shop's imports
+	The notification of notify_orders_to_import, which leads to the shop's imports
 	"""
-	named = ", ".join(f"#{escape_html(number)}" for number in numbers[:MAX_ORDERS_NAMED])
-	if len(numbers) > MAX_ORDERS_NAMED:
-		named += " " + _("and {0} more").format(len(numbers) - MAX_ORDERS_NAMED)
-	enqueue_create_notification(
-		get_notified_users(),
-		{
-			"type": NOTIFICATION_TYPE,
-			"document_type": "WooCommerce Server",
-			"document_name": woocommerce_server,
-			"link": f"/app/woocommerce-order-import?woocommerce_server={quote(woocommerce_server)}",
-			"subject": _("Completed orders of {0} without a Sales Order: {1}").format(
-				escape_html(woocommerce_server), named
-			),
-			"email_content": _(
-				"The shop completed them before ERPNext saw them, so the order sync made no Sales Order for them."
-				" A WooCommerce Order Import books them with their payment."
-			),
-		},
+	notify_system_managers(
+		woocommerce_server,
+		link=f"/app/woocommerce-order-import?woocommerce_server={quote(woocommerce_server)}",
+		subject=_("Completed orders of {0} without a Sales Order: {1}").format(
+			escape_html(woocommerce_server), name_and_count([f"#{escape_html(number)}" for number in numbers])
+		),
+		email_content=_(
+			"The shop completed them before ERPNext saw them, so the order sync made no Sales Order for them."
+			" A WooCommerce Order Import books them with their payment."
+		),
 	)
 
 

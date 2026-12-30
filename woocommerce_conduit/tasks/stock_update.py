@@ -7,14 +7,18 @@ from frappe import _
 from frappe.utils import create_batch, cstr, escape_html, flt
 
 from woocommerce_conduit.integrations import check_integrations_live, skip_while_off
-from woocommerce_conduit.tasks.product_push import PushResult, push_to_products, throw_unpushed
+from woocommerce_conduit.tasks.product_push import (
+	ITEMS_PER_JOB,
+	PushResult,
+	get_linked_items,
+	push_to_products,
+	throw_unpushed,
+)
 from woocommerce_conduit.tasks.sync import enqueue_unless_queued, get_sales_units
 from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
 )
 
-# The Items one job of the daily push takes: as many as one WooCommerce batch request takes
-ITEMS_PER_JOB = 100
 # A transaction that moves more linked Items than this pushes them ITEMS_PER_JOB a job, as the daily push does,
 # rather than in a job each. Up to this many, each Item's job is skipped while one for it still waits.
 MAX_ITEMS_PUSHED_ALONE = 10
@@ -67,7 +71,7 @@ def update_stock_levels_for_woocommerce_item(doc, method=None):
 	reserves may have changed (get_reservation), those of its lines before and after, each once a transaction,
 	and not while a push of it still waits (push_pending_stock_updates).
 	"""
-	if frappe.in_test or doc.doctype != "Sales Order" or not reserved_stock_is_subtracted():
+	if frappe.in_test or not reserved_stock_is_subtracted():
 		return
 	before = doc.get_doc_before_save()
 	if get_reservation(doc) == get_reservation(before):
@@ -150,29 +154,6 @@ def forget_pending_stock_updates():
 	frappe.flags.pop(PENDING_ITEMS_FLAG, None)
 
 
-def get_linked_items(item_codes) -> list[str]:
-	"""
-	The Items among these that are linked to a WooCommerce Product with their sync on, which the shop has
-	(mark_missing_products)
-	"""
-	if not item_codes:
-		return []
-	return sorted(
-		set(
-			frappe.get_all(
-				"Item WooCommerce Server",
-				filters={
-					"parenttype": "Item",
-					"parent": ["in", list(item_codes)],
-					"enable_sync": 1,
-					"woocommerce_missing": 0,
-				},
-				pluck="parent",
-			)
-		)
-	)
-
-
 def update_stock_levels_for_all_enabled_items_in_background():
 	"""
 	Push the stock of every Item linked to a WooCommerce Product, ITEMS_PER_JOB Items a job. A safety net for
@@ -181,16 +162,7 @@ def update_stock_levels_for_all_enabled_items_in_background():
 	if not stock_sync_is_enabled() or skip_while_off("the daily stock push"):
 		return
 
-	item_codes = sorted(
-		set(
-			frappe.get_all(
-				"Item WooCommerce Server",
-				filters={"parenttype": "Item", "enable_sync": 1, "woocommerce_missing": 0},
-				pluck="parent",
-			)
-		)
-	)
-	enqueue_batch_pushes(item_codes, queue="long")
+	enqueue_batch_pushes(get_linked_items(), queue="long")
 
 
 def enqueue_batch_pushes(item_codes: list[str], queue: str):
@@ -263,16 +235,12 @@ def update_stock_levels_on_woocommerce_site(item_code: str, include_missing: boo
 	for server, woocommerce_id, stock_values in get_stock_pushes(item, include_missing):
 		pushes[server][woocommerce_id] = stock_values
 	result = push_stock(pushes)
-	if include_missing:
-		throw_unpushed(
-			item_code, result, _("The stock of {0} could not be pushed to {1}. The Error Log says why.")
-		)
-	elif failed := result.failed:
-		frappe.throw(
-			_("The stock of {0} could not be pushed to {1}. The Error Log says why.").format(
-				escape_html(item_code), ", ".join(failed)
-			)
-		)
+	if not include_missing:
+		# Found missing by this push: marked, and no failure
+		result.missing = []
+	throw_unpushed(
+		item_code, result, _("The stock of {0} could not be pushed to {1}. The Error Log says why.")
+	)
 	return True
 
 
@@ -331,7 +299,6 @@ def get_stock_pushes(item, include_missing: bool = False) -> list[tuple[str, str
 			get_woocommerce_stock_values(
 				wc_server,
 				bins,
-				item_disabled=False,
 				conversion_factor=sales_unit.factor if sales_unit else 1.0,
 			),
 		)
@@ -340,23 +307,22 @@ def get_stock_pushes(item, include_missing: bool = False) -> list[tuple[str, str
 
 
 def get_woocommerce_stock_values(
-	wc_server: WooCommerceServer, bins: list, item_disabled: bool, conversion_factor: float = 1.0
+	wc_server: WooCommerceServer, bins: list, conversion_factor: float = 1.0
 ) -> dict:
 	"""
 	The WooCommerce Product's stock fields for an Item's Bins.
 
 	The quantity is the stock of the server's warehouses, rounded down, as WooCommerce only takes whole
-	numbers. It is in the Stock UOM, or in Sales UOMs of `conversion_factor` Stock UOMs each. The shop's backorder setting is left as it is; another app can change it, or anything else
-	in writable_fields, through the woocommerce_stock_values hook.
+	numbers. It is in the Stock UOM, or in Sales UOMs of `conversion_factor` Stock UOMs each. The shop's
+	backorder setting is left as it is; another app can change it, or anything else in writable_fields, through
+	the woocommerce_stock_values hook.
 	"""
-	own_qty = 0
-	if not item_disabled:
-		own_warehouses = get_warehouses_with_descendants(wc_server.warehouses)
-		own_qty = sum(
-			(row.actual_qty or 0) - ((row.reserved_qty or 0) if wc_server.subtract_reserved_stock else 0)
-			for row in bins
-			if row.warehouse in own_warehouses
-		)
+	own_warehouses = get_warehouses_with_descendants(wc_server.warehouses)
+	own_qty = sum(
+		(row.actual_qty or 0) - ((row.reserved_qty or 0) if wc_server.subtract_reserved_stock else 0)
+		for row in bins
+		if row.warehouse in own_warehouses
+	)
 	# Rounded to six places first, so 3 / 0.1 is 30 and not 29.999...
 	return {"manage_stock": 1, "stock_quantity": max(math.floor(flt(own_qty / conversion_factor, 6)), 0)}
 

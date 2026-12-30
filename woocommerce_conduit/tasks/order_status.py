@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,9 @@ from woocommerce_conduit.woocommerce.doctype.woocommerce_server_order_status.woo
 if TYPE_CHECKING:
 	from woocommerce_conduit.tasks.sync_sales_orders import SyncedOrder
 	from woocommerce_conduit.woocommerce.doctype.woocommerce_order.woocommerce_order import WooCommerceOrder
+	from woocommerce_conduit.woocommerce.doctype.woocommerce_server.woocommerce_server import (
+		WooCommerceServer,
+	)
 
 # The job that pushes the status of a Sales Order, by name, as the sync imports this module
 STATUS_PUSH_METHOD = "woocommerce_conduit.tasks.sync_sales_orders.push_order_status"
@@ -91,8 +95,7 @@ def has_open_finance_issue(sales_order) -> bool:
 	Whether a Sales Order (a document, or a dict of its fields) has a flag that may make its invoice wrong, its
 	buyer, tax ID, lines, prices, VAT or totals, that no person has marked dealt with yet. Apps that invoice it
 	by themselves (polish_payments) wait for these, and not for the flags that don't touch the invoice, such as
-	a phone number the courier can't be given. A Sales Order flagged before the flags had a kind is read as
-	having one (the classify_sync_issues patch).
+	a phone number the courier can't be given.
 	A dict must hold `woocommerce_finance_issue` and `woocommerce_sync_issue_checked_on`: without the first it
 	reads as no finance flag, so a caller that fetches only some fields fetches those.
 	"""
@@ -515,6 +518,7 @@ class SalesOrderStatusMixin:
 
 	sales_order: SyncedOrder
 	woocommerce_order: WooCommerceOrder
+	get_wc_server: Callable[[], WooCommerceServer]
 
 	def apply_status_actions(self, actions: frozenset[str], active: bool = False) -> None:
 		"""
@@ -581,8 +585,7 @@ class SalesOrderStatusMixin:
 		"""
 		if not active or not self.sales_order.woocommerce_status:
 			return False
-		wc_server = frappe.get_cached_doc("WooCommerce Server", self.woocommerce_order.woocommerce_server)
-		row = wc_server.get_order_status_row(self.sales_order.woocommerce_status)
+		row = self.get_wc_server().get_order_status_row(self.sales_order.woocommerce_status)
 		return bool(row and row.get_actions() & ENDING_ACTIONS)
 
 	def flag_sync_issue(self, message: str, *, finance: bool) -> None:

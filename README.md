@@ -40,15 +40,14 @@ Pre-commit is configured to use the following tools for checking and formatting 
 - ruff
 - eslint
 - prettier
-- pyupgrade
 
 ### CI
 
-This app can use GitHub Actions for CI. The following workflows are configured:
+GitHub Actions run the tests, linters and live tests. The workflows are shared with the bench's other custom apps, see [.github/shared-ci/README.md](.github/shared-ci/README.md):
 
-- CI: Installs this app and runs unit tests on every push to `version-16` branch.
-- Linters: Runs [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request.
-
+- CI: Installs this app and runs its tests on every pull request and every push to the `version-16` branch.
+- Linters: Runs pre-commit, [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request.
+- Live tests: Runs the tests against a real WooCommerce ([live_tests/README.md](live_tests/README.md)) at night, weekly and on demand.
 
 ### License
 

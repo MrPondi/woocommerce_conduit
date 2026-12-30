@@ -60,8 +60,7 @@ def validate_request() -> tuple[WooCommerceServer | None, Response | None]:
 def order_created(*args, **kwargs):
 	"""
 	Accepts payload data from the WooCommerce "Order created", "Order updated", "Order deleted" and
-	"Order restored" webhooks. The name is that of the first, and part of the delivery URL of the webhooks
-	that are set up already.
+	"Order restored" webhooks. The name is that of the first, and part of the delivery URL.
 	"""
 	data = frappe.request.data if frappe.request else None
 	if not data:

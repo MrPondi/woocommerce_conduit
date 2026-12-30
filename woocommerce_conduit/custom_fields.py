@@ -38,8 +38,7 @@ def get_custom_fields() -> dict[str, list[dict]]:
 	return {
 		# The shops an Item is linked to, on a tab of their own. No-copy, as each product is linked to one Item: a
 		# Duplicate would be another Item of the same products, and ERPNext's Item Variant Settings, which list
-		# every Item field that isn't no-copy, would copy a template's links over its variants' on every save
-		# (install.remove_item_links_from_variant_fields).
+		# every Item field that isn't no-copy, would copy a template's links over its variants' on every save.
 		"Item": [
 			{
 				"fieldname": "woocommerce_tab",
@@ -327,8 +326,7 @@ def get_custom_fields() -> dict[str, list[dict]]:
 			},
 			# The order's tax ID a pull last followed or flagged, or that a person's amendment for another Customer
 			# decided about, normalised, `-` for none (customer_tax_id.follow_tax_id_change): a pull acts on a
-			# change of the order's tax ID once. Empty on the Sales Orders made before it, where
-			# woocommerce_tax_id stands in for it.
+			# change of the order's tax ID once
 			{
 				"fieldname": "woocommerce_tax_id_followed",
 				"label": _("WooCommerce Tax ID Followed"),

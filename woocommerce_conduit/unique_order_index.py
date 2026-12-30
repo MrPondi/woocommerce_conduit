@@ -8,14 +8,13 @@ amends, replaces it, as `amend_sales_order` and the form's Amend do. MariaDB has
 generated column (`woocommerce_order_key`) holds `{server}~{id}` for a Sales Order of an order that isn't
 cancelled, and NULL for a cancelled one or one of no order, and a unique index is on it: NULLs never clash. The
 column isn't a field of the doctype, so Frappe never writes it, and the database keeps it whatever writes the
-Sales Order.
+Sales Order. Frappe's trim-tables leaves a generated column alone, and a backup restores it.
 
 A person who amends a cancelled Sales Order, or makes one with the order's fields, while the order has another
 gets a message naming it (`validate_one_sales_order_per_order`, a Sales Order validate hook), rather than the
 database's refusal, which Frappe words as a field that must be unique.
 
-It is made on install and by the `unique_sales_order_per_order` patch, which stops the migrate with the
-duplicates it finds rather than leave them, and checked after every migrate.
+It is made on install, and checked after every migrate (install.py).
 """
 
 import frappe
@@ -31,8 +30,6 @@ KEY_EXPRESSION = (
 	"if(`docstatus` < 2 and `woocommerce_server` <> '' and `woocommerce_id` <> '',"
 	" concat(`woocommerce_server`, '~', `woocommerce_id`), null)"
 )
-# How many duplicates the message names
-MAX_DUPLICATES_NAMED = 20
 
 
 def validate_one_sales_order_per_order(doc, method=None) -> None:
@@ -67,51 +64,16 @@ def validate_one_sales_order_per_order(doc, method=None) -> None:
 
 def ensure_unique_order_index() -> None:
 	"""
-	Make the column and its unique index, unless they are there. Raises, naming them, when Sales Orders that
-	aren't cancelled share an order, for a person to cancel or delete the extra ones first.
+	Make the column and its unique index, unless they are there
 	"""
 	if has_index():
 		return
-	if duplicates := find_duplicates():
-		frappe.throw(get_duplicates_message(duplicates), title=_("Duplicate Sales Orders"))
-	if not frappe.db.has_column("Sales Order", COLUMN):
-		# PERSISTENT: stored, so the index is a plain one
-		frappe.db.sql_ddl(
-			f"alter table `{TABLE}` add column `{COLUMN}` varchar(281) as ({KEY_EXPRESSION}) persistent"
-		)
-	frappe.db.sql_ddl(f"alter table `{TABLE}` add unique index `{INDEX}` (`{COLUMN}`)")
+	# PERSISTENT: stored, so the index is a plain one
+	frappe.db.sql_ddl(
+		f"alter table `{TABLE}` add column `{COLUMN}` varchar(281) as ({KEY_EXPRESSION}) persistent,"
+		f" add unique index `{INDEX}` (`{COLUMN}`)"
+	)
 
 
 def has_index() -> bool:
 	return bool(frappe.db.sql("show index from `tabSales Order` where Key_name = %s", INDEX))
-
-
-def find_duplicates() -> list[dict]:
-	"""
-	The WooCommerce orders that more than one Sales Order that isn't cancelled is of, with those Sales Orders
-	"""
-	return frappe.db.sql(
-		"""
-		select woocommerce_server, woocommerce_id, group_concat(name order by creation separator ', ') as sales_orders
-		from `tabSales Order`
-		where docstatus < 2 and ifnull(woocommerce_server, '') <> '' and ifnull(woocommerce_id, '') <> ''
-		group by woocommerce_server, woocommerce_id
-		having count(*) > 1
-		order by woocommerce_server, woocommerce_id
-		""",
-		as_dict=True,
-	)
-
-
-def get_duplicates_message(duplicates: list[dict]) -> str:
-	named = "; ".join(
-		_("order {0} of {1}: {2}").format(row.woocommerce_id, row.woocommerce_server, row.sales_orders)
-		for row in duplicates[:MAX_DUPLICATES_NAMED]
-	)
-	if len(duplicates) > MAX_DUPLICATES_NAMED:
-		named += "; " + _("and {0} more").format(len(duplicates) - MAX_DUPLICATES_NAMED)
-	return _(
-		"A WooCommerce order may have one Sales Order that isn't cancelled, but these have more: {0}. Cancel or"
-		" delete the extra ones, keeping the one the order's invoices, payments and deliveries were made from,"
-		" then migrate again."
-	).format(named)

@@ -137,25 +137,24 @@ def enqueue_sales_order_sync(woocommerce_order_name: str) -> None:
 	)
 
 
-def sync_woocommerce_orders_modified_since(date_time_from=None):
+def sync_woocommerce_orders_modified_since():
 	"""
-	Sync the WooCommerce orders modified since date_time_from (by default since the last run). The cursor moves
-	once the orders are listed and their jobs enqueued, not once they are synced: an order whose sync fails is
-	tried again by retry_unsynced_orders.
+	Sync the WooCommerce orders modified since the last run. The cursor moves once the orders are listed and
+	their jobs enqueued, not once they are synced: an order whose sync fails is tried again by
+	retry_unsynced_orders.
 	"""
 	if skip_while_off("the hourly order sync"):
 		return
 	settings: WooCommerceSettings = frappe.get_cached_doc("WooCommerce Settings")  # type: ignore
-
-	if not date_time_from:
-		date_time_from = getattr(settings, "wc_last_sync_date_orders", None)
 
 	retry_paused_order_syncs()
 
 	# Taken before fetching, so an order that changes while this runs is found by the next run. If
 	# WooCommerce can't be reached this raises and the cursor stays where it was.
 	sync_started = now()
-	for order_name in get_names_of_wc_orders(date_time_from=date_time_from, status=get_statuses_to_sync()):
+	for order_name in get_names_of_wc_orders(
+		date_time_from=settings.wc_last_sync_date_orders, status=get_statuses_to_sync()
+	):
 		enqueue_sales_order_sync(woocommerce_order_name=order_name)
 
 	frappe.db.set_single_value("WooCommerce Settings", "wc_last_sync_date_orders", sync_started)
@@ -175,7 +174,7 @@ def get_paused_order_sync_job_id(woocommerce_server: str) -> str:
 	return f"woocommerce_paused_orders::{woocommerce_server}"
 
 
-def enqueue_paused_order_sync(woocommerce_server: str, since, after_commit: bool = False) -> None:
+def enqueue_paused_order_sync(woocommerce_server: str, after_commit: bool = False) -> None:
 	"""
 	Sync the orders of a server that changed since its order sync was paused, unless such a job is still
 	waiting in the queue
@@ -187,7 +186,6 @@ def enqueue_paused_order_sync(woocommerce_server: str, since, after_commit: bool
 		timeout=1500,
 		enqueue_after_commit=after_commit,
 		woocommerce_server=woocommerce_server,
-		since=since,
 	)
 
 
@@ -200,12 +198,12 @@ def retry_paused_order_syncs() -> None:
 	for server in frappe.get_all(
 		"WooCommerce Server",
 		filters={"enabled": 1, "pause_order_sync": 0, "order_sync_paused_since": ["is", "set"]},
-		fields=["name", "order_sync_paused_since"],
+		pluck="name",
 	):
-		enqueue_paused_order_sync(server.name, server.order_sync_paused_since)
+		enqueue_paused_order_sync(server)
 
 
-def sync_paused_orders(woocommerce_server: str, since=None):
+def sync_paused_orders(woocommerce_server: str):
 	"""
 	Sync the orders of a server that changed while its order sync was paused. Enqueued when it is unpaused, and
 	by the hourly sync until it has listed them: then the server's date of the pause is cleared.
@@ -215,10 +213,8 @@ def sync_paused_orders(woocommerce_server: str, since=None):
 	# Paused again: the next unpausing lists them, from the date the server keeps
 	if is_order_sync_paused(woocommerce_server):
 		return
-	# The date the server keeps is the one still to list from. A job of an older version, which cleared the
-	# date when it was enqueued, has it only in `since`.
-	since = frappe.db.get_value("WooCommerce Server", woocommerce_server, "order_sync_paused_since") or since
-	# Without a date every order of the shop would be synced
+	since = frappe.db.get_value("WooCommerce Server", woocommerce_server, "order_sync_paused_since")
+	# Listed by another job already. Without a date every order of the shop would be synced.
 	if not since:
 		return
 	for order_name in get_names_of_wc_orders(
@@ -397,8 +393,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		waits for it sees what this one made: a buyer's, so two orders of a new buyer synced at once don't make
 		two Customers. A sync that may commit (a job's, the form's) commits once it holds it, as REPEATABLE READ
 		would show it the database as of its first read, maybe before the sync that held the lock committed.
-		Outside run_locked (the fill_order_tax_id patch, which runs alone) nothing is taken, and a lock held
-		already isn't taken again.
+		Outside run_locked nothing is taken, and a lock held already isn't taken again.
 		"""
 		if self.held_locks is None or lock_name in self.held_lock_names:
 			return
@@ -473,10 +468,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 		if not self.woocommerce_order:
 			return
 
-		wc_server: WooCommerceServer = frappe.get_cached_doc(
-			"WooCommerce Server", self.woocommerce_order.woocommerce_server
-		)  # type: ignore
-		status_row = wc_server.get_order_status_row(self.woocommerce_order.status)
+		status_row = self.get_wc_server().get_order_status_row(self.woocommerce_order.status)
 		# A status that the map doesn't know leaves ERPNext as it is
 		actions = status_row.get_actions() if status_row else frozenset()
 
@@ -693,9 +685,7 @@ class SynchroniseSalesOrder(SalesOrderCustomerMixin, SalesOrderStatusMixin, Sale
 			new_sales_order.woocommerce_customer_note = self.woocommerce_order.customer_note
 
 		new_sales_order.woocommerce_status = normalise_status(self.woocommerce_order.status)
-		wc_server: WooCommerceServer = frappe.get_cached_doc(
-			"WooCommerce Server", self.woocommerce_order.woocommerce_server
-		)  # type: ignore
+		wc_server = self.get_wc_server()
 
 		new_sales_order.woocommerce_server = self.woocommerce_order.woocommerce_server
 		if payment_method := get_payment_method(self.woocommerce_order):
