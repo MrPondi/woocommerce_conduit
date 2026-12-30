@@ -222,7 +222,7 @@ frappe.ui.form.on("WooCommerce Server", {
 					default: window.location.protocol.concat(
 						"//",
 						window.location.host,
-						"/api/method/woocommerce_conduit.endpoint.order_created"
+						"/api/method/woocommerce_conduit.endpoint.receive_order"
 					),
 					read_only: 1,
 				},
