@@ -238,7 +238,8 @@ def count_items_missing_in_shop(filters: str | dict | list | None = None) -> dic
 		"value": len(item_codes),
 		"fieldtype": "Int",
 		"route": ["List", "Item"],
-		"route_options": {"name": ["in", item_codes]} if item_codes else {},
+		# Without a filter the list would show every Item: "not set" matches none
+		"route_options": {"name": ["in", item_codes] if item_codes else ["is", "not set"]},
 	}
 
 

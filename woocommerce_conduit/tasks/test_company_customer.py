@@ -33,6 +33,14 @@ class TestMatching(TaxIdCase):
 		self.assertTrue(names_match("ANN SMITH", ["Ann's Garden", "Ann Smith"]))
 		self.assertFalse(names_match(COMPANY["name"], ["Other Company", "Bob Jones"]))
 
+	def test_names_and_streets_match_without_polish_letters(self):
+		self.assertTrue(names_match("SŁAWOMIR ŻÓŁĆ", ["Slawomir Zolc"]))
+		self.assertTrue(names_match("Slawomir Zolc", ["Sławomir Żółć"]))
+		# The legal form too
+		self.assertTrue(names_match(COMPANY["name"], ["Ann Firma spolka z ograniczona odpowiedzialnoscia"]))
+		self.assertFalse(names_match("SŁAWOMIR ŻÓŁĆ", ["Slawomir Zolty"]))
+		self.assertTrue(addresses_match(COMPANY, "Dluga 1", "30-001"))
+
 	def test_addresses_match_by_postcode_number_and_street(self):
 		self.assertTrue(addresses_match(COMPANY, "Długa 1 lok. 2", "30001"))
 		self.assertFalse(addresses_match(COMPANY, "Długa 3", "30-001"))
