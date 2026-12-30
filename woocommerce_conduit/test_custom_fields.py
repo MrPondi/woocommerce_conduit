@@ -1,10 +1,8 @@
-from unittest.mock import MagicMock, patch
-
 import frappe
 from frappe.model.mapper import map_doc
 from frappe.tests import IntegrationTestCase
 
-from woocommerce_conduit.custom_fields import get_custom_fields, get_customer_form_top
+from woocommerce_conduit.custom_fields import get_custom_fields
 
 
 # Only reads: making a field commits (updatedb), so a test that made one would leave it on the site
@@ -37,16 +35,9 @@ class TestCustomFields(IntegrationTestCase):
 				"woocommerce_servers",
 			],
 		)
-		# At the top of a tab, the form's or ERPNext's, right above ERPNext's first section: a tab right after them
-		# would leave them a tab of their own
-		self.assertTrue(first == 0 or fields[first - 1].fieldtype == "Tab Break")
+		# At the top of the Details tab, right above ERPNext's first section
+		self.assertEqual(fields[first - 1].fieldname, "details_tab")
 		self.assertEqual(fields[first + 4].fieldname, "basic_info")
-
-	def test_the_customer_sections_open_the_details_tab_where_erpnext_has_one(self):
-		with patch("frappe.get_meta", return_value=MagicMock(has_field=lambda fieldname: True)):
-			self.assertEqual(get_customer_form_top(), {"insert_after": "details_tab"})
-		with patch("frappe.get_meta", return_value=MagicMock(has_field=lambda fieldname: False)):
-			self.assertEqual(get_customer_form_top(), {})
 
 	def test_a_duplicate_sales_order_is_not_the_shops_order_and_an_amendment_is(self):
 		# In memory. The copy the form's Duplicate and Auto Repeat make leaves out the no-copy fields, Amend's
