@@ -75,7 +75,7 @@ Start at: `add_issue` and `get_flag_values` in `tasks/order_status.py`, `reopen_
 
 ### Retry an unavailable registry
 
-A company's order whose registry couldn't be asked is flagged and waits for a person, though the registry is usually back within minutes. Start at: `get_registry_issues` in `company_registry.py`.
+A company's order whose registry couldn't be asked is flagged and waits for a person, though the registry is usually back within minutes. A WooCommerce Order Import fails such an order instead, and its next run asks again. Start at: `get_registry_issues` in `company_registry.py`.
 
 ### Non-EU tax IDs from shop orders
 

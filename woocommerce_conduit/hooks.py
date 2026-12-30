@@ -138,7 +138,7 @@ doc_events = {
 #
 # def look_up(nip: str) -> dict | None:
 # 	return {"status": "found", "source": "GUS", "name": ..., "address_line1": ..., "pincode": ...,
-# 		"city": ..., "territory": ...}
+# 		"city": ..., "territory": ..., "ended": the day it closed, or None}
 #
 # `status` is found, not_found or unavailable (company_registry.py). Return None to leave it to the next
 # method. It runs in web requests and order syncs, so keep its timeouts short.

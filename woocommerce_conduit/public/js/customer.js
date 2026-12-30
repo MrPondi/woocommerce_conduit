@@ -27,6 +27,11 @@ function confirm_conversion(frm, plan) {
 	if (found) {
 		const address = [company.address_line1, company.pincode, company.city].filter(Boolean);
 		checked = `${__("Found by {0}", [escape(company.source)])}: ${escape(address.join(", "))}`;
+		if (company.ended) {
+			checked += `<div class="form-message red">${__("It closed on {0}.", [
+				escape(frappe.datetime.str_to_user(company.ended)),
+			])}</div>`;
+		}
 	} else if (company) {
 		checked = `<div class="form-message red">${
 			company.status === "not_found"
