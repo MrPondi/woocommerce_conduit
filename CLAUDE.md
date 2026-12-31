@@ -25,7 +25,7 @@ A worker keeps the code it started with: restart bench after changing code a job
 
 ## Safety
 
-- **`development.localhost` holds production data.** Read it only: never migrate it, write to it or run tests on it. Tests run on a throwaway site, as Frappe's test runner commits.
+- **`development.localhost` is a test site, not production:** it may be migrated and written to, and the shop's keys on it are read-only. Tests run on a throwaway site all the same, as Frappe's test runner commits.
 - **A site calls the shop only while its own `site_config.json` turns `integrations_live` on** (`integrations.py`), so a restored or copied site never does. `common_site_config.json` doesn't count, as it would make every site of the bench live. The client refuses every request while it is off; jobs, hooks and the webhook skip (`skip_while_off`), and a person's button says so (`check_integrations_live`). Give each new entry point one of the two.
 - **Tests never reach a shop.** The run stops on a site with `integrations_live` on (`tests/__init__.py`) unless `LIVE_TESTS=1`. A test that sends a request through the client to a mocked shop uses `tests.integrations_switch(1)`.
 - **The live tests** (`tests/live`, [live_tests/README.md](live_tests/README.md)) run against a WooCommerce of their own, on GitHub Actions only (the Live tests workflow).
@@ -109,3 +109,7 @@ Tests:
 - Error Logs (MyISAM) survive a rollback, so the test run keeps them in memory (`LOGGED_IN_TESTS`). A test that checks one patches `frappe.log_error`.
 - A doctype's test module makes the test records of everything it links to, which clashes with ERPNext's. Tests that build docs in memory set `IGNORE_TEST_RECORD_DEPENDENCIES`.
 - Never save Stock Settings in a test, as a rolled-back save leaves its values in Redis: change the cached copy (`tick_item_price_writes`).
+
+## Shared notes
+
+Rules shared by every app of this bench (new sites, live tests) are in `/home/dev/workspace/frappe_docker/development/CLAUDE.md`. A worktree doesn't load them by itself: read that file before starting.
