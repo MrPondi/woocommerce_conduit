@@ -11,6 +11,7 @@ kind of number, so there is nothing to check.
 """
 
 import re
+import unicodedata
 
 import frappe
 import requests
@@ -34,9 +35,10 @@ OTHER_ANSWER_CACHE_SECONDS = 60
 VIES_COUNTRY_CODES = {"GR": "EL"}
 EU_TERRITORY = "EU"
 
-# Words that say what kind of company it is, or are part of a street's prefix, which buyers write every which way
+# Words that say what kind of company it is, or are part of a street's prefix, which buyers write every which way.
+# Without accents, as get_words compares them.
 LEGAL_FORMS = re.compile(
-	r"\b(spółka|z ograniczoną odpowiedzialnością|sp|z|o|oo|akcyjna|s a|sa|komandytowa|komandytowo|akcyjnej"
+	r"\b(spolka|z ograniczona odpowiedzialnoscia|sp|z|o|oo|akcyjna|s a|sa|komandytowa|komandytowo|akcyjnej"
 	r"|jawna|partnerska|cywilna|sc|sj|sk|gmbh|ltd|limited|ag|kg|sro|s r o|bv|srl|sarl|firma|p h u|phu|f h u|fhu)\b"
 )
 STREET_PREFIXES = {"ul", "al", "os", "pl", "ulica", "aleja", "osiedle", "plac"}
@@ -111,7 +113,11 @@ def look_up_vies(tax_id: str) -> dict | None:
 
 
 def get_words(value) -> set[str]:
-	text = re.sub(r"[^\w]+", " ", cstr(value).casefold())
+	"""The words of a name or street, legal forms aside, without case or accents, which buyers often leave out"""
+	# NFKD takes the accent off a letter, but ł is a letter of its own
+	text = unicodedata.normalize("NFKD", cstr(value).casefold().replace("ł", "l"))
+	text = "".join(char for char in text if not unicodedata.combining(char))
+	text = re.sub(r"[^\w]+", " ", text)
 	return set(LEGAL_FORMS.sub(" ", text).split())
 
 

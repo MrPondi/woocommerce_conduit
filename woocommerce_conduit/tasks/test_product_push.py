@@ -432,6 +432,14 @@ class TestMissingProducts(PushCase):
 			("Custom", "woocommerce_conduit.tasks.product_push.count_items_missing_in_shop"),
 		)
 
+	def test_the_card_at_none_opens_an_empty_list(self):
+		from woocommerce_conduit.tasks.product_push import count_items_missing_in_shop
+
+		frappe.db.set_value("Item WooCommerce Server", {"woocommerce_missing": 1}, "woocommerce_missing", 0)
+		result = count_items_missing_in_shop()
+		self.assertEqual(result["value"], 0)
+		self.assertEqual(frappe.get_all("Item", filters=result["route_options"]), [])
+
 	def test_the_card_counts_only_for_who_may_read_items(self):
 		from woocommerce_conduit.tasks.product_push import count_items_missing_in_shop
 
