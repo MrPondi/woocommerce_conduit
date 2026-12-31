@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -103,6 +104,11 @@ class TestSyncIssuesCard(IntegrationTestCase):
 		# Opened with the card's filters
 		self.assertEqual(result["route"], ["List", "Sales Order"])
 		self.assertEqual(result["route_options"]["docstatus"], ["!=", 2])
+
+	def test_at_0_it_opens_nothing(self):
+		with patch("woocommerce_conduit.tasks.order_status.get_open_sync_issues", return_value=[]):
+			result = self.count()
+		self.assertEqual(result, {"value": 0, "fieldtype": "Int", "route": None, "route_options": {}})
 
 	def test_it_counts_a_cancelled_sales_order_that_is_its_orders_newest(self):
 		# The order came back, and its amendment failed, which is flagged on the cancelled Sales Order

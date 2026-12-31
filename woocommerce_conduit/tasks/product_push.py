@@ -222,7 +222,8 @@ def unmark_missing_products(server: str, woocommerce_ids) -> None:
 def count_items_missing_in_shop(filters: str | dict | list | None = None) -> dict:
 	"""
 	The Number Card MISSING_PRODUCTS_CARD: the Items linked to a product their shop no longer has, which it
-	opens as a list
+	opens as a list. Of none it opens nothing: the desk would keep the list's filter, and show no Items the next
+	time.
 	"""
 	frappe.has_permission("Item", "read", throw=True)
 	item_codes = sorted(
@@ -237,9 +238,8 @@ def count_items_missing_in_shop(filters: str | dict | list | None = None) -> dic
 	return {
 		"value": len(item_codes),
 		"fieldtype": "Int",
-		"route": ["List", "Item"],
-		# Without a filter the list would show every Item: "not set" matches none
-		"route_options": {"name": ["in", item_codes] if item_codes else ["is", "not set"]},
+		"route": ["List", "Item"] if item_codes else None,
+		"route_options": {"name": ["in", item_codes]} if item_codes else {},
 	}
 
 

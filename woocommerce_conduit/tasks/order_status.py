@@ -150,11 +150,14 @@ def get_open_sync_issues() -> list[str]:
 def count_sync_issues(filters: str | dict | list | None = None) -> dict:
 	"""
 	The Number Card SYNC_ISSUES_CARD: the Sales Orders whose flag waits for a person (get_open_sync_issues),
-	opened as a list. While none is cancelled the list has the card's filters, which a person can change.
+	opened as a list. While none is cancelled the list has the card's filters, which a person can change. Of none
+	it opens nothing: the desk would keep the list's filters, and show no Sales Orders the next time.
 	"""
 	frappe.has_permission("Sales Order", "read", throw=True)
 	names = get_open_sync_issues()
-	cancelled = names and frappe.get_all(
+	if not names:
+		return {"value": 0, "fieldtype": "Int", "route": None, "route_options": {}}
+	cancelled = frappe.get_all(
 		"Sales Order", filters={"name": ["in", names], "docstatus": 2}, limit=1, pluck="name"
 	)
 	if cancelled:
